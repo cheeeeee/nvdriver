@@ -911,6 +911,7 @@ struct nv_rs_rmapi_alloc {
     u64 source_count;
     u32 external_gpu_id;
     u64 *external_dma_addrs;
+    struct page **external_pages;
     struct nv_rs_ext_release_work *external_rel_work;
     /* Slot of the charged shared-file extent this record rides on (nv_rs_rmapi_shared_extents), or -1 when the
      * range is not shared-file backed and the record carries its own charge. */
@@ -2746,6 +2747,14 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
 
         sorted_charge = alloc->sorted_pfns_charge;
         alloc->external_rel_work = NULL;
+        if (alloc->external_pages) {
+            for (index = 0; index < alloc->count; index++) {
+                if (alloc->external_pages[index])
+                    put_page(alloc->external_pages[index]);
+            }
+            kvfree(alloc->external_pages);
+            alloc->external_pages = NULL;
+        }
         kvfree(alloc->external_dma_addrs);
         alloc->external_dma_addrs = NULL;
         kvfree(alloc->sorted_pfns);
@@ -3432,21 +3441,17 @@ extern u32 nv_rs_rmapi_reg_ext_user_pages(u32 client, u32 device, u32 handle,
  *    the last RM reference drops.
  *  - Returns negative errno: caller retains ownership and must release them.
  */
-int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
-                                      u32 gpu_id, const struct sg_table *sgt,
-                                      u64 size, void (*release_fn)(void *),
-                                      void *release_priv,
-                                      struct module *release_owner);
-int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
-                                      u32 gpu_id, const struct sg_table *sgt,
-                                      u64 size, void (*release_fn)(void *),
-                                      void *release_priv,
-                                      struct module *release_owner)
+static int nv_rs_rmapi_register_external_sgt_internal(
+    u32 client, u32 device, u32 handle, u32 gpu_id,
+    const struct sg_table *sgt, struct page *const *ext_pages,
+    u32 ext_page_count, u64 size, void (*release_fn)(void *),
+    void *release_priv, struct module *release_owner)
 {
     struct nv_rs_rmapi_alloc *alloc;
     struct nv_rs_ext_release_work *rel_work = NULL;
     struct scatterlist *sg;
     u64 *dma_addrs;
+    struct page **pages_copy = NULL;
     u64 count, page = 0, pool, tok = 0, dma_limit;
     unsigned int i;
     u32 rm_st;
@@ -3459,6 +3464,8 @@ int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
     dma_limit = DMA_BIT_MASK(nv_rs_rmapi_gpu_dma_bits(gpu_id));
     count = size >> PAGE_SHIFT;
     if (count == 0 || count > (u64)UINT_MAX)
+        return -EINVAL;
+    if (ext_pages && (u64)ext_page_count != count)
         return -EINVAL;
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
@@ -3507,9 +3514,38 @@ int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
         return -EINVAL;
     }
 
+    if (ext_pages) {
+        u64 p;
+
+        pages_copy = kvcalloc((size_t)count, sizeof(struct page *), GFP_KERNEL);
+        if (!pages_copy) {
+            kvfree(dma_addrs);
+            nv_rs_rmapi_unreserve(count, true);
+            return -ENOMEM;
+        }
+        for (p = 0; p < count; p++) {
+            if (!ext_pages[p]) {
+                while (p-- > 0)
+                    put_page(pages_copy[p]);
+                kvfree(pages_copy);
+                kvfree(dma_addrs);
+                nv_rs_rmapi_unreserve(count, true);
+                return -EINVAL;
+            }
+            get_page(ext_pages[p]);
+            pages_copy[p] = ext_pages[p];
+        }
+    }
+
     if (release_fn || release_owner) {
         rel_work = kzalloc(sizeof(*rel_work), GFP_KERNEL);
         if (!rel_work) {
+            if (pages_copy) {
+                u64 p;
+                for (p = 0; p < count; p++)
+                    put_page(pages_copy[p]);
+                kvfree(pages_copy);
+            }
             kvfree(dma_addrs);
             nv_rs_rmapi_unreserve(count, true);
             return -ENOMEM;
@@ -3523,6 +3559,12 @@ int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
     alloc = kvzalloc(sizeof(*alloc), GFP_KERNEL);
     if (!alloc) {
         kfree(rel_work);
+        if (pages_copy) {
+            u64 p;
+            for (p = 0; p < count; p++)
+                put_page(pages_copy[p]);
+            kvfree(pages_copy);
+        }
         kvfree(dma_addrs);
         nv_rs_rmapi_unreserve(count, true);
         return -ENOMEM;
@@ -3533,6 +3575,7 @@ int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
     alloc->external_dma = true;
     alloc->external_gpu_id = gpu_id;
     alloc->external_dma_addrs = dma_addrs;
+    alloc->external_pages = pages_copy;
     alloc->external_rel_work = rel_work;
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
@@ -3544,6 +3587,12 @@ int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (!ok) {
         kfree(rel_work);
+        if (pages_copy) {
+            u64 p;
+            for (p = 0; p < count; p++)
+                put_page(pages_copy[p]);
+            kvfree(pages_copy);
+        }
         kvfree(dma_addrs);
         kvfree(alloc);
         nv_rs_rmapi_unreserve(count, true);
@@ -3566,28 +3615,68 @@ int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
     }
     return 0;
 }
+
+int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
+                                      u32 gpu_id, const struct sg_table *sgt,
+                                      u64 size, void (*release_fn)(void *),
+                                      void *release_priv,
+                                      struct module *release_owner);
+int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
+                                      u32 gpu_id, const struct sg_table *sgt,
+                                      u64 size, void (*release_fn)(void *),
+                                      void *release_priv,
+                                      struct module *release_owner)
+{
+    return nv_rs_rmapi_register_external_sgt_internal(
+        client, device, handle, gpu_id, sgt, NULL, 0, size,
+        release_fn, release_priv, release_owner);
+}
 EXPORT_SYMBOL(nv_rs_rmapi_register_external_sgt);
+
+int nv_rs_rmapi_register_external_sgt_pages(
+    u32 client, u32 device, u32 handle, u32 gpu_id,
+    const struct sg_table *sgt, struct page *const *pages, u32 page_count,
+    u64 size, void (*release_fn)(void *), void *release_priv,
+    struct module *release_owner);
+int nv_rs_rmapi_register_external_sgt_pages(
+    u32 client, u32 device, u32 handle, u32 gpu_id,
+    const struct sg_table *sgt, struct page *const *pages, u32 page_count,
+    u64 size, void (*release_fn)(void *), void *release_priv,
+    struct module *release_owner)
+{
+    if (!pages || page_count == 0)
+        return -EINVAL;
+    return nv_rs_rmapi_register_external_sgt_internal(
+        client, device, handle, gpu_id, sgt, pages, page_count, size,
+        release_fn, release_priv, release_owner);
+}
+EXPORT_SYMBOL(nv_rs_rmapi_register_external_sgt_pages);
 #endif
 
 /*
- * Snapshot up to `expected_bytes >> PAGE_SHIFT` page pointers for a retained
- * system allocation `token`, pinning a `get_page()` ref on each returned page.
+ * Snapshot up to `expected_bytes >> PAGE_SHIFT` page pointers and the memory's
+ * cache attribute (`0 = WB, 1 = UC, 2 = WC`) for a retained system allocation
+ * `token`, pinning a `get_page()` ref on each returned page.
  */
 int nv_rs_rmapi_alloc_copy_pages(u64 token, u64 expected_bytes,
                                  struct page ***out_pages,
-                                 u32 *out_page_count);
+                                 u32 *out_page_count,
+                                 u8 *out_cache_mode);
 int nv_rs_rmapi_alloc_copy_pages(u64 token, u64 expected_bytes,
                                  struct page ***out_pages,
-                                 u32 *out_page_count)
+                                 u32 *out_page_count,
+                                 u8 *out_cache_mode)
 {
     struct nv_rs_rmapi_alloc *alloc;
     struct page **pages;
+    struct page *const *src_pages;
     u64 copy_count, i;
 
-    if (!out_pages || !out_page_count)
+    if (!out_pages || !out_page_count || !out_cache_mode)
         return -EINVAL;
     *out_pages = NULL;
     *out_page_count = 0;
+    *out_cache_mode = 0;
 
     if (expected_bytes & ~PAGE_MASK)
         return -EINVAL;
@@ -3597,9 +3686,18 @@ int nv_rs_rmapi_alloc_copy_pages(u64 token, u64 expected_bytes,
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (!alloc)
         return -ENOENT;
-    if (alloc->external_dma || alloc->count == 0) {
+    if (alloc->count == 0) {
         nv_rs_rmapi_alloc_put(alloc);
         return -EINVAL;
+    }
+    if (alloc->external_dma) {
+        if (!alloc->external_pages) {
+            nv_rs_rmapi_alloc_put(alloc);
+            return -EINVAL;
+        }
+        src_pages = alloc->external_pages;
+    } else {
+        src_pages = alloc->pages;
     }
 
     copy_count = expected_bytes ? (expected_bytes >> PAGE_SHIFT) : alloc->count;
@@ -3614,16 +3712,19 @@ int nv_rs_rmapi_alloc_copy_pages(u64 token, u64 expected_bytes,
         return -ENOMEM;
     }
     for (i = 0; i < copy_count; i++) {
-        if (!alloc->pages[i]) {
+        if (!src_pages[i]) {
             while (i-- > 0)
                 put_page(pages[i]);
             kvfree(pages);
             nv_rs_rmapi_alloc_put(alloc);
             return -EINVAL;
         }
-        get_page(alloc->pages[i]);
-        pages[i] = alloc->pages[i];
+        get_page(src_pages[i]);
+        pages[i] = src_pages[i];
     }
+    *out_cache_mode = alloc->external_dma
+        ? 0
+        : (!alloc->kernel_uc ? 0 : ((alloc->user_pinned && alloc->cache == 2) ? 2 : 1));
     nv_rs_rmapi_alloc_put(alloc);
     *out_pages = pages;
     *out_page_count = (u32)copy_count;
@@ -4347,6 +4448,37 @@ static bool nv_rs_dma_addr_needs_sync(struct device *dev, dma_addr_t dma_addr,
 #endif
     return dma_need_sync(dev, dma_addr);
 }
+
+bool nv_rs_rmapi_sgt_needs_sync(struct pci_dev *pdev, const struct sg_table *sgt,
+                                struct page *const *pages, u32 page_count);
+bool nv_rs_rmapi_sgt_needs_sync(struct pci_dev *pdev, const struct sg_table *sgt,
+                                struct page *const *pages, u32 page_count)
+{
+    struct scatterlist *sg;
+    u32 pg = 0;
+    unsigned int i;
+
+    if (!pdev || !sgt || !sgt->sgl || !pages || page_count == 0)
+        return true;
+    for_each_sgtable_dma_sg(sgt, sg, i) {
+        dma_addr_t addr = sg_dma_address(sg);
+        unsigned int len = sg_dma_len(sg);
+        u64 off;
+
+        if ((addr & ~PAGE_MASK) || (len & ~PAGE_MASK))
+            return true;
+        for (off = 0; off < (u64)len; off += PAGE_SIZE) {
+            if (pg >= page_count || !pages[pg])
+                return true;
+            if (nv_rs_dma_addr_needs_sync(&pdev->dev, addr + (dma_addr_t)off,
+                                          pages[pg], 0))
+                return true;
+            pg++;
+        }
+    }
+    return pg != page_count;
+}
+EXPORT_SYMBOL(nv_rs_rmapi_sgt_needs_sync);
 
 /* Checks whether any active non-coherent / bounced (SWIOTLB) streaming DMA mapping
  * of `dm` covering `[ctx->offset, ctx->offset + ctx->length)` requires explicit sync. */

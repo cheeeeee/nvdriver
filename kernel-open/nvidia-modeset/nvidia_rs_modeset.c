@@ -67,7 +67,8 @@ extern int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
 extern int nv_rs_modeset_query_rm_sysmem_pages(u32 h_client, u32 h_memory,
 					      u64 expected_bytes,
 					      struct page ***out_pages,
-					      u32 *out_page_count);
+					      u32 *out_page_count,
+					      u8 *out_cache_mode);
 extern int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
 				   struct nv_rs_modeset_dma_buf *out);
 extern void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf);
@@ -1425,6 +1426,14 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 		vunmap(entry->mem.kmap_addr);
 		entry->mem.kmap_addr = NULL;
 	}
+	if (entry->mem.pages) {
+		for (i = 0; i < entry->mem.page_count; i++) {
+			if (entry->mem.pages[i])
+				put_page(entry->mem.pages[i]);
+		}
+		kvfree(entry->mem.pages);
+		entry->mem.pages = NULL;
+	}
 	if (dev && entry->mem.rm_ctxdma_handle && dev->h_client) {
 		kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
 			    entry->mem.rm_ctxdma_handle);
@@ -1434,14 +1443,6 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 		kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
 			    entry->mem.rm_mem_handle);
 		entry->mem.rm_mem_handle = 0;
-	}
-	if (entry->mem.pages) {
-		for (i = 0; i < entry->mem.page_count; i++) {
-			if (entry->mem.pages[i])
-				__free_page(entry->mem.pages[i]);
-		}
-		kvfree(entry->mem.pages);
-		entry->mem.pages = NULL;
 	}
 	kfree(entry);
 }
@@ -2122,14 +2123,17 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 		} else {
 			struct page **pages = NULL;
 			u32 page_count = 0;
+			u8 cache_mode = 0;
 
 			if (nv_rs_modeset_query_rm_sysmem_pages(dev->h_client, h_mem,
 							aligned_size, &pages,
-							&page_count) == 0 &&
+							&page_count,
+							&cache_mode) == 0 &&
 			    pages && page_count > 0) {
 				entry->mem.is_vidmem = 0;
 				entry->mem.pages = pages;
 				entry->mem.page_count = page_count;
+				entry->mem.cache_mode = cache_mode;
 			}
 		}
 	}
@@ -2191,6 +2195,15 @@ extern int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
 					     void (*release_fn)(void *),
 					     void *release_priv,
 					     struct module *release_owner);
+extern int nv_rs_rmapi_register_external_sgt_pages(u32 client, u32 device,
+						   u32 handle, u32 gpu_id,
+						   const struct sg_table *sgt,
+						   struct page *const *pages,
+						   u32 page_count,
+						   u64 size,
+						   void (*release_fn)(void *),
+						   void *release_priv,
+						   struct module *release_owner);
 
 /* Exact 580.178.04 ExportMemory (`nv-modeset-kernel.o_binary`):
  * issues NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECT_TO_FD (0x00003d05, 24 bytes). */
@@ -2225,7 +2238,9 @@ static int kms_export_memory_fd(struct nv_rs_kms_device *dev,
  * DMA-BUF attachment alive until the FD and all imported RM handles close).
  * Always consumes `(release_priv, release_owner)` on both success and error. */
 static int kms_export_dmabuf_sgt_fd(struct nv_rs_kms_device *dev,
-				    const struct sg_table *sgt, u64 size, u32 fd,
+				    const struct sg_table *sgt,
+				    struct page *const *pages, u32 page_count,
+				    u64 size, u32 fd,
 				    void (*release_fn)(void *),
 				    void *release_priv,
 				    struct module *release_owner)
@@ -2244,10 +2259,15 @@ static int kms_export_dmabuf_sgt_fd(struct nv_rs_kms_device *dev,
 	slot = (u32)(hid & 0xffffU);
 	h_tmp = NV_KMS_H_FB_MEM_BASE + slot;
 
-	ret = nv_rs_rmapi_register_external_sgt(dev->h_client, NV_KMS_H_DEVICE,
-						h_tmp, dev->gpu_id, sgt, size,
-						release_fn, release_priv,
-						release_owner);
+	if (pages && page_count > 0)
+		ret = nv_rs_rmapi_register_external_sgt_pages(
+			dev->h_client, NV_KMS_H_DEVICE, h_tmp, dev->gpu_id,
+			sgt, pages, page_count, size, release_fn, release_priv,
+			release_owner);
+	else
+		ret = nv_rs_rmapi_register_external_sgt(
+			dev->h_client, NV_KMS_H_DEVICE, h_tmp, dev->gpu_id,
+			sgt, size, release_fn, release_priv, release_owner);
 	if (ret != 0)
 		goto err_release;
 

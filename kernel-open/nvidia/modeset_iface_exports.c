@@ -49,7 +49,8 @@ extern int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
 extern int nv_rs_modeset_query_rm_sysmem_pages(u32 h_client, u32 h_memory,
                                               u64 expected_bytes,
                                               struct page ***out_pages,
-                                              u32 *out_page_count);
+                                              u32 *out_page_count,
+                                              u8 *out_cache_mode);
 extern u32 nv_rs_modeset_gsp_register_mem(u32 gpu_id, u32 h_client,
                                           u32 h_device, u32 h_memory,
                                           u32 h_class, u64 phys_addr,

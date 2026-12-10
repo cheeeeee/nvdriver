@@ -31,6 +31,7 @@ unsafe extern "C" {
         expected_bytes: u64,
         out_pages: *mut *mut *mut core::ffi::c_void,
         out_page_count: *mut u32,
+        out_cache_mode: *mut u8,
     ) -> i32;
 }
 
@@ -1129,13 +1130,15 @@ pub unsafe extern "C" fn nv_rs_modeset_query_rm_sysmem_pages(
     expected_bytes: u64,
     out_pages: *mut *mut *mut core::ffi::c_void,
     out_page_count: *mut u32,
+    out_cache_mode: *mut u8,
 ) -> i32 {
     unsafe {
-        if out_pages.is_null() || out_page_count.is_null() {
+        if out_pages.is_null() || out_page_count.is_null() || out_cache_mode.is_null() {
             return -22;
         }
         *out_pages = ptr::null_mut();
         *out_page_count = 0;
+        *out_cache_mode = 0;
         #[cfg(not(nv_rs_edu_guest))]
         {
             if (expected_bytes & 0xfff) != 0 {
@@ -1157,7 +1160,13 @@ pub unsafe extern "C" fn nv_rs_modeset_query_rm_sysmem_pages(
                 }
                 token
             };
-            nv_rs_rmapi_alloc_copy_pages(token, expected_bytes, out_pages, out_page_count)
+            nv_rs_rmapi_alloc_copy_pages(
+                token,
+                expected_bytes,
+                out_pages,
+                out_page_count,
+                out_cache_mode,
+            )
         }
         #[cfg(nv_rs_edu_guest)]
         {

@@ -609,6 +609,39 @@ static struct sg_table *nv_rs_gem_get_sg_table(struct drm_gem_object *obj)
 	return ERR_PTR(-EINVAL);
 }
 
+extern bool nv_rs_rmapi_sgt_needs_sync(struct pci_dev *pdev,
+				       const struct sg_table *sgt,
+				       struct page *const *pages,
+				       u32 page_count);
+
+static void *nv_rs_kms_mem_vmap(struct nv_rs_kms_memory *mem)
+{
+	pgprot_t prot = PAGE_KERNEL;
+
+	if (!mem || !mem->pages || mem->page_count == 0)
+		return NULL;
+	if (mem->kmap_addr)
+		return mem->kmap_addr;
+#ifdef CONFIG_X86
+	if (mem->cache_mode == 2)
+		prot = pgprot_writecombine(PAGE_KERNEL);
+	else if (mem->cache_mode == 1)
+		prot = PAGE_KERNEL_NOCACHE;
+#endif
+	mem->kmap_addr = vmap(mem->pages, mem->page_count, VM_MAP, prot);
+	return mem->kmap_addr;
+}
+
+static pgprot_t nv_rs_kms_mem_mmap_prot(const struct nv_rs_kms_memory *mem,
+					pgprot_t base)
+{
+	if (mem->cache_mode == 2)
+		return pgprot_writecombine(base);
+	if (mem->cache_mode == 1)
+		return pgprot_noncached(base);
+	return base;
+}
+
 #ifdef NV_RS_HAVE_DRM_IOSYS_MAP
 static int nv_rs_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map)
 {
@@ -629,15 +662,10 @@ static int nv_rs_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map)
 			return 0;
 		}
 		if (nv_gem->kms_mem->pages) {
-			if (!nv_gem->kms_mem->kmap_addr) {
-				vaddr = vmap(nv_gem->kms_mem->pages,
-					     nv_gem->kms_mem->page_count,
-					     VM_MAP, PAGE_KERNEL);
-				if (!vaddr)
-					return -ENOMEM;
-				nv_gem->kms_mem->kmap_addr = vaddr;
-			}
-			iosys_map_set_vaddr(map, nv_gem->kms_mem->kmap_addr);
+			vaddr = nv_rs_kms_mem_vmap(nv_gem->kms_mem);
+			if (!vaddr)
+				return -ENOMEM;
+			iosys_map_set_vaddr(map, vaddr);
 			return 0;
 		}
 	}
@@ -757,6 +785,9 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 	vma->vm_flags |= VM_DONTEXPAND | VM_DONTDUMP;
 #endif
 	vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
+	if (nv_gem->kind == NV_RS_GEM_NVKMS && nv_gem->kms_mem)
+		vma->vm_page_prot = nv_rs_kms_mem_mmap_prot(nv_gem->kms_mem,
+							    vma->vm_page_prot);
 	return 0;
 }
 
@@ -1499,6 +1530,16 @@ static int nv_rs_export_nvkms_sysmem_pages(struct drm_device *dev,
 		return ret;
 	}
 
+	if (nv_rs_rmapi_sgt_needs_sync(nv_dev->pdev, sgt,
+				       nv_gem->kms_mem->pages,
+				       nv_gem->kms_mem->page_count)) {
+		dma_unmap_sgtable(&nv_dev->pdev->dev, sgt, DMA_BIDIRECTIONAL, 0);
+		sg_free_table(sgt);
+		kfree(sgt);
+		kfree(rel);
+		return -EOPNOTSUPP;
+	}
+
 	if (!try_module_get(THIS_MODULE)) {
 		dma_unmap_sgtable(&nv_dev->pdev->dev, sgt, DMA_BIDIRECTIONAL, 0);
 		sg_free_table(sgt);
@@ -1511,8 +1552,10 @@ static int nv_rs_export_nvkms_sysmem_pages(struct drm_device *dev,
 	rel->obj = obj;
 	rel->dma_dev = &nv_dev->pdev->dev;
 	rel->sgt = sgt;
-	return nv_kms.export_dmabuf_sgt_fd(nv_dev->kms_dev, sgt, obj->size,
-					   export_fd,
+	return nv_kms.export_dmabuf_sgt_fd(nv_dev->kms_dev, sgt,
+					   nv_gem->kms_mem->pages,
+					   nv_gem->kms_mem->page_count,
+					   obj->size, export_fd,
 					   nv_rs_drm_nvkms_sgt_release, rel,
 					   THIS_MODULE);
 }
@@ -1647,6 +1690,7 @@ static int nv_rs_ioctl_gem_export_dmabuf_memory(struct drm_device *dev,
 	drm_gem_object_get(obj);
 	ret = nv_kms.export_dmabuf_sgt_fd(nv_dev->kms_dev,
 					  nv_gem->import_sgt,
+					  NULL, 0,
 					  obj->size,
 					  export_fd,
 					  nv_rs_drm_gem_ext_release,
@@ -1814,15 +1858,9 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 			mem->kmap_addr = (void __force *)io;
 		}
 	} else if (mem->pages) {
-		if (!mem->kmap_addr) {
-			void *vaddr = vmap(mem->pages, mem->page_count,
-					   VM_MAP, PAGE_KERNEL);
-
-			if (!vaddr) {
-				ret = -ENOMEM;
-				goto err_free_mem;
-			}
-			mem->kmap_addr = vaddr;
+		if (!nv_rs_kms_mem_vmap(mem)) {
+			ret = -ENOMEM;
+			goto err_free_mem;
 		}
 	} else {
 		ret = -EINVAL;

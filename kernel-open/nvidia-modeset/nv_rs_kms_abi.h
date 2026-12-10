@@ -140,6 +140,7 @@ struct nv_rs_kms_memory {
 	u8  compressible;
 	u8  is_vidmem;
 	u8  no_scanout;
+	u8  cache_mode; /* 0 = WB cached, 1 = UC uncached, 2 = WC write-combined */
 	u64 vram_offset;
 	u64 vram_token;
 	u64 bar1_phys;
@@ -221,7 +222,9 @@ struct nv_rs_kms_ops {
 	 * `(release_priv, release_owner)` pinned until the last RM ref drops).
 	 * Always consumes `(release_priv, release_owner)` on both success and error. */
 	int (*export_dmabuf_sgt_fd)(struct nv_rs_kms_device *dev,
-				    const struct sg_table *sgt, u64 size, u32 fd,
+				    const struct sg_table *sgt,
+				    struct page *const *pages, u32 page_count,
+				    u64 size, u32 fd,
 				    void (*release_fn)(void *),
 				    void *release_priv,
 				    struct module *release_owner);
