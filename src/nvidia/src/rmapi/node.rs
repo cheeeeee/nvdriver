@@ -553,7 +553,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 top.len() >= 20
                     && self
                         .server
-                        .may_dup_from(caller, word(top, 12), word(top, 16))
+                        .may_dup_from(caller, word(top, 0), word(top, 12), word(top, 16))
             }
             _ => true,
         }
