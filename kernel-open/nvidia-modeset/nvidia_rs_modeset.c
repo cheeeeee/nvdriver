@@ -64,6 +64,10 @@ extern int nv_rs_modeset_vram_bar1_info(u32 gpu_id, u64 vram_offset, u64 size,
 					u64 *out_bar1_phys);
 extern int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
 				      struct nv_rs_modeset_vram_alloc *out);
+extern int nv_rs_modeset_query_rm_sysmem_pages(u32 h_client, u32 h_memory,
+					      u64 expected_bytes,
+					      struct page ***out_pages,
+					      u32 *out_page_count);
 extern int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
 				   struct nv_rs_modeset_dma_buf *out);
 extern void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf);
@@ -2114,6 +2118,18 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 					kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_mem);
 					return NULL;
 				}
+			}
+		} else {
+			struct page **pages = NULL;
+			u32 page_count = 0;
+
+			if (nv_rs_modeset_query_rm_sysmem_pages(dev->h_client, h_mem,
+							aligned_size, &pages,
+							&page_count) == 0 &&
+			    pages && page_count > 0) {
+				entry->mem.is_vidmem = 0;
+				entry->mem.pages = pages;
+				entry->mem.page_count = page_count;
 			}
 		}
 	}

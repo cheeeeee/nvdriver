@@ -1440,6 +1440,83 @@ static int nv_rs_ioctl_gem_import_userspace_memory(struct drm_device *dev,
 	return ret;
 }
 
+struct nv_rs_drm_nvkms_sgt_rel {
+	struct drm_gem_object *obj;
+	struct device *dma_dev;
+	struct sg_table *sgt;
+};
+
+static void nv_rs_drm_nvkms_sgt_release(void *priv)
+{
+	struct nv_rs_drm_nvkms_sgt_rel *rel = priv;
+
+	if (!rel)
+		return;
+	if (rel->sgt) {
+		if (rel->dma_dev)
+			dma_unmap_sgtable(rel->dma_dev, rel->sgt,
+					  DMA_BIDIRECTIONAL, 0);
+		sg_free_table(rel->sgt);
+		kfree(rel->sgt);
+	}
+	if (rel->obj)
+		drm_gem_object_put(rel->obj);
+	kfree(rel);
+}
+
+static int nv_rs_export_nvkms_sysmem_pages(struct drm_device *dev,
+					   struct nv_rs_drm_device *nv_dev,
+					   struct drm_gem_object *obj,
+					   struct nv_rs_gem_object *nv_gem,
+					   u32 export_fd)
+{
+	struct nv_rs_drm_nvkms_sgt_rel *rel;
+	struct sg_table *sgt;
+	int ret;
+
+	if (!nv_kms.export_dmabuf_sgt_fd)
+		return -EOPNOTSUPP;
+	if (!nv_dev->kms_dev || !nv_dev->pdev ||
+	    obj->size == 0 || (obj->size & (PAGE_SIZE - 1)))
+		return -EINVAL;
+
+	rel = kzalloc(sizeof(*rel), GFP_KERNEL);
+	if (!rel)
+		return -ENOMEM;
+
+	sgt = drm_prime_pages_to_sg(dev, nv_gem->kms_mem->pages,
+				    nv_gem->kms_mem->page_count);
+	if (IS_ERR(sgt)) {
+		kfree(rel);
+		return PTR_ERR(sgt);
+	}
+
+	ret = dma_map_sgtable(&nv_dev->pdev->dev, sgt, DMA_BIDIRECTIONAL, 0);
+	if (ret) {
+		sg_free_table(sgt);
+		kfree(sgt);
+		kfree(rel);
+		return ret;
+	}
+
+	if (!try_module_get(THIS_MODULE)) {
+		dma_unmap_sgtable(&nv_dev->pdev->dev, sgt, DMA_BIDIRECTIONAL, 0);
+		sg_free_table(sgt);
+		kfree(sgt);
+		kfree(rel);
+		return -ENODEV;
+	}
+
+	drm_gem_object_get(obj);
+	rel->obj = obj;
+	rel->dma_dev = &nv_dev->pdev->dev;
+	rel->sgt = sgt;
+	return nv_kms.export_dmabuf_sgt_fd(nv_dev->kms_dev, sgt, obj->size,
+					   export_fd,
+					   nv_rs_drm_nvkms_sgt_release, rel,
+					   THIS_MODULE);
+}
+
 static int nv_rs_ioctl_gem_export_nvkms_memory(struct drm_device *dev, void *data,
 					       struct drm_file *file_priv)
 {
@@ -1471,7 +1548,13 @@ static int nv_rs_ioctl_gem_export_nvkms_memory(struct drm_device *dev, void *dat
 			ret = -EFAULT;
 			goto out;
 		}
-		if (nv_kms.export_memory_fd)
+		if (nv_gem->kms_mem->rm_mem_handle == 0 &&
+		    !nv_gem->kms_mem->is_vidmem &&
+		    nv_gem->kms_mem->pages &&
+		    nv_gem->kms_mem->page_count > 0)
+			ret = nv_rs_export_nvkms_sysmem_pages(dev, nv_dev, obj,
+							      nv_gem, export_fd);
+		else if (nv_kms.export_memory_fd)
 			ret = nv_kms.export_memory_fd(nv_dev->kms_dev,
 						      nv_gem->kms_mem, export_fd);
 		else

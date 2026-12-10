@@ -25,6 +25,13 @@ unsafe extern "C" {
     fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32) -> i32;
     fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32);
     fn nv_rs_rmapi_os_free_pages(token: u64);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_alloc_copy_pages(
+        token: u64,
+        expected_bytes: u64,
+        out_pages: *mut *mut *mut core::ffi::c_void,
+        out_page_count: *mut u32,
+    ) -> i32;
 }
 
 /// Registered `NVOS61` (`0x3d` `Nv04AddVblankCallbackKernel`) callback entry for stock `nvidia-modeset.ko`.
@@ -1104,6 +1111,57 @@ pub unsafe extern "C" fn nv_rs_modeset_query_rm_mem(
         {
             let _ = (h_client, h_memory);
             *out = NvRsModesetVramAlloc::default();
+            -19
+        }
+    }
+}
+
+/// Resolves a client-owned system-memory RM handle (`0x003e` / `0x0047` / `0x00003d06`)
+/// into retained Linux `struct page *` references for `nvidia_rs_modeset.ko` / DRM export.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`, dropped before
+/// retaining pages under `nv_rs_rmapi_alloc_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_query_rm_sysmem_pages(
+    h_client: u32,
+    h_memory: u32,
+    expected_bytes: u64,
+    out_pages: *mut *mut *mut core::ffi::c_void,
+    out_page_count: *mut u32,
+) -> i32 {
+    unsafe {
+        if out_pages.is_null() || out_page_count.is_null() {
+            return -22;
+        }
+        *out_pages = ptr::null_mut();
+        *out_page_count = 0;
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            if (expected_bytes & 0xfff) != 0 {
+                return -22;
+            }
+            let token = {
+                let _guard = LockGuard::acquire();
+                let _node_guard = RmapiNodeLockGuard::acquire();
+                let Some((is_video, _gpu, token, size, _)) =
+                    crate::rmapi_node::lookup_memory(h_client, h_memory)
+                else {
+                    return -2;
+                };
+                if is_video {
+                    return -19;
+                }
+                if expected_bytes != 0 && size < expected_bytes {
+                    return -22;
+                }
+                token
+            };
+            nv_rs_rmapi_alloc_copy_pages(token, expected_bytes, out_pages, out_page_count)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (h_client, h_memory, expected_bytes);
             -19
         }
     }

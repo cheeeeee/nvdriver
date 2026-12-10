@@ -3569,6 +3569,67 @@ int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
 EXPORT_SYMBOL(nv_rs_rmapi_register_external_sgt);
 #endif
 
+/*
+ * Snapshot up to `expected_bytes >> PAGE_SHIFT` page pointers for a retained
+ * system allocation `token`, pinning a `get_page()` ref on each returned page.
+ */
+int nv_rs_rmapi_alloc_copy_pages(u64 token, u64 expected_bytes,
+                                 struct page ***out_pages,
+                                 u32 *out_page_count);
+int nv_rs_rmapi_alloc_copy_pages(u64 token, u64 expected_bytes,
+                                 struct page ***out_pages,
+                                 u32 *out_page_count)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    struct page **pages;
+    u64 copy_count, i;
+
+    if (!out_pages || !out_page_count)
+        return -EINVAL;
+    *out_pages = NULL;
+    *out_page_count = 0;
+
+    if (expected_bytes & ~PAGE_MASK)
+        return -EINVAL;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_alloc_reg_retain(token);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (!alloc)
+        return -ENOENT;
+    if (alloc->external_dma || alloc->count == 0) {
+        nv_rs_rmapi_alloc_put(alloc);
+        return -EINVAL;
+    }
+
+    copy_count = expected_bytes ? (expected_bytes >> PAGE_SHIFT) : alloc->count;
+    if (copy_count == 0 || copy_count > alloc->count || copy_count > (u64)UINT_MAX) {
+        nv_rs_rmapi_alloc_put(alloc);
+        return -EINVAL;
+    }
+
+    pages = kvcalloc((size_t)copy_count, sizeof(struct page *), GFP_KERNEL);
+    if (!pages) {
+        nv_rs_rmapi_alloc_put(alloc);
+        return -ENOMEM;
+    }
+    for (i = 0; i < copy_count; i++) {
+        if (!alloc->pages[i]) {
+            while (i-- > 0)
+                put_page(pages[i]);
+            kvfree(pages);
+            nv_rs_rmapi_alloc_put(alloc);
+            return -EINVAL;
+        }
+        get_page(alloc->pages[i]);
+        pages[i] = alloc->pages[i];
+    }
+    nv_rs_rmapi_alloc_put(alloc);
+    *out_pages = pages;
+    *out_page_count = (u32)copy_count;
+    return 0;
+}
+
 /* nv_alloc_pages: `count` zeroed 4 KiB pages. Granules other than 4 KiB and contiguous
  * runs of more than one page are not provided. */
 u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, u64 *token)
