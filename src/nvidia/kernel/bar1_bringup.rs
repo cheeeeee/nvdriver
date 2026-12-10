@@ -744,6 +744,7 @@ struct RuntimeHoldState {
     mapped_va: Option<u64>,
     saved_pramin_window: Option<u32>,
     default_us: u32,
+    space_torndown: bool,
     flush: Option<RuntimeFlush>,
 }
 
@@ -813,6 +814,7 @@ impl DeferredRuntimeHold {
             if !retire_engine() {
                 return Err(-16);
             }
+            state.space_torndown = true;
             release_runtime_space(&mut state.space, &mut state.mapped_va, &state.plan, &mut io)
                 .map_err(|_| -5)
         });
@@ -822,6 +824,11 @@ impl DeferredRuntimeHold {
 
     pub(crate) fn confirm_bar2_disabled(&mut self) {
         self.state().bar2_disable_pending = false;
+    }
+
+    pub(crate) fn translations_torndown(&self) -> bool {
+        let state = unsafe { self.0.pointer.cast::<RuntimeHoldState>().as_ref() };
+        state.space_torndown
     }
 
     #[cfg(test)]

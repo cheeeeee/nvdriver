@@ -80,7 +80,7 @@ extern int nv_rs_modeset_vram_bar1_info(u32 gpu_id, u64 vram_offset, u64 size,
 extern int nv_rs_modeset_bar1_map(u32 gpu_id, u64 vram_offset, u64 size,
 				  u64 *out_bar1_phys, u64 *out_cookie);
 extern void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie);
-extern void nv_rs_modeset_register_bar1_revoke(void (*fn)(u32 gpu_id));
+extern void nv_rs_modeset_register_bar1_revoke(int (*fn)(u32 gpu_id, u32 op, bool has_deadline, unsigned long deadline));
 extern int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
 				      struct nv_rs_modeset_vram_alloc *out);
 extern int nv_rs_modeset_import_rm_file(u32 h_client, struct file *filp, u32 h_parent,
@@ -836,6 +836,11 @@ struct nv_rs_kms_mem_entry {
 	/* Filled only when this module unloads with the entry still retained (kms_park_retained_mem_list):
 	 * the core module then owns the backing and the entry's allocation, and frees both. */
 	struct nv_rs_modeset_sysmem_park park;
+	/* Intrusive zero-allocation deferred BAR1 ref release (under kms_deferred_put_lock). */
+	struct list_head bar1_put_link;
+	struct nv_rs_kms_device *bar1_put_dev;
+	unsigned int bar1_deferred_puts;
+	bool bar1_put_queued;
 };
 
 static DEFINE_SPINLOCK(nv_rs_kms_disowned_lock);
@@ -1040,6 +1045,10 @@ struct nv_rs_kms_device {
 	u64 dsc_teardown_gen;            /* bumped under nv_rs_kms_lock on cleanup/reuse */
 	struct mutex conn_probe_lock;    /* serializes RM GET_CONNECT_STATE sample + publish */
 	struct nv_rs_kms_retained_session *session_retention;
+	/* Intrusive zero-allocation deferred BAR1 ref release (under kms_deferred_put_lock). */
+	struct list_head bar1_put_link;
+	unsigned int bar1_deferred_puts;
+	bool bar1_put_queued;
 	int hotplug_irq_slot;
 	struct work_struct hotplug_work;
 	atomic_t hotplug_dpy_mask;       /* plug mask not yet taken by hotplug_work */
@@ -1054,6 +1063,7 @@ struct nv_rs_kms_device {
 	u64 bar1_revoke_epoch;
 	struct ida fb_slot_ida;
 	struct mutex scanout_bind_lock;
+	bool bar1_quiesced;
 	/* Serializes hardware head commits per GPU so a slow commit / Core wait
 	 * on one GPU never blocks global nv_rs_kms_lock or other GPUs (#1650).
 	 * Lock order: nv_rs_kms_open_lock -> dev->commit_lock -> nv_rs_kms_lock. */
@@ -1612,9 +1622,9 @@ static void kms_vblank_sem_start(struct nv_rs_kms_head_state *hs)
 	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 }
 
-/* Stock VblankSemControlWrite: publish vblankCount, then release the semaphore. */
-static void kms_vblank_sem_write(struct nv_rs_kms_vblank_sem *s, u32 head, u64 vblank_count,
-				 bool accel)
+/* Stock VblankSemControlWrite; caller holds s->mem->bar1_lock when s->mem->is_vidmem. */
+static void kms_vblank_sem_write_locked(struct nv_rs_kms_vblank_sem *s, u32 head,
+					u64 vblank_count, bool accel)
 {
 	volatile struct nv_rs_kms_vblank_sem_data_one_head *d;
 	u32 req;
@@ -1631,6 +1641,19 @@ static void kms_vblank_sem_write(struct nv_rs_kms_vblank_sem *s, u32 head, u64 v
 	s->prev_vblank[head] = vblank_count;
 }
 
+static void kms_vblank_sem_write(struct nv_rs_kms_vblank_sem *s, u32 head, u64 vblank_count,
+				 bool accel)
+{
+	if (s->mem && s->mem->is_vidmem) {
+		mutex_lock(&s->mem->bar1_lock);
+		if (!s->mem->bar1_revoked && !s->mem->bar1_suspended)
+			kms_vblank_sem_write_locked(s, head, vblank_count, accel);
+		mutex_unlock(&s->mem->bar1_lock);
+		return;
+	}
+	kms_vblank_sem_write_locked(s, head, vblank_count, accel);
+}
+
 /* Stock VblankSemControlCallback; caller holds nv_rs_kms_lock. */
 static void kms_vblank_sem_process_locked(struct nv_rs_kms_device *dev, u32 head,
 					  u64 vblank_count)
@@ -1639,11 +1662,23 @@ static void kms_vblank_sem_process_locked(struct nv_rs_kms_device *dev, u32 head
 
 	list_for_each_entry(s, &dev->vblank_sem_list, dev_link) {
 		volatile struct nv_rs_kms_vblank_sem_data_one_head *d;
+		bool locked = false;
 		u32 req;
 		u32 action;
 
-		if (!s->data)
+		if (s->mem && s->mem->is_vidmem) {
+			mutex_lock(&s->mem->bar1_lock);
+			if (s->mem->bar1_revoked || s->mem->bar1_suspended) {
+				mutex_unlock(&s->mem->bar1_lock);
+				continue;
+			}
+			locked = true;
+		}
+		if (!s->data) {
+			if (locked)
+				mutex_unlock(&s->mem->bar1_lock);
 			continue;
+		}
 		d = &s->data[head];
 		req = d->request_counter;
 		mb();
@@ -1652,7 +1687,9 @@ static void kms_vblank_sem_process_locked(struct nv_rs_kms_device *dev, u32 head
 		if (action == NV_RS_KMS_VBLANK_SEM_UPDATE_COUNT)
 			d->vblank_count = vblank_count;
 		else if (action == NV_RS_KMS_VBLANK_SEM_RELEASE)
-			kms_vblank_sem_write(s, head, vblank_count, false);
+			kms_vblank_sem_write_locked(s, head, vblank_count, false);
+		if (locked)
+			mutex_unlock(&s->mem->bar1_lock);
 	}
 }
 
@@ -1869,6 +1906,7 @@ static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask)
 /* ---- Callbacks from nvidia_rs.ko ---- */
 
 static void nv_rs_modeset_revoke_gpu_devices(u32 gpu_id);
+static void kms_bar1_quiesce_reset_locked(u32 gpu_id);
 
 static void nv_rs_ms_cb_probe(const struct nv_rs_modeset_gpu_info *info)
 {
@@ -1876,13 +1914,20 @@ static void nv_rs_ms_cb_probe(const struct nv_rs_modeset_gpu_info *info)
 		return;
 	/* a GPU registered again at this address takes opens again */
 	kms_set_gpu_removing(info->gpu_id, false);
+	if (info->gpu_id) {
+		mutex_lock(&nv_rs_kms_lock);
+		kms_bar1_quiesce_reset_locked(info->gpu_id);
+		mutex_unlock(&nv_rs_kms_lock);
+	}
 	down_read(&nv_rs_drm_lifecycle_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_probe)
 		nv_rs_drm_cbs.gpu_probe(info->gpu_id);
 	up_read(&nv_rs_drm_lifecycle_rwsem);
 }
 
-static void kms_revoke_bar1(u32 gpu_id, bool include_static);
+static int kms_revoke_bar1_deadline(u32 gpu_id, bool include_static,
+				    bool permanent, bool runtime_owner,
+				    bool has_deadline, unsigned long deadline);
 
 /*
  * The GPU goes (nvidia_rs's removal, before it waits for this GPU's modeset opens to be given back). No new reference
@@ -1894,15 +1939,35 @@ static void kms_revoke_bar1(u32 gpu_id, bool include_static);
  */
 static void nv_rs_ms_cb_remove(u32 gpu_id)
 {
+	unsigned long next_log = jiffies + 10 * HZ;
+	int rc;
+
 	kms_set_gpu_removing(gpu_id, true);
+	/* Revoke and drain all static and dynamic BAR1 mappings (including external
+	 * PRIME vidmem DMA-BUF revokers) BEFORE gpu_remove detaches GEM revokers and
+	 * frees KMS memory (#1525). Keep retrying until every importer has acquired
+	 * invalidation, retired its fences, and unmapped, matching native DMA-BUF
+	 * removal semantics so no live BAR1 mapping can outlive GPU handoff. */
+	for (;;) {
+		rc = kms_revoke_bar1_deadline(gpu_id, true, true, false,
+					      true, jiffies + 10 * HZ);
+		if (rc != -EBUSY)
+			break;
+		if (time_after_eq(jiffies, next_log)) {
+			pr_warn("nvidia_rs_modeset: still waiting for BAR1 drain on removed GPU 0x%08x\n",
+				gpu_id);
+			next_log = jiffies + 10 * HZ;
+		}
+		msleep(10);
+	}
+	if (rc) {
+		pr_warn("nvidia_rs_modeset: BAR1 revoke on removed GPU 0x%08x returned %d\n",
+			gpu_id, rc);
+	}
 	down_read(&nv_rs_drm_lifecycle_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_remove)
 		nv_rs_drm_cbs.gpu_remove(gpu_id);
 	up_read(&nv_rs_drm_lifecycle_rwsem);
-	/* Revoke all static and dynamic BAR1 mappings (and synchronously drain active
-	 * static BAR1 kernel vmap holders) BEFORE nv_rs_rmapi_gpu_remove() releases
-	 * device-bound VRAM (#1525). */
-	kms_revoke_bar1(gpu_id, true);
 	nv_rs_modeset_revoke_gpu_devices(gpu_id);
 }
 
@@ -2927,6 +2992,7 @@ static bool kms_has_closing_device(u32 gpu_id)
 }
 
 static void kms_put_device_locked(struct nv_rs_kms_device *dev);
+static bool kms_bar1_quiesce_active_locked(u32 gpu_id);
 
 static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 {
@@ -3030,6 +3096,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		mutex_unlock(&nv_rs_kms_open_lock);
 		return -ENOMEM;
 	}
+	INIT_LIST_HEAD(&dev->bar1_put_link);
 
 	INIT_LIST_HEAD(&dev->closing_link);
 	mutex_init(&dev->conn_probe_lock);
@@ -3177,6 +3244,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	}
 
 	mutex_lock(&nv_rs_kms_lock);
+	dev->bar1_quiesced = kms_bar1_quiesce_active_locked(gpu_id);
 	if (dev->h_client != 0U)
 		kms_dp_adopt_retained_cleanups_locked(dev);
 	/* A removal that began while this device was being set up found it on no list: it marked the creation
@@ -3198,6 +3266,7 @@ static void kms_init_mem_entry_sync(struct nv_rs_kms_mem_entry *entry)
 	mutex_init(&entry->mem.bar1_lock);
 	mutex_init(&entry->mem.bar1_revoke_lock);
 	INIT_LIST_HEAD(&entry->mem.bar1_revokers);
+	INIT_LIST_HEAD(&entry->bar1_put_link);
 }
 
 static void kms_destroy_mem_entry_sync(struct nv_rs_kms_mem_entry *entry)
@@ -3206,31 +3275,182 @@ static void kms_destroy_mem_entry_sync(struct nv_rs_kms_mem_entry *entry)
 	mutex_destroy(&entry->mem.bar1_revoke_lock);
 }
 
-static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *mem)
+static bool kms_mutex_lock_until(struct mutex *lock, unsigned long deadline);
+
+static int kms_zap_mem_bar1_revokers_until(struct nv_rs_kms_memory *mem,
+					   unsigned long deadline,
+					   bool permanent)
 {
 	struct nv_rs_kms_bar1_revoker *rev;
 	void __iomem *unmap_io = NULL;
+	int ret = 0;
 
-	/* Mark revoked under bar1_lock so any in-flight fault finishes vmf_insert_pfn()
-	 * before we zap all VMAs via unmap_mapping_range(), and any subsequent fault
-	 * observes bar1_revoked == true and returns VM_FAULT_SIGBUS. */
-	mutex_lock(&mem->bar1_lock);
-	mem->bar1_revoked = true;
-	if (mem->is_vidmem && mem->kmap_addr) {
-		unmap_io = (void __iomem __force *)mem->kmap_addr;
-		mem->kmap_addr = NULL;
+	/* Mark revoked or peer-suspended under bar1_lock. Reversible prepare
+	 * (`!permanent`) only sets bar1_peer_suspended so DRM GEM CPU clients
+	 * remain unaffected while waiting for peer DMA-BUF drains. */
+	if (!time_after(deadline, jiffies) ||
+	    !kms_mutex_lock_until(&mem->bar1_lock, deadline))
+		return -EBUSY;
+	if (permanent) {
+		mem->bar1_revoked = true;
+		mem->bar1_suspended = false;
+		mem->bar1_peer_suspended = false;
+	} else {
+		mem->bar1_peer_suspended = true;
 	}
 	mutex_unlock(&mem->bar1_lock);
 
-	mutex_lock(&mem->bar1_revoke_lock);
+	if (!time_after(deadline, jiffies) ||
+	    !kms_mutex_lock_until(&mem->bar1_revoke_lock, deadline))
+		return -EBUSY;
 	list_for_each_entry(rev, &mem->bar1_revokers, link) {
-		if (rev->revoke)
-			rev->revoke(rev);
+		if (rev->revoke) {
+			int err = rev->revoke(rev, deadline, permanent);
+
+			if (err && !ret)
+				ret = err;
+		}
 	}
 	mutex_unlock(&mem->bar1_revoke_lock);
 
-	if (unmap_io)
-		iounmap(unmap_io);
+	/* Keep mem->kmap_addr mapped until every revoker confirms it dropped
+	 * its cached pointer (e.g. s->data); retries or free own the unmap. */
+	if (permanent && ret == 0) {
+		if (!time_after(deadline, jiffies) ||
+		    !kms_mutex_lock_until(&mem->bar1_lock, deadline))
+			return -EBUSY;
+		if (mem->is_vidmem && mem->kmap_addr) {
+			unmap_io = (void __iomem __force *)mem->kmap_addr;
+			mem->kmap_addr = NULL;
+		}
+		mutex_unlock(&mem->bar1_lock);
+		if (unmap_io)
+			iounmap(unmap_io);
+	}
+	return ret;
+}
+
+static int kms_commit_mem_bar1_revokers(struct nv_rs_kms_memory *mem,
+					bool permanent,
+					bool has_deadline,
+					unsigned long deadline)
+{
+	struct nv_rs_kms_bar1_revoker *rev;
+	void __iomem *unmap_io = NULL;
+	int ret = 0;
+
+	if (!mem)
+		return 0;
+	if (has_deadline) {
+		if (!time_after(deadline, jiffies) ||
+		    !kms_mutex_lock_until(&mem->bar1_lock, deadline))
+			return -EBUSY;
+	} else {
+		mutex_lock(&mem->bar1_lock);
+	}
+	if (permanent) {
+		mem->bar1_revoked = true;
+		mem->bar1_suspended = false;
+		mem->bar1_peer_suspended = false;
+	} else if (!mem->bar1_revoked) {
+		mem->bar1_suspended = true;
+		mem->bar1_peer_suspended = false;
+	}
+	mutex_unlock(&mem->bar1_lock);
+
+	if (has_deadline) {
+		if (!time_after(deadline, jiffies) ||
+		    !kms_mutex_lock_until(&mem->bar1_revoke_lock, deadline))
+			return -EBUSY;
+	} else {
+		mutex_lock(&mem->bar1_revoke_lock);
+	}
+	list_for_each_entry(rev, &mem->bar1_revokers, link) {
+		if (rev->commit) {
+			int err = rev->commit(rev, permanent, has_deadline, deadline);
+
+			if (err && !ret)
+				ret = err;
+		}
+	}
+	mutex_unlock(&mem->bar1_revoke_lock);
+
+	if (permanent && ret == 0) {
+		if (has_deadline) {
+			if (!time_after(deadline, jiffies) ||
+			    !kms_mutex_lock_until(&mem->bar1_lock, deadline))
+				return -EBUSY;
+		} else {
+			mutex_lock(&mem->bar1_lock);
+		}
+		if (mem->is_vidmem && mem->kmap_addr) {
+			unmap_io = (void __iomem __force *)mem->kmap_addr;
+			mem->kmap_addr = NULL;
+		}
+		mutex_unlock(&mem->bar1_lock);
+		if (unmap_io)
+			iounmap(unmap_io);
+	}
+	return ret;
+}
+
+static bool kms_restore_mem_bar1_revokers(u32 gpu_id, struct nv_rs_kms_memory *mem,
+					  bool has_deadline, unsigned long deadline)
+{
+	struct nv_rs_kms_bar1_revoker *rev;
+	bool keep_revoked;
+
+	if (!mem)
+		return true;
+	/* Recheck quiesce state under nv_rs_kms_lock -> bar1_lock so a deferred
+	 * rollback worker can never clear a hold installed by a later suspend/commit. */
+	if (has_deadline) {
+		if (!time_after(deadline, jiffies) ||
+		    !kms_mutex_lock_until(&nv_rs_kms_lock, deadline))
+			return false;
+		if (!time_after(deadline, jiffies) ||
+		    !kms_mutex_lock_until(&mem->bar1_lock, deadline)) {
+			mutex_unlock(&nv_rs_kms_lock);
+			return false;
+		}
+	} else {
+		mutex_lock(&nv_rs_kms_lock);
+		mutex_lock(&mem->bar1_lock);
+	}
+	keep_revoked = mem->bar1_revoked || kms_bar1_quiesce_active_locked(gpu_id);
+	if (!keep_revoked) {
+		mem->bar1_suspended = false;
+		mem->bar1_peer_suspended = false;
+	}
+	mutex_unlock(&mem->bar1_lock);
+	mutex_unlock(&nv_rs_kms_lock);
+	if (keep_revoked)
+		return true;
+
+	if (has_deadline) {
+		if (!time_after(deadline, jiffies) ||
+		    !kms_mutex_lock_until(&mem->bar1_revoke_lock, deadline))
+			return false;
+		if (!time_after(deadline, jiffies) ||
+		    !kms_mutex_lock_until(&mem->bar1_lock, deadline)) {
+			mutex_unlock(&mem->bar1_revoke_lock);
+			return false;
+		}
+	} else {
+		mutex_lock(&mem->bar1_revoke_lock);
+		mutex_lock(&mem->bar1_lock);
+	}
+	keep_revoked = mem->bar1_revoked || mem->bar1_suspended ||
+		       mem->bar1_peer_suspended;
+	mutex_unlock(&mem->bar1_lock);
+	if (!keep_revoked) {
+		list_for_each_entry(rev, &mem->bar1_revokers, link) {
+			if (rev->restore)
+				rev->restore(rev);
+		}
+	}
+	mutex_unlock(&mem->bar1_revoke_lock);
+	return true;
 }
 
 static bool kms_release_entry_rm_handles(struct nv_rs_kms_device *dev,
@@ -3391,6 +3611,28 @@ static void kms_park_retained_mem_list(struct list_head *list, u32 gpu_id, u32 h
 	}
 }
 
+static DEFINE_SPINLOCK(nv_rs_kms_quarantined_lock);
+static LIST_HEAD(nv_rs_kms_quarantined_vidmem);
+
+static void kms_quarantined_vidmem_free_all(void)
+{
+	LIST_HEAD(reclaim);
+	struct nv_rs_kms_mem_entry *entry, *tmp;
+	unsigned long flags;
+
+	/* At module exit all DRM/NVKMS consumers are gone, so reclaim any
+	 * quarantined vidmem descriptors instead of abandoning the list head. */
+	spin_lock_irqsave(&nv_rs_kms_quarantined_lock, flags);
+	list_splice_init(&nv_rs_kms_quarantined_vidmem, &reclaim);
+	spin_unlock_irqrestore(&nv_rs_kms_quarantined_lock, flags);
+
+	list_for_each_entry_safe(entry, tmp, &reclaim, link) {
+		list_del_init(&entry->link);
+		kms_destroy_mem_entry_sync(entry);
+		kfree(entry);
+	}
+}
+
 static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 				  struct nv_rs_kms_mem_entry *entry)
 {
@@ -3398,29 +3640,54 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 		return;
 	if (entry->mem.is_vidmem) {
 		void __iomem *kmap_io = NULL;
+		bool drain_failed = READ_ONCE(entry->mem.bar1_drain_failed);
+		bool bar1_drained = !entry->mem.bar1_phys || entry->mem.bar1_zap_done;
 
-		if (entry->mem.bar1_phys)
-			kms_zap_mem_bar1_revokers(&entry->mem);
-		mutex_lock(&entry->mem.bar1_lock);
-		if (entry->mem.kmap_addr) {
-			kmap_io = (void __iomem __force *)entry->mem.kmap_addr;
-			entry->mem.kmap_addr = NULL;
+		/* Never treat an already-failed drain (possibly with an empty revoker
+		 * list after GEM detach) as drained. */
+		if (!bar1_drained && !drain_failed) {
+			unsigned long zap_deadline = jiffies + 10 * HZ;
+
+			if (kms_zap_mem_bar1_revokers_until(&entry->mem, zap_deadline,
+							    true) == 0) {
+				entry->mem.bar1_zap_done = true;
+				bar1_drained = true;
+			}
 		}
-		mutex_unlock(&entry->mem.bar1_lock);
-		if (kmap_io)
-			iounmap(kmap_io);
-		if (dev && entry->mem.bar1_cookie) {
-			nv_rs_modeset_bar1_unmap(dev->gpu_id, entry->mem.bar1_cookie);
-			entry->mem.bar1_cookie = 0;
-			entry->mem.bar1_phys = 0;
+		if (bar1_drained) {
+			mutex_lock(&entry->mem.bar1_lock);
+			if (entry->mem.kmap_addr) {
+				kmap_io = (void __iomem __force *)entry->mem.kmap_addr;
+				entry->mem.kmap_addr = NULL;
+			}
+			mutex_unlock(&entry->mem.bar1_lock);
+			if (kmap_io)
+				iounmap(kmap_io);
+			if (dev && entry->mem.bar1_cookie) {
+				nv_rs_modeset_bar1_unmap(dev->gpu_id, entry->mem.bar1_cookie);
+				entry->mem.bar1_cookie = 0;
+				entry->mem.bar1_phys = 0;
+			}
+			if (!kms_release_entry_rm_handles(dev, entry, true) &&
+			    dev && entry->mem.vram_token) {
+				kms_retain_mem_entry(dev, entry);
+				return;
+			}
+			kms_destroy_mem_entry_sync(entry);
+			kfree(entry);
+		} else {
+			unsigned long qflags;
+
+			/* Removal drain timed out with live peer DMA-BUF mappings/fences:
+			 * retain the full entry (bar1_cookie, rm_mem_handle, vram_token,
+			 * and sync state) rather than freeing the RM object or entry while
+			 * its BAR1 window is still live. */
+			pr_err("nvidia_rs_modeset: retaining undrained BAR1/VRAM backing for handle 0x%llx on GPU 0x%08x\n",
+			       entry->mem.handle_id, dev ? dev->gpu_id : 0U);
+			spin_lock_irqsave(&nv_rs_kms_quarantined_lock, qflags);
+			list_add_tail(&entry->link, &nv_rs_kms_quarantined_vidmem);
+			spin_unlock_irqrestore(&nv_rs_kms_quarantined_lock, qflags);
 		}
-		if (!kms_release_entry_rm_handles(dev, entry, true) &&
-		    dev && entry->mem.vram_token) {
-			kms_retain_mem_entry(dev, entry);
-			return;
-		}
-		kms_destroy_mem_entry_sync(entry);
-		kfree(entry);
 		return;
 	}
 	if (entry->mem.kmap_addr) {
@@ -4579,7 +4846,9 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 					}
 
 					mutex_lock(&nv_rs_kms_lock);
-					if (bar1_cookie && dev->bar1_revoke_epoch != revoke_epoch) {
+					if (bar1_cookie &&
+					    (dev->bar1_quiesced ||
+					     dev->bar1_revoke_epoch != revoke_epoch)) {
 						entry->mem.bar1_revoked = true;
 						entry->mem.bar1_zap_done = true;
 						entry->mem.bar1_cookie = 0;
@@ -4588,6 +4857,11 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 						nv_rs_modeset_bar1_unmap(dev->gpu_id, bar1_cookie);
 						kms_free_memory_entry(dev, entry);
 						return NULL;
+					}
+					if (dev->bar1_quiesced && entry->mem.is_vidmem &&
+					    entry->mem.bar1_phys) {
+						entry->mem.bar1_suspended = true;
+						entry->mem.bar1_peer_suspended = true;
 					}
 					list_add_tail(&entry->link, &dev->mem_list);
 					mutex_unlock(&nv_rs_kms_lock);
@@ -4665,6 +4939,11 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			}
 
 			mutex_lock(&nv_rs_kms_lock);
+			if (dev->bar1_quiesced && entry->mem.is_vidmem &&
+			    entry->mem.bar1_phys) {
+				entry->mem.bar1_suspended = true;
+				entry->mem.bar1_peer_suspended = true;
+			}
 			list_add_tail(&entry->link, &dev->mem_list);
 			mutex_unlock(&nv_rs_kms_lock);
 			return &entry->mem;
@@ -4865,7 +5144,9 @@ static struct nv_rs_kms_memory *kms_import_memory_fd_ex(struct nv_rs_kms_device 
 
 			if (bar1_cookie) {
 				mutex_lock(&nv_rs_kms_lock);
-				if (dev->bar1_revoke_epoch != revoke_epoch) {
+				if (dev->bar1_quiesced ||
+				    kms_dev_removing_locked(dev) ||
+				    dev->bar1_revoke_epoch != revoke_epoch) {
 					entry->mem.bar1_revoked = true;
 					entry->mem.bar1_zap_done = true;
 					entry->mem.bar1_cookie = 0;
@@ -4924,6 +5205,10 @@ static struct nv_rs_kms_memory *kms_import_memory_fd_ex(struct nv_rs_kms_device 
 	}
 
 	mutex_lock(&nv_rs_kms_lock);
+	if (dev->bar1_quiesced && entry->mem.is_vidmem && entry->mem.bar1_phys) {
+		entry->mem.bar1_suspended = true;
+		entry->mem.bar1_peer_suspended = true;
+	}
 	list_add_tail(&entry->link, &dev->mem_list);
 	mutex_unlock(&nv_rs_kms_lock);
 	return &entry->mem;
@@ -9982,14 +10267,20 @@ static void nv_rs_modeset_drain_reaped_backings_locked(void)
 	}
 }
 
-static void kms_vblank_sem_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev)
+static int kms_vblank_sem_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev,
+				      unsigned long deadline, bool permanent)
 {
 	struct nv_rs_kms_vblank_sem *s =
 		container_of(rev, struct nv_rs_kms_vblank_sem, bar1_revoker);
 
-	mutex_lock(&nv_rs_kms_lock);
+	if (!permanent)
+		return 0;
+	if (!time_after(deadline, jiffies) ||
+	    !kms_mutex_lock_until(&nv_rs_kms_lock, deadline))
+		return -EBUSY;
 	s->data = NULL;
 	mutex_unlock(&nv_rs_kms_lock);
+	return 0;
 }
 
 static void kms_vblank_sem_detach_bar1_revoker(struct nv_rs_kms_vblank_sem *s)
@@ -14686,28 +14977,326 @@ struct nv_rs_modeset_rm_ops_layout {
 static const char nv_rs_modeset_version[] = "580.178.04";
 static struct nv_rs_modeset_rm_ops_layout nv_rs_rm_ops;
 
-/* Revokes BAR1 KMS/DRM mappings on `gpu_id`. When `include_static` is false (suspend
- * and runtime teardown), only dynamic BAR1 mappings (`bar1_cookie != 0`) are revoked so
- * surviving static BAR1 allocations remain usable after resume. When `include_static` is
- * true (permanent PCI removal), static BAR1 mappings are also revoked and drained (#1525). */
-static void kms_revoke_bar1(u32 gpu_id, bool include_static)
+/* Revokes BAR1 KMS/DRM mappings on `gpu_id`. During reversible suspend and runtime
+ * teardown (`OP_QUIESCE_*` / `OP_COMMIT_*`), dynamic BAR1 mappings (`bar1_cookie != 0`)
+ * are permanently revoked at commit while static BAR1 allocations (`bar1_cookie == 0`)
+ * have peers drained and access suspended without setting `bar1_revoked`, so surviving
+ * static BAR1 allocations remain usable after PM resume / runtime restart (`OP_RESTORE_*`).
+ * On `OP_REVOKE_DYN`, only dynamic BAR1 mappings are permanently revoked. On permanent
+ * PCI removal (`OP_REVOKE_LOST`), static BAR1 mappings are also permanently revoked and drained (#1525). */
+static u64 kms_bar1_revoke_pass;
+
+struct nv_rs_kms_bar1_quiesce_state {
+	struct list_head link;
+	u32 gpu_id;
+	bool pm_quiesced;
+	bool runtime_quiesced;
+	u64 pm_seq;
+	u64 runtime_seq;
+};
+static LIST_HEAD(nv_rs_kms_bar1_quiesce_list);
+static u64 kms_bar1_quiesce_seq_gen;
+
+#define KMS_BAR1_ROLLBACK_SLOTS 16
+struct kms_bar1_rollback_slot {
+	struct work_struct work;
+	u32 gpu_id;
+	bool runtime_owner;
+	bool resume_only;
+	u64 seq;
+	bool queued;
+};
+static DEFINE_SPINLOCK(kms_bar1_rollback_lock);
+static struct kms_bar1_rollback_slot kms_bar1_rollback_slots[KMS_BAR1_ROLLBACK_SLOTS];
+
+static struct nv_rs_kms_bar1_quiesce_state *kms_bar1_quiesce_find_locked(u32 gpu_id)
 {
+	struct nv_rs_kms_bar1_quiesce_state *st;
+
+	list_for_each_entry(st, &nv_rs_kms_bar1_quiesce_list, link) {
+		if (st->gpu_id == gpu_id)
+			return st;
+	}
+	return NULL;
+}
+
+static void kms_bar1_quiesce_reset_locked(u32 gpu_id)
+{
+	struct nv_rs_kms_bar1_quiesce_state *st = kms_bar1_quiesce_find_locked(gpu_id);
+	struct nv_rs_kms_device *dev;
+
+	if (st) {
+		list_del(&st->link);
+		kfree(st);
+	}
+	list_for_each_entry(dev, &nv_rs_kms_devices, link) {
+		if (dev->gpu_id == gpu_id)
+			dev->bar1_quiesced = false;
+	}
+}
+
+static void kms_bar1_quiesce_free_all(void)
+{
+	struct nv_rs_kms_bar1_quiesce_state *st, *tmp;
+
+	mutex_lock(&nv_rs_kms_lock);
+	list_for_each_entry_safe(st, tmp, &nv_rs_kms_bar1_quiesce_list, link) {
+		list_del(&st->link);
+		kfree(st);
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+}
+
+static bool kms_bar1_quiesce_active_locked(u32 gpu_id)
+{
+	struct nv_rs_kms_bar1_quiesce_state *st = kms_bar1_quiesce_find_locked(gpu_id);
+
+	return st && (st->pm_quiesced || st->runtime_quiesced);
+}
+
+static int kms_bar1_quiesce_update_locked(u32 gpu_id, bool set, bool runtime_owner,
+					  struct nv_rs_kms_bar1_quiesce_state **spare,
+					  bool *out_active, bool *out_prev_owner,
+					  u64 *out_seq)
+{
+	struct nv_rs_kms_bar1_quiesce_state *st = kms_bar1_quiesce_find_locked(gpu_id);
+	struct nv_rs_kms_device *dev;
+	bool active, prev_owner = false;
+	u64 seq = 0;
+
+	if (st)
+		prev_owner = runtime_owner ? st->runtime_quiesced : st->pm_quiesced;
+	if (!st && set) {
+		if (!spare || !*spare)
+			return -ENOMEM;
+		st = *spare;
+		*spare = NULL;
+		st->gpu_id = gpu_id;
+		list_add_tail(&st->link, &nv_rs_kms_bar1_quiesce_list);
+	}
+	if (st) {
+		if (set || prev_owner) {
+			seq = ++kms_bar1_quiesce_seq_gen;
+			if (runtime_owner)
+				st->runtime_seq = seq;
+			else
+				st->pm_seq = seq;
+		} else {
+			seq = runtime_owner ? st->runtime_seq : st->pm_seq;
+		}
+		if (runtime_owner)
+			st->runtime_quiesced = set;
+		else
+			st->pm_quiesced = set;
+		active = st->pm_quiesced || st->runtime_quiesced;
+		if (!active) {
+			list_del(&st->link);
+			kfree(st);
+		}
+	} else {
+		active = false;
+	}
+	list_for_each_entry(dev, &nv_rs_kms_devices, link) {
+		if (dev->gpu_id == gpu_id)
+			dev->bar1_quiesced = active;
+	}
+	if (out_active)
+		*out_active = active;
+	if (out_prev_owner)
+		*out_prev_owner = prev_owner;
+	if (out_seq)
+		*out_seq = seq;
+	return 0;
+}
+
+static bool kms_mutex_lock_until(struct mutex *lock, unsigned long deadline)
+{
+	while (!mutex_trylock(lock)) {
+		if (!time_after(deadline, jiffies))
+			return false;
+		schedule_timeout_uninterruptible(1);
+	}
+	return true;
+}
+
+static DEFINE_SPINLOCK(kms_deferred_put_lock);
+static LIST_HEAD(kms_deferred_put_mem_list);
+static LIST_HEAD(kms_deferred_put_dev_list);
+
+static void kms_deferred_put_work_fn(struct work_struct *work)
+{
+	(void)work;
+	for (;;) {
+		struct nv_rs_kms_mem_entry *entry;
+		struct nv_rs_kms_device *dev;
+		unsigned int puts, i;
+		unsigned long flags;
+
+		spin_lock_irqsave(&kms_deferred_put_lock, flags);
+		entry = list_first_entry_or_null(&kms_deferred_put_mem_list,
+						 struct nv_rs_kms_mem_entry,
+						 bar1_put_link);
+		if (entry) {
+			list_del_init(&entry->bar1_put_link);
+			dev = entry->bar1_put_dev;
+			puts = entry->bar1_deferred_puts;
+			entry->bar1_put_dev = NULL;
+			entry->bar1_deferred_puts = 0;
+			entry->bar1_put_queued = false;
+			spin_unlock_irqrestore(&kms_deferred_put_lock, flags);
+			for (i = 0; i < puts; i++) {
+				kms_free_memory(dev, &entry->mem);
+				if (dev)
+					kms_close_device(dev);
+			}
+			continue;
+		}
+		dev = list_first_entry_or_null(&kms_deferred_put_dev_list,
+					       struct nv_rs_kms_device,
+					       bar1_put_link);
+		if (!dev) {
+			spin_unlock_irqrestore(&kms_deferred_put_lock, flags);
+			break;
+		}
+		list_del_init(&dev->bar1_put_link);
+		puts = dev->bar1_deferred_puts;
+		dev->bar1_deferred_puts = 0;
+		dev->bar1_put_queued = false;
+		spin_unlock_irqrestore(&kms_deferred_put_lock, flags);
+		while (puts--)
+			kms_close_device(dev);
+	}
+}
+
+static DECLARE_WORK(kms_deferred_put_work, kms_deferred_put_work_fn);
+
+/* Release BAR1 revoker loop references without blocking past `deadline`: fast-path
+ * non-final decrements under bounded nv_rs_kms_lock, and defer final teardown or
+ * contended lock waits to nv_rs_kms_wq via intrusive links (zero allocation) while
+ * retaining full ownership. */
+static void kms_release_bar1_refs(struct nv_rs_kms_device *dev,
+				  struct nv_rs_kms_mem_entry *entry,
+				  bool has_deadline, unsigned long deadline)
+{
+	unsigned long flags;
+
+	if (!has_deadline) {
+		if (entry)
+			kms_free_memory(dev, &entry->mem);
+		if (dev)
+			kms_close_device(dev);
+		return;
+	}
+	if (time_after(deadline, jiffies) &&
+	    kms_mutex_lock_until(&nv_rs_kms_lock, deadline)) {
+		if (entry && entry->mem.refcount > 1 &&
+		    (dev || entry->disowned)) {
+			entry->mem.refcount--;
+			entry = NULL;
+		}
+		if (!entry && dev && dev->refcount > 1) {
+			dev->refcount--;
+			dev = NULL;
+		}
+		mutex_unlock(&nv_rs_kms_lock);
+		if (!entry && !dev)
+			return;
+	}
+	if (nv_rs_kms_wq) {
+		spin_lock_irqsave(&kms_deferred_put_lock, flags);
+		if (entry) {
+			if (!entry->bar1_put_dev)
+				entry->bar1_put_dev = dev;
+			entry->bar1_deferred_puts++;
+			if (!entry->bar1_put_queued) {
+				entry->bar1_put_queued = true;
+				list_add_tail(&entry->bar1_put_link,
+					      &kms_deferred_put_mem_list);
+			}
+		} else if (dev) {
+			dev->bar1_deferred_puts++;
+			if (!dev->bar1_put_queued) {
+				dev->bar1_put_queued = true;
+				list_add_tail(&dev->bar1_put_link,
+					      &kms_deferred_put_dev_list);
+			}
+		}
+		spin_unlock_irqrestore(&kms_deferred_put_lock, flags);
+		queue_work(nv_rs_kms_wq, &kms_deferred_put_work);
+		return;
+	}
+	pr_warn("nvidia_rs_modeset: BAR1 deferred-put workqueue unavailable; releasing synchronously\n");
+	if (entry)
+		kms_free_memory(dev, &entry->mem);
+	if (dev)
+		kms_close_device(dev);
+}
+
+static bool kms_restore_bar1_until(u32 gpu_id, bool runtime_owner,
+				   bool has_deadline, unsigned long deadline,
+				   u64 expected_seq, bool resume_only,
+				   bool *out_hold_cleared)
+{
+	u64 pass;
+	bool still_quiesced = false;
+
+	if (out_hold_cleared)
+		*out_hold_cleared = resume_only;
+	if (has_deadline) {
+		if (!time_after(deadline, jiffies) ||
+		    !kms_mutex_lock_until(&nv_rs_kms_lock, deadline))
+			return false;
+	} else {
+		mutex_lock(&nv_rs_kms_lock);
+	}
+	if (!resume_only) {
+		if (expected_seq != 0) {
+			struct nv_rs_kms_bar1_quiesce_state *st =
+				kms_bar1_quiesce_find_locked(gpu_id);
+			u64 cur_seq = st ? (runtime_owner ? st->runtime_seq : st->pm_seq) : 0;
+
+			if (!st || cur_seq != expected_seq) {
+				mutex_unlock(&nv_rs_kms_lock);
+				return true;
+			}
+		}
+		(void)kms_bar1_quiesce_update_locked(gpu_id, false, runtime_owner, NULL,
+						     &still_quiesced, NULL, NULL);
+		if (still_quiesced) {
+			mutex_unlock(&nv_rs_kms_lock);
+			return true;
+		}
+		if (out_hold_cleared)
+			*out_hold_cleared = true;
+	} else if (kms_bar1_quiesce_active_locked(gpu_id)) {
+		mutex_unlock(&nv_rs_kms_lock);
+		return true;
+	}
+	pass = ++kms_bar1_revoke_pass;
+	mutex_unlock(&nv_rs_kms_lock);
+
 	for (;;) {
 		struct nv_rs_kms_device *dev, *target_dev = NULL;
 		struct nv_rs_kms_mem_entry *entry, *target_entry = NULL;
 
-		mutex_lock(&nv_rs_kms_lock);
+		if (has_deadline) {
+			if (!time_after(deadline, jiffies) ||
+			    !kms_mutex_lock_until(&nv_rs_kms_lock, deadline))
+				return false;
+		} else {
+			mutex_lock(&nv_rs_kms_lock);
+		}
+		if (kms_bar1_quiesce_active_locked(gpu_id)) {
+			mutex_unlock(&nv_rs_kms_lock);
+			return true;
+		}
 		list_for_each_entry(dev, &nv_rs_kms_devices, link) {
 			if (dev->gpu_id != gpu_id)
 				continue;
-			dev->bar1_revoke_epoch++;
 			list_for_each_entry(entry, &dev->mem_list, link) {
-				bool match = include_static
-					? (entry->mem.is_vidmem && entry->mem.bar1_phys != 0)
-					: (entry->mem.bar1_cookie != 0);
-
-				if (match && !entry->mem.bar1_zap_done) {
-					entry->mem.bar1_zap_done = true;
+				if (entry->mem.is_vidmem && !entry->mem.bar1_revoked &&
+				    entry->mem.bar1_revoke_pass != pass) {
+					entry->mem.bar1_revoke_pass = pass;
 					entry->mem.refcount++;
 					dev->refcount++;
 					target_dev = dev;
@@ -14722,15 +15311,337 @@ static void kms_revoke_bar1(u32 gpu_id, bool include_static)
 
 		if (!target_entry)
 			break;
-		kms_zap_mem_bar1_revokers(&target_entry->mem);
-		kms_free_memory(target_dev, &target_entry->mem);
-		kms_close_device(target_dev);
+		if (!kms_restore_mem_bar1_revokers(gpu_id, &target_entry->mem,
+						   has_deadline, deadline)) {
+			kms_release_bar1_refs(target_dev, target_entry,
+					      has_deadline, deadline);
+			return false;
+		}
+		kms_release_bar1_refs(target_dev, target_entry,
+				      has_deadline, deadline);
 	}
+	return true;
 }
 
-static void kms_revoke_dyn_bar1(u32 gpu_id)
+static void kms_restore_bar1(u32 gpu_id, bool runtime_owner)
 {
-	kms_revoke_bar1(gpu_id, false);
+	(void)kms_restore_bar1_until(gpu_id, runtime_owner, false, 0, 0, false, NULL);
+}
+
+static void kms_bar1_rollback_work_fn(struct work_struct *work)
+{
+	struct kms_bar1_rollback_slot *slot =
+		container_of(work, struct kms_bar1_rollback_slot, work);
+	unsigned long flags;
+	u32 gpu_id;
+	bool runtime_owner, resume_only;
+	u64 seq;
+
+	spin_lock_irqsave(&kms_bar1_rollback_lock, flags);
+	gpu_id = slot->gpu_id;
+	runtime_owner = slot->runtime_owner;
+	resume_only = slot->resume_only;
+	seq = slot->seq;
+	slot->gpu_id = 0;
+	slot->resume_only = false;
+	slot->seq = 0;
+	slot->queued = false;
+	spin_unlock_irqrestore(&kms_bar1_rollback_lock, flags);
+
+	if (gpu_id)
+		(void)kms_restore_bar1_until(gpu_id, runtime_owner, false, 0, seq,
+					     resume_only, NULL);
+}
+
+static void kms_schedule_bar1_rollback(u32 gpu_id, bool runtime_owner, u64 seq,
+				       bool resume_only)
+{
+	unsigned long flags;
+	bool queued = false;
+	unsigned int i;
+
+	spin_lock_irqsave(&kms_bar1_rollback_lock, flags);
+	if (nv_rs_kms_wq) {
+		for (i = 0; i < KMS_BAR1_ROLLBACK_SLOTS; i++) {
+			struct kms_bar1_rollback_slot *s = &kms_bar1_rollback_slots[i];
+
+			if (!s->queued) {
+				s->gpu_id = gpu_id;
+				s->runtime_owner = runtime_owner;
+				s->resume_only = resume_only;
+				s->seq = seq;
+				s->queued = true;
+				queue_work(nv_rs_kms_wq, &s->work);
+				queued = true;
+				break;
+			}
+		}
+	}
+	spin_unlock_irqrestore(&kms_bar1_rollback_lock, flags);
+
+	if (!queued)
+		pr_warn("nvidia_rs_modeset: BAR1 quiesce rollback queue unavailable for gpu_id=0x%08x; retaining containment\n",
+			gpu_id);
+}
+
+static int kms_revoke_bar1_deadline(u32 gpu_id, bool include_static,
+				    bool permanent, bool runtime_owner,
+				    bool has_deadline, unsigned long deadline)
+{
+	struct nv_rs_kms_bar1_quiesce_state *spare = NULL;
+	bool quiesce_set = false;
+	u64 quiesce_seq = 0;
+	int ret = 0;
+	u64 pass;
+
+	if (has_deadline && !time_after(deadline, jiffies))
+		return -EBUSY;
+
+	if (has_deadline) {
+		if (!kms_mutex_lock_until(&nv_rs_kms_lock, deadline))
+			return -EBUSY;
+	} else {
+		mutex_lock(&nv_rs_kms_lock);
+	}
+	if (!permanent) {
+		bool prev_owner = false;
+
+		if (!kms_bar1_quiesce_find_locked(gpu_id)) {
+			if (has_deadline) {
+				spare = kzalloc(sizeof(*spare), GFP_NOWAIT | __GFP_NOWARN);
+				if (!spare) {
+					mutex_unlock(&nv_rs_kms_lock);
+					return -EBUSY;
+				}
+			} else {
+				mutex_unlock(&nv_rs_kms_lock);
+				spare = kzalloc(sizeof(*spare), GFP_KERNEL);
+				mutex_lock(&nv_rs_kms_lock);
+			}
+		}
+		ret = kms_bar1_quiesce_update_locked(gpu_id, true, runtime_owner,
+						     &spare, NULL, &prev_owner,
+						     &quiesce_seq);
+		if (ret) {
+			mutex_unlock(&nv_rs_kms_lock);
+			kfree(spare);
+			return ret;
+		}
+		/* Only roll back a hold this call transitioned from false to true;
+		 * preserve an earlier failed stop's containment on retry. */
+		quiesce_set = !prev_owner;
+	}
+	pass = ++kms_bar1_revoke_pass;
+	{
+		struct nv_rs_kms_device *dev;
+
+		list_for_each_entry(dev, &nv_rs_kms_devices, link) {
+			if (dev->gpu_id == gpu_id)
+				dev->bar1_revoke_epoch++;
+		}
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+	kfree(spare);
+
+	for (;;) {
+		struct nv_rs_kms_device *dev, *target_dev = NULL;
+		struct nv_rs_kms_mem_entry *entry, *target_entry = NULL;
+		int err;
+
+		if (has_deadline) {
+			if (!time_after(deadline, jiffies) ||
+			    !kms_mutex_lock_until(&nv_rs_kms_lock, deadline)) {
+				if (!ret)
+					ret = -EBUSY;
+				break;
+			}
+		} else {
+			mutex_lock(&nv_rs_kms_lock);
+		}
+		list_for_each_entry(dev, &nv_rs_kms_devices, link) {
+			if (dev->gpu_id != gpu_id)
+				continue;
+			list_for_each_entry(entry, &dev->mem_list, link) {
+				bool match = include_static
+					? (entry->mem.is_vidmem && entry->mem.bar1_phys != 0)
+					: (entry->mem.bar1_cookie != 0);
+
+				if (match && !entry->mem.bar1_zap_done &&
+				    entry->mem.bar1_revoke_pass != pass) {
+					entry->mem.bar1_revoke_pass = pass;
+					entry->mem.refcount++;
+					dev->refcount++;
+					target_dev = dev;
+					target_entry = entry;
+					break;
+				}
+			}
+			if (target_entry)
+				break;
+		}
+		mutex_unlock(&nv_rs_kms_lock);
+
+		if (!target_entry)
+			break;
+		err = kms_zap_mem_bar1_revokers_until(&target_entry->mem, deadline,
+						      permanent);
+		if (err == 0 && permanent) {
+			if (has_deadline) {
+				if (kms_mutex_lock_until(&nv_rs_kms_lock, deadline)) {
+					target_entry->mem.bar1_zap_done = true;
+					mutex_unlock(&nv_rs_kms_lock);
+				} else if (!ret) {
+					ret = -EBUSY;
+				}
+			} else {
+				mutex_lock(&nv_rs_kms_lock);
+				target_entry->mem.bar1_zap_done = true;
+				mutex_unlock(&nv_rs_kms_lock);
+			}
+		} else if (err && !ret) {
+			ret = err;
+		}
+		kms_release_bar1_refs(target_dev, target_entry,
+				      has_deadline, deadline);
+	}
+	if (ret && !permanent && quiesce_set) {
+		bool hold_cleared = false;
+
+		if (!kms_restore_bar1_until(gpu_id, runtime_owner, has_deadline,
+					    deadline, quiesce_seq, false,
+					    &hold_cleared) && has_deadline)
+			kms_schedule_bar1_rollback(gpu_id, runtime_owner,
+						   hold_cleared ? 0 : quiesce_seq,
+						   hold_cleared);
+	}
+	return ret;
+}
+
+/* Commit after NV_RS_BAR1_OP_QUIESCE_{SUSPEND,RUNTIME} has drained peers:
+ * dynamic BAR1 (`bar1_cookie != 0`) is permanently revoked and surviving static BAR1 CPU
+ * VMAs are zapped/suspended until the corresponding OP_RESTORE_* clears quiesce ownership.
+ * Returns -EBUSY when `has_deadline` expires before acquiring `nv_rs_kms_lock`. */
+static int kms_commit_bar1_suspend(u32 gpu_id, bool has_deadline,
+				   unsigned long deadline)
+{
+	int ret = 0;
+	u64 pass;
+
+	if (has_deadline) {
+		if (!time_after(deadline, jiffies) ||
+		    !kms_mutex_lock_until(&nv_rs_kms_lock, deadline))
+			return -EBUSY;
+	} else {
+		mutex_lock(&nv_rs_kms_lock);
+	}
+	pass = ++kms_bar1_revoke_pass;
+	{
+		struct nv_rs_kms_device *dev;
+
+		list_for_each_entry(dev, &nv_rs_kms_devices, link) {
+			if (dev->gpu_id == gpu_id)
+				dev->bar1_revoke_epoch++;
+		}
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+
+	for (;;) {
+		struct nv_rs_kms_device *dev, *target_dev = NULL;
+		struct nv_rs_kms_mem_entry *entry, *target_entry = NULL;
+		bool permanent = false;
+
+		if (has_deadline) {
+			if (!time_after(deadline, jiffies) ||
+			    !kms_mutex_lock_until(&nv_rs_kms_lock, deadline))
+				return -EBUSY;
+		} else {
+			mutex_lock(&nv_rs_kms_lock);
+		}
+		list_for_each_entry(dev, &nv_rs_kms_devices, link) {
+			if (dev->gpu_id != gpu_id)
+				continue;
+			list_for_each_entry(entry, &dev->mem_list, link) {
+				bool match = entry->mem.is_vidmem && entry->mem.bar1_phys != 0;
+
+				if (match && !entry->mem.bar1_zap_done &&
+				    entry->mem.bar1_revoke_pass != pass) {
+					entry->mem.bar1_revoke_pass = pass;
+					permanent = entry->mem.bar1_cookie != 0;
+					entry->mem.refcount++;
+					dev->refcount++;
+					target_dev = dev;
+					target_entry = entry;
+					break;
+				}
+			}
+			if (target_entry)
+				break;
+		}
+		mutex_unlock(&nv_rs_kms_lock);
+
+		if (!target_entry)
+			break;
+		{
+			int err = kms_commit_mem_bar1_revokers(&target_entry->mem,
+							       permanent,
+							       has_deadline,
+							       deadline);
+
+			if (err) {
+				if (!ret)
+					ret = err;
+			} else if (permanent) {
+				if (has_deadline) {
+					if (kms_mutex_lock_until(&nv_rs_kms_lock, deadline)) {
+						target_entry->mem.bar1_zap_done = true;
+						mutex_unlock(&nv_rs_kms_lock);
+					} else if (!ret) {
+						ret = -EBUSY;
+					}
+				} else {
+					mutex_lock(&nv_rs_kms_lock);
+					target_entry->mem.bar1_zap_done = true;
+					mutex_unlock(&nv_rs_kms_lock);
+				}
+			}
+		}
+		kms_release_bar1_refs(target_dev, target_entry,
+				      has_deadline, deadline);
+	}
+	return ret;
+}
+
+/* Matches enum nv_rs_bar1_op in kernel-open/nvidia/rmapi_node.h. */
+static int kms_bar1_op(u32 gpu_id, u32 op, bool has_deadline, unsigned long deadline)
+{
+	unsigned long dl = has_deadline ? deadline : (jiffies + 10 * HZ);
+
+	switch (op) {
+	case 0U: /* NV_RS_BAR1_OP_QUIESCE_SUSPEND: reversible PM peer drain (dyn + static) */
+		return kms_revoke_bar1_deadline(gpu_id, true, false, false,
+						has_deadline, dl);
+	case 1U: /* NV_RS_BAR1_OP_COMMIT_PM_SUSPEND: commit dyn permanent + suspend static */
+		return kms_commit_bar1_suspend(gpu_id, has_deadline, dl);
+	case 2U: /* NV_RS_BAR1_OP_RESTORE_SUSPEND: clear PM quiesce + reopen if unquiesced */
+		kms_restore_bar1(gpu_id, false);
+		return 0;
+	case 3U: /* NV_RS_BAR1_OP_REVOKE_LOST: permanent revoke on lost GPU */
+		return kms_revoke_bar1_deadline(gpu_id, true, true, false,
+						has_deadline, dl);
+	case 4U: /* NV_RS_BAR1_OP_REVOKE_DYN: full dynamic BAR1 revoke outside quiesce */
+		return kms_revoke_bar1_deadline(gpu_id, false, true, false,
+						has_deadline, dl);
+	case 5U: /* NV_RS_BAR1_OP_QUIESCE_RUNTIME: reversible runtime peer drain (dyn + static) */
+		return kms_revoke_bar1_deadline(gpu_id, true, false, true,
+						has_deadline, dl);
+	case 6U: /* NV_RS_BAR1_OP_COMMIT_RUNTIME: commit dyn permanent + suspend static */
+		return kms_commit_bar1_suspend(gpu_id, has_deadline, dl);
+	case 7U: /* NV_RS_BAR1_OP_RESTORE_RUNTIME: clear runtime quiesce + reopen if unquiesced */
+		kms_restore_bar1(gpu_id, true);
+		return 0;
+	default:
+		return -EINVAL;
+	}
 }
 
 static int __init nv_rs_modeset_init(void)
@@ -14754,8 +15665,15 @@ static int __init nv_rs_modeset_init(void)
 	nv_rs_kms_wq = alloc_workqueue("nv_rs_kms_wq", WQ_HIGHPRI | WQ_UNBOUND, 0);
 	if (!nv_rs_kms_wq)
 		return -ENOMEM;
+	{
+		unsigned int i;
+
+		for (i = 0; i < KMS_BAR1_ROLLBACK_SLOTS; i++)
+			INIT_WORK(&kms_bar1_rollback_slots[i].work,
+				  kms_bar1_rollback_work_fn);
+	}
 	nv_rs_modeset_set_callbacks(&nv_rs_ms_rm_callbacks);
-	nv_rs_modeset_register_bar1_revoke(kms_revoke_dyn_bar1);
+	nv_rs_modeset_register_bar1_revoke(kms_bar1_op);
 
 	devnode_mode = nv_rs_device_file_initial_mode();
 	nv_rs_modeset_misc.mode = devnode_mode;
@@ -14766,6 +15684,7 @@ static int __init nv_rs_modeset_init(void)
 		nv_rs_modeset_set_callbacks(NULL);
 		destroy_workqueue(nv_rs_kms_wq);
 		nv_rs_kms_wq = NULL;
+		kms_bar1_quiesce_free_all();
 		return ret;
 	}
 	if (misc_register(&nv_rs_modeset_compat_misc) == 0)
@@ -14787,6 +15706,9 @@ static void __exit nv_rs_modeset_exit(void)
 {
 	nv_rs_modeset_register_bar1_revoke(NULL);
 	nv_rs_modeset_set_callbacks(NULL);
+	/* Drains kms_deferred_put_work and BAR1 rollback work before sessions are parked. */
+	if (nv_rs_kms_wq)
+		flush_workqueue(nv_rs_kms_wq);
 	/* Buffers and scanout backings whose client free never confirmed stay parked in the core
 	 * module: it owns them after this unload and releases them once the GPU itself is gone. */
 	if (nv_rs_sysfs_nvidia_modeset_linked) {
@@ -14838,6 +15760,8 @@ static void __exit nv_rs_modeset_exit(void)
 		destroy_workqueue(nv_rs_kms_wq);
 		nv_rs_kms_wq = NULL;
 	}
+	kms_bar1_quiesce_free_all();
+	kms_quarantined_vidmem_free_all();
 	pr_info("nvidia_rs_modeset: unloaded\n");
 }
 

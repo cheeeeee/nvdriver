@@ -3106,6 +3106,8 @@ pub struct GpuFacts {
     pub gr_pes: Option<crate::gpu::pascal_sm_order::PesMasks>,
     /// The loaded GV100 runtime has published KernelGraphics static information.
     pub gv100_gr_static_info_loaded: bool,
+    /// Pending node finalization after runtime-recovery engine retirement (`check_pci_runtime_recovery`).
+    pub pending_runtime_node_finalize: bool,
     /// Pre-GSP framebuffer, L2 cache, and DRAM bus geometry read from BAR0 (`0x20801301`/`0x20801303`).
     pub fb_geo: Option<FbGeometry>,
     /// L2 layout of each partition, read at activation (`0x20801328`).
@@ -3573,6 +3575,7 @@ impl GpuFacts {
             gpc_mask: None,
             gr_pes: None,
             gv100_gr_static_info_loaded: false,
+            pending_runtime_node_finalize: false,
             fb_geo: None,
             l2_layout: None,
             ecc_enabled: false,

@@ -185,7 +185,11 @@ struct nv_rs_rm_free_cmd {
 
 struct nv_rs_kms_bar1_revoker {
 	struct list_head link;
-	void (*revoke)(struct nv_rs_kms_bar1_revoker *rev);
+	int (*revoke)(struct nv_rs_kms_bar1_revoker *rev, unsigned long deadline,
+		      bool permanent);
+	int (*commit)(struct nv_rs_kms_bar1_revoker *rev, bool permanent,
+		      bool has_deadline, unsigned long deadline);
+	void (*restore)(struct nv_rs_kms_bar1_revoker *rev);
 };
 
 struct nv_rs_kms_memory {
@@ -202,7 +206,11 @@ struct nv_rs_kms_memory {
 	u64 bar1_cookie;
 	struct mutex bar1_lock;
 	bool bar1_revoked;
+	bool bar1_suspended;
+	bool bar1_peer_suspended;
 	bool bar1_zap_done;
+	bool bar1_drain_failed;
+	u64 bar1_revoke_pass;
 	struct mutex bar1_revoke_lock;
 	struct list_head bar1_revokers;
 	u32 rm_mem_handle;

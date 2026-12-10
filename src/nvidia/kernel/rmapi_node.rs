@@ -899,6 +899,12 @@ pub(crate) unsafe fn ga10x_rusd_hwmon_sample(
     }
 }
 
+// SAFETY: These signatures match the kernel C adapters. Each call must satisfy the adapter's contract.
+unsafe extern "C" {
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_schedule_revoke_lost(gpu_id: u32);
+}
+
 /// Host CPU-RM handler for `0x0000_013b` (`NV0000_CTRL_CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO`)
 /// backed by ACPI `\_SB.NPCF._DSM` when present on laptop platforms.
 #[cfg(not(nv_rs_edu_guest))]
@@ -1747,9 +1753,28 @@ pub(crate) unsafe fn clear_bar1_static_state(gpu_id: u32) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn revoke_runtime_bar1(gpu_id: u32, pm_lost: bool) {
+pub(crate) unsafe fn revoke_runtime_bar1(gpu_id: u32, pm_lost: bool) -> i32 {
     // SAFETY: Caller does not hold `nv_rs_rmapi_node_lock`, matching `rmapi_node.c` revocation lock order.
-    unsafe { nv_rs_rmapi_revoke_runtime_userd(gpu_id, pm_lost) };
+    if pm_lost {
+        let err = unsafe { nv_rs_rmapi_revoke_runtime_userd(gpu_id, true) };
+        if err != 0 {
+            unsafe { nv_rs_rmapi_schedule_revoke_lost(gpu_id) };
+        }
+        return err;
+    }
+    let err = unsafe { nv_rs_rmapi_quiesce_runtime_bar1(gpu_id) };
+    if err != 0 {
+        unsafe {
+            nv_rs_rmapi_runtime_userd_ready(gpu_id, false);
+            nv_rs_rmapi_dyn_bar1_cancel_quiesce(gpu_id);
+        }
+        with_uvm_backing(|engines, _| engines.mark_retirement_pending(gpu_id));
+        return err;
+    }
+    unsafe {
+        let _ = nv_rs_rmapi_commit_runtime_bar1(gpu_id);
+    }
+    0
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -4011,7 +4036,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_defer_pci_dma_unmap(pci: *mut core::ffi::c_
 #[inline(never)]
 pub(crate) fn retire_removed_pci_engine(gpu_id: u32) -> bool {
     let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
-    engines.retire_removed_pci(gpu_id, |pci| {
+    let drained = engines.retire_removed_pci(gpu_id, |pci| {
         if unsafe { nv_rs_pci_drain_removed_dma(pci) } != 0 {
             return false;
         }
@@ -4030,7 +4055,9 @@ pub(crate) fn retire_removed_pci_engine(gpu_id: u32) -> bool {
         crate::uvm_interface_ffi::queue_backing_reclaim();
         unsafe { nv_rs_pci_put(pci) };
         true
-    })
+    });
+    publish_retirement_pending_locked(engines);
+    drained
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5546,20 +5573,145 @@ fn unknown_ecc_mode_retries_once_and_excludes_both_pfns_up_to_128_pages() {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+fn cleanup_node_before_engine_retirement(
+    node: &mut Node,
+    engines: &mut LiveEnginePool,
+    gpu_id: u32,
+) {
+    node.classes.channels.clear_deferred_instances(gpu_id);
+    node.recover_mem_mapper_map_pins(&mut KernelOs, engines, gpu_id, false);
+    node.classes
+        .memory
+        .release_bar1_mappings_for_gpu(&mut KernelOs, gpu_id);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn finish_node_after_engine_retirement(node: &mut Node, gpu_id: u32) {
+    #[cfg(all(not(feature = "host"), not(test)))]
+    {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_purge_pgraph_rc_gpu(gpu_id: u32);
+        }
+        unsafe { nv_rs_rmapi_purge_pgraph_rc_gpu(gpu_id) };
+    }
+    let facts = node.gpus.facts_mut(gpu_id);
+    if let Some(facts) = facts {
+        facts.gv100_gr_static_info_loaded = false;
+        facts.pending_runtime_node_finalize = false;
+        facts.video = None;
+        facts.gp104_topology = None;
+        clear_live_fan_slot(Some(facts), gpu_id);
+    } else {
+        clear_live_fan_slot(None, gpu_id);
+    }
+}
+
+/// Checks and drains any pending runtime/PCI recovery work before starting a GPU.
+///
+/// # Safety
+/// Caller holds `nv_rs_rm_api_lock` (e.g. `ApiGuard`). Temporarily releases `nv_rs_rm_api_lock`
+/// around modeset BAR1 callbacks (which acquire `nv_rs_kms_lock`) to preserve lock ordering
+/// with KMS teardown, then re-acquires `nv_rs_rm_api_lock` before returning.
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn check_pci_runtime_recovery(pci: *mut core::ffi::c_void) -> Result<(), i32> {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
     let generation = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
-    // SAFETY: the guard's lock serialises every use of the live engines and of the RMAPI node.
-    let recovered = unsafe {
-        let _node_guard = RmapiNodeLockGuard::acquire();
-        prepare_runtime_start(
-            RMAPI_NODE_PTR.as_mut(),
-            &mut KernelOs,
-            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-            gpu_id,
-            pci,
-            generation,
-        )?
+    let needs_quiesce = with_uvm_backing(|engines, _| {
+        engines.has_active_deferred_bar1(gpu_id) || engines.has_active_retirement_pending(gpu_id)
+    });
+    #[cfg(all(not(feature = "host"), not(test)))]
+    let mut restore_seq = 0u64;
+    if needs_quiesce {
+        #[cfg(all(not(feature = "host"), not(test)))]
+        {
+            unsafe extern "C" {
+                fn nv_rs_rm_api_lock();
+                fn nv_rs_rm_api_unlock();
+                fn nv_rs_rmapi_quiesce_runtime_bar1(gpu_id: u32) -> i32;
+                fn nv_rs_rmapi_commit_runtime_bar1(gpu_id: u32) -> u64;
+                fn nv_rs_rmapi_runtime_userd_ready(gpu_id: u32, verified_pm_resume: bool);
+                fn nv_rs_rmapi_dyn_bar1_cancel_quiesce(gpu_id: u32);
+            }
+            unsafe { nv_rs_rm_api_unlock() };
+            let quiesce_err = unsafe { nv_rs_rmapi_quiesce_runtime_bar1(gpu_id) };
+            if quiesce_err != 0 {
+                // `kms_revoke_bar1_deadline()` already rolled back any quiesce it
+                // acquired before returning non-zero; avoid an unsequenced restore
+                // that could clear an intervening commit's hold.
+                unsafe {
+                    nv_rs_rmapi_runtime_userd_ready(gpu_id, false);
+                    nv_rs_rmapi_dyn_bar1_cancel_quiesce(gpu_id);
+                    nv_rs_rm_api_lock();
+                }
+                return Err(quiesce_err);
+            }
+            unsafe {
+                restore_seq = nv_rs_rmapi_commit_runtime_bar1(gpu_id);
+                nv_rs_rm_api_lock();
+            }
+        }
+    }
+    let (recovery_res, can_restore_static_bar1) = with_uvm_backing(|engines, _| {
+        let had_active = engines.has_active_deferred_bar1(gpu_id)
+            || engines.has_active_retirement_pending(gpu_id);
+        let node_ptr = unsafe { RMAPI_NODE_PTR };
+        if had_active && !node_ptr.is_null() {
+            let node = unsafe { &mut *node_ptr };
+            if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+                facts.pending_runtime_node_finalize = true;
+            }
+            cleanup_node_before_engine_retirement(node, engines, gpu_id);
+        }
+        let pending_finalize = had_active
+            || (!node_ptr.is_null()
+                && unsafe { (&*node_ptr).gpus.facts(gpu_id) }
+                    .is_some_and(|facts| facts.pending_runtime_node_finalize));
+        let had_gsp_session = had_active && crate::gsp_bringup::has_live_session(gpu_id);
+        let gsp_ok = if had_active {
+            crate::gsp_bringup::teardown_gsp_rm(gpu_id)
+        } else {
+            true
+        };
+        let res = if gsp_ok {
+            let node = if node_ptr.is_null() {
+                None
+            } else {
+                Some(unsafe { &mut *node_ptr })
+            };
+            prepare_runtime_start(node, &mut KernelOs, engines, gpu_id, pci, generation)
+        } else {
+            Err(-16)
+        };
+        if pending_finalize
+            && !node_ptr.is_null()
+            && (res.is_ok() || engines.by_gpu(gpu_id).is_none_or(|e| !e.active))
+        {
+            unsafe { finish_node_after_engine_retirement(&mut *node_ptr, gpu_id) };
+        }
+        let translations_valid =
+            needs_quiesce && !had_gsp_session && !engines.bar1_translations_torndown(gpu_id);
+        (res, translations_valid)
+    });
+    let recovered = match recovery_res {
+        Ok(recovered) => recovered,
+        Err(err) => {
+            if can_restore_static_bar1 {
+                #[cfg(all(not(feature = "host"), not(test)))]
+                {
+                    unsafe extern "C" {
+                        fn nv_rs_rm_api_lock();
+                        fn nv_rs_rm_api_unlock();
+                        fn nv_rs_rmapi_restore_runtime_bar1_seq(gpu_id: u32, expected_seq: u64);
+                    }
+                    unsafe {
+                        nv_rs_rm_api_unlock();
+                        nv_rs_rmapi_restore_runtime_bar1_seq(gpu_id, restore_seq);
+                        nv_rs_rm_api_lock();
+                    }
+                }
+            }
+            return Err(err);
+        }
     };
     if recovered {
         unsafe { crate::uvm_interface_ffi::reclaim_retired_engine_backings() };
@@ -6655,6 +6807,7 @@ pub(crate) unsafe fn activate_runtime(
         );
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             facts.vram_total_bytes = clamped_vram;
+            facts.pending_runtime_node_finalize = false;
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: 0,
                 last: video_last,
@@ -8224,6 +8377,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 base: 0,
                 last: legacy_video_last,
             });
+            facts.pending_runtime_node_finalize = false;
             facts.vram_total_bytes = total_vram;
             facts.gr_pes = pes_masks;
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
@@ -8444,9 +8598,28 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id != u32::MAX {
             nv_rs_rm_api_unlock();
-            nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
+            unsafe extern "C" {
+                fn nv_rs_rmapi_quiesce_runtime_bar1(gpu_id: u32) -> i32;
+                fn nv_rs_rmapi_commit_runtime_bar1(gpu_id: u32) -> u64;
+                fn nv_rs_rmapi_restore_runtime_bar1_seq(gpu_id: u32, expected_seq: u64);
+                fn nv_rs_rmapi_runtime_userd_ready(gpu_id: u32, verified_pm_resume: bool);
+                fn nv_rs_rmapi_dyn_bar1_cancel_quiesce(gpu_id: u32);
+            }
+            let quiesce_err = nv_rs_rmapi_quiesce_runtime_bar1(gpu_id);
+            if quiesce_err != 0 {
+                // `kms_revoke_bar1_deadline()` already rolled back any quiesce it
+                // acquired before returning non-zero; avoid an unsequenced restore
+                // that could clear an intervening commit's hold.
+                nv_rs_rmapi_runtime_userd_ready(gpu_id, false);
+                nv_rs_rmapi_dyn_bar1_cancel_quiesce(gpu_id);
+                with_uvm_backing(|engines, _| engines.mark_retirement_pending(gpu_id));
+                nv_rs_rm_api_lock();
+                return Err(quiesce_err);
+            }
+            let restore_seq = nv_rs_rmapi_commit_runtime_bar1(gpu_id);
             nv_rs_rmapi_node_lock();
             let node_ptr = RMAPI_NODE_PTR;
+            let had_gsp_session = crate::gsp_bringup::has_live_session(gpu_id);
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
                 if node
@@ -8460,20 +8633,11 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     nv_rs_rm_api_lock();
                     return Err(-5);
                 }
-                node.classes.channels.clear_deferred_instances(gpu_id);
-                node.recover_mem_mapper_map_pins(
-                    &mut KernelOs,
+                cleanup_node_before_engine_retirement(
+                    node,
                     &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                     gpu_id,
-                    false,
                 );
-                // Release kernel `ioremap_wc` dynamic BAR1 mappings and remove stale dynamic
-                // BAR1 mapping records before hardware teardown reclaims the BAR1 aperture,
-                // so a later re-activation can neither alias a stale kernel `ioremap` nor
-                // collide with recycled cookies/addresses.
-                node.classes
-                    .memory
-                    .release_bar1_mappings_for_gpu(&mut KernelOs, gpu_id);
             }
             // Its engine made the eviction copies; those of a GPU with GSP firmware end in `on_ga10x_dma_quiesced`.
             let gv100 = (*ptr::addr_of!(LIVE_ENGINES))
@@ -8501,7 +8665,16 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                 facts.maxwell_thermal_limits = None;
             }
             clear_live_fan_slot(facts, gpu_id);
+            let translations_valid = !had_gsp_session
+                && !(&*ptr::addr_of!(LIVE_ENGINES)).bar1_translations_torndown(gpu_id);
+            if !node_ptr.is_null() {
+                finish_node_after_engine_retirement(&mut *node_ptr, gpu_id);
+            }
+            publish_retirement_pending_locked(&*ptr::addr_of!(LIVE_ENGINES));
             nv_rs_rmapi_node_unlock();
+            if !retired && translations_valid {
+                nv_rs_rmapi_restore_runtime_bar1_seq(gpu_id, restore_seq);
+            }
             nv_rs_rm_api_lock();
             if !retired {
                 return Err(-5);
@@ -8910,6 +9083,10 @@ impl RmapiNodeLockGuard {
 impl Drop for RmapiNodeLockGuard {
     #[inline(always)]
     fn drop(&mut self) {
+        #[cfg(not(nv_rs_edu_guest))]
+        unsafe {
+            publish_retirement_pending_locked(&*ptr::addr_of!(LIVE_ENGINES));
+        }
         // SAFETY: A guard is constructed only after acquiring the node mutex on this task.
         unsafe { nv_rs_rmapi_node_unlock() };
     }
@@ -9033,6 +9210,41 @@ pub(crate) fn with_uvm_backing<T>(
             RMAPI_NODE_PTR.as_ref(),
         )
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+static RETIREMENT_PENDING_SLOT_GPU: [core::sync::atomic::AtomicU32;
+    crate::rmapi_engine::MAX_LIVE_GPUS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; crate::rmapi_engine::MAX_LIVE_GPUS];
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn publish_retirement_pending_locked(engines: &LiveEnginePool) {
+    for (idx, slot) in RETIREMENT_PENDING_SLOT_GPU.iter().enumerate() {
+        slot.store(
+            engines.retirement_pending_gpu_at(idx),
+            core::sync::atomic::Ordering::Release,
+        );
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_rmapi_runtime_retirement_pending(gpu_id: u32) -> bool {
+    if gpu_id == 0 {
+        return false;
+    }
+    // Lock-free per-slot snapshot updated under `nv_rs_rmapi_node_lock` so
+    // contention from another GPU never stalls AER or falsely reports this GPU
+    // as still retiring.
+    RETIREMENT_PENDING_SLOT_GPU
+        .iter()
+        .any(|slot| slot.load(core::sync::atomic::Ordering::Acquire) == gpu_id)
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_rmapi_runtime_retirement_pending(_gpu_id: u32) -> bool {
+    false
 }
 
 #[cfg(not(nv_rs_edu_guest))]

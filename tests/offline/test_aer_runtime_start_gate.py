@@ -31,6 +31,7 @@ FIXTURE = r"""
 #include <stdint.h>
 
 typedef uint32_t u32;
+typedef uint64_t u64;
 typedef int atomic_t;
 
 struct nv_rs_pci {
@@ -104,6 +105,8 @@ static int power_put_calls;
 static int kthread_create_calls;
 static bool set_aer_on_power_get;
 static bool set_aer_on_runtime_lock;
+static bool pm_lost_latched;
+static bool set_aer_on_pm_lost_verify;
 static struct nv_rs_gpu_owner *aer_hook_owner;
 
 static void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
@@ -138,6 +141,46 @@ static void nv_rs_pci_put(struct nv_rs_pci *pci)
 {
     assert(pci != NULL);
     pci_put_calls++;
+}
+
+static u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci) { (void)pci; return 0; }
+static bool nv_rs_rmapi_pm_lost_latched(u32 gpu_id)
+{
+    (void)gpu_id;
+    return pm_lost_latched;
+}
+static bool nv_rs_gpu_owner_pm_lost_verified(struct nv_rs_gpu_owner *owner, u32 gpu_id)
+{
+    (void)gpu_id;
+    if (set_aer_on_pm_lost_verify) {
+        set_aer_on_pm_lost_verify = false;
+        nv_rs_gpu_owner_set_aer_recovering(owner, true);
+        return true;
+    }
+    return false;
+}
+static int nv_rs_gpu_owner_runtime_stop_locked(struct nv_rs_gpu_owner *owner,
+                                               unsigned int timeout_ms, bool wait_forever,
+                                               unsigned long deadline, bool *out_retired)
+{
+    (void)owner;
+    (void)timeout_ms;
+    (void)wait_forever;
+    (void)deadline;
+    if (out_retired)
+        *out_retired = true;
+    return 0;
+}
+static void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume)
+{
+    (void)gpu_id;
+    (void)verified_pm_resume;
+}
+static u64 nv_rs_rmapi_runtime_bar1_seq(u32 gpu_id) { (void)gpu_id; return 0; }
+static void nv_rs_rmapi_restore_runtime_bar1_seq(u32 gpu_id, u64 seq)
+{
+    (void)gpu_id;
+    (void)seq;
 }
 
 static int nv_rs_pci_power_get(struct nv_rs_pci *pci)
@@ -277,6 +320,24 @@ int main(void)
     assert(kthread_create_calls == 1);
     assert(owner.runtime_started);
     assert(!owner.runtime_lock.locked);
+
+    /* 6. If AER starts during the unlocked PM-lost verification window, startup
+     *    rechecks aer_recovering after reacquiring runtime_lock and returns -EAGAIN. */
+    reset_counters();
+    pm_lost_latched = true;
+    set_aer_on_pm_lost_verify = true;
+    owner = (struct nv_rs_gpu_owner){
+        .pci = &pci,
+        .gpu = &pci,
+        .runtime_started = true,
+        .runtime_task = &fake_task,
+    };
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == -EAGAIN);
+    assert(pci_get_calls == 1 && pci_put_calls == 1);
+    assert(power_get_calls == 1 && power_put_calls == 1);
+    assert(kthread_create_calls == 0);
+    assert(!owner.runtime_lock.locked);
+    pm_lost_latched = false;
     return 0;
 }
 """

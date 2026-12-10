@@ -7513,7 +7513,7 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
         let pm_lost = matches!(park_err, EIO | ENODEV)
             || unsafe { crate::ga10x_mem::pci_gone(pci) };
         // SAFETY: Called with `nv_rs_rmapi_node_lock` and `nv_rs_rm_api_lock` unlocked, matching C lock order.
-        unsafe { crate::rmapi_node::revoke_runtime_bar1(gpu_id, pm_lost) };
+        let bar1_revoke_err = unsafe { crate::rmapi_node::revoke_runtime_bar1(gpu_id, pm_lost) };
         unsafe { nv_rs_rmapi_node_lock() };
         let end_res = if pm_lost {
             // Quarantine the slot BEFORE releasing dynamic BAR1 mappings so `unmap` issues
@@ -7522,13 +7522,22 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
             mark_suspend_teardown_skipped(gpu_id);
             // SAFETY: `nv_rs_rmapi_node_lock` is held above and the GPU slot is quarantined.
             unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
+            crate::gsp_route::forget_gpu(gpu_id, None);
             Err(EIO)
+        } else if bar1_revoke_err != 0 {
+            // Reversible peer BAR1 drain failure on a live GPU: `revoke_runtime_bar1()`
+            // already rolled back readiness, cancelled quiesce, and marked retirement
+            // pending. Keep the slot ACTIVE (`dma_leaked = false`), preserve BAR1 mappings
+            // and the GSP route under live importers, and let a later stop/recovery retry
+            // cleanly once importers release their mappings.
+            Err(bar1_revoke_err)
         } else {
             // SAFETY: `nv_rs_rmapi_node_lock` is held above and GSP-RM is still live prior to `end()`.
             unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
-            end(gpu_id, false)
+            let r = end(gpu_id, false);
+            crate::gsp_route::forget_gpu(gpu_id, None);
+            r
         };
-        crate::gsp_route::forget_gpu(gpu_id, None);
         unsafe { nv_rs_rmapi_node_unlock() };
         if park_err < 0 {
             return Err(park_err);
