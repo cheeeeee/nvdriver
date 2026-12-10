@@ -17,6 +17,7 @@
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-fence.h>
+#include <linux/dma-mapping.h>
 #include <linux/dma-resv.h>
 #include <linux/file.h>
 #ifdef NV_RS_HAVE_LINUX_IOSYS_MAP_H
@@ -760,9 +761,131 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 	return 0;
 }
 
+static int nv_rs_vidmem_dmabuf_attach(struct dma_buf *dmabuf,
+				      struct dma_buf_attachment *attach)
+{
+	struct drm_gem_object *obj = dmabuf->priv;
+	struct nv_rs_gem_object *nv_gem = obj ? to_nv_gem(obj) : NULL;
+
+	if (!nv_gem || nv_gem->kind != NV_RS_GEM_NVKMS || !nv_gem->kms_mem)
+		return -EINVAL;
+	if (attach->dev == obj->dev->dev)
+		return drm_gem_map_attach(dmabuf, attach);
+	/* Cross-device import of vidmem without peer2peer DMA-BUF cannot map BAR1
+	 * pages; fail attach synchronously instead of returning -EOPNOTSUPP inside
+	 * importer command submission (which can abort compositors). */
+	if (!attach->peer2peer || !nv_gem->kms_mem->bar1_phys)
+		return -EOPNOTSUPP;
+	return drm_gem_map_attach(dmabuf, attach);
+}
+
+static void nv_rs_vidmem_unmap_sgt(struct dma_buf_attachment *attach,
+				   struct sg_table *sgt,
+				   enum dma_data_direction dir,
+				   unsigned int mapped_count)
+{
+	struct scatterlist *sg;
+	unsigned int i;
+
+	if (!sgt)
+		return;
+	for_each_sgtable_sg(sgt, sg, i) {
+		if (i >= mapped_count)
+			break;
+		dma_unmap_resource(attach->dev, sg_dma_address(sg),
+				   sg_dma_len(sg), dir, DMA_ATTR_SKIP_CPU_SYNC);
+	}
+	sg_free_table(sgt);
+	kfree(sgt);
+}
+
+static struct sg_table *nv_rs_vidmem_map_dma_buf(struct dma_buf_attachment *attach,
+						 enum dma_data_direction dir)
+{
+	struct drm_gem_object *obj = attach->dmabuf->priv;
+	struct nv_rs_gem_object *nv_gem = obj ? to_nv_gem(obj) : NULL;
+	struct sg_table *sgt;
+	struct scatterlist *sg;
+	u64 rem, phys;
+	unsigned int nents, mapped = 0, i;
+	int ret;
+
+	if (!nv_gem || nv_gem->kind != NV_RS_GEM_NVKMS || !nv_gem->kms_mem ||
+	    !nv_gem->kms_mem->bar1_phys || obj->size == 0)
+		return ERR_PTR(-EOPNOTSUPP);
+
+	nents = (unsigned int)DIV_ROUND_UP_ULL(obj->size, SZ_1G);
+	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+	if (!sgt)
+		return ERR_PTR(-ENOMEM);
+	ret = sg_alloc_table(sgt, nents, GFP_KERNEL);
+	if (ret) {
+		kfree(sgt);
+		return ERR_PTR(ret);
+	}
+
+	rem = obj->size;
+	phys = nv_gem->kms_mem->bar1_phys;
+	for_each_sgtable_sg(sgt, sg, i) {
+		size_t chunk = (size_t)min_t(u64, rem, SZ_1G);
+		dma_addr_t dma_addr = dma_map_resource(attach->dev, phys, chunk,
+						       dir, DMA_ATTR_SKIP_CPU_SYNC);
+		if (dma_mapping_error(attach->dev, dma_addr)) {
+			nv_rs_vidmem_unmap_sgt(attach, sgt, dir, mapped);
+			return ERR_PTR(-EOPNOTSUPP);
+		}
+		sg_set_page(sg, NULL, (unsigned int)chunk, 0);
+		sg_dma_address(sg) = dma_addr;
+		sg_dma_len(sg) = (unsigned int)chunk;
+		phys += chunk;
+		rem -= chunk;
+		mapped++;
+	}
+	sgt->nents = sgt->orig_nents;
+	return sgt;
+}
+
+static void nv_rs_vidmem_unmap_dma_buf(struct dma_buf_attachment *attach,
+				       struct sg_table *sgt,
+				       enum dma_data_direction dir)
+{
+	nv_rs_vidmem_unmap_sgt(attach, sgt, dir, sgt ? sgt->nents : 0);
+}
+
+static const struct dma_buf_ops nv_rs_vidmem_dmabuf_ops = {
+	.attach        = nv_rs_vidmem_dmabuf_attach,
+	.detach        = drm_gem_map_detach,
+	.map_dma_buf   = nv_rs_vidmem_map_dma_buf,
+	.unmap_dma_buf = nv_rs_vidmem_unmap_dma_buf,
+	.release       = drm_gem_dmabuf_release,
+	.mmap          = drm_gem_dmabuf_mmap,
+#ifdef NV_RS_HAVE_DRM_IOSYS_MAP
+	.vmap          = drm_gem_dmabuf_vmap,
+	.vunmap        = drm_gem_dmabuf_vunmap,
+#endif
+};
+
+static struct dma_buf *nv_rs_gem_prime_export(struct drm_gem_object *obj, int flags)
+{
+	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
+
+	if (nv_gem->kind == NV_RS_GEM_NVKMS && nv_gem->kms_mem &&
+	    nv_gem->kms_mem->is_vidmem && !nv_gem->kms_mem->pages) {
+		DEFINE_DMA_BUF_EXPORT_INFO(exp);
+
+		exp.ops = &nv_rs_vidmem_dmabuf_ops;
+		exp.size = obj->size;
+		exp.flags = flags;
+		exp.resv = obj->resv;
+		exp.priv = obj;
+		return drm_gem_dmabuf_export(obj->dev, &exp);
+	}
+	return drm_gem_prime_export(obj, flags);
+}
+
 static const struct drm_gem_object_funcs nv_rs_gem_object_funcs = {
 	.free         = nv_rs_gem_free_object,
-	.export       = drm_gem_prime_export,
+	.export       = nv_rs_gem_prime_export,
 	.get_sg_table = nv_rs_gem_get_sg_table,
 #ifdef NV_RS_HAVE_DRM_IOSYS_MAP
 	.vmap         = nv_rs_gem_vmap,
@@ -3056,6 +3179,20 @@ static void nv_rs_drm_release(struct drm_device *dev)
 	kfree(nv_dev);
 }
 
+static struct drm_gem_object *nv_rs_gem_prime_import(struct drm_device *dev,
+						     struct dma_buf *dma_buf)
+{
+	if (dma_buf->ops == &nv_rs_vidmem_dmabuf_ops) {
+		struct drm_gem_object *obj = dma_buf->priv;
+
+		if (obj && obj->dev == dev) {
+			drm_gem_object_get(obj);
+			return obj;
+		}
+	}
+	return drm_gem_prime_import(dev, dma_buf);
+}
+
 DEFINE_DRM_GEM_FOPS(nv_rs_drm_fops);
 
 static struct drm_driver nv_rs_drm_driver = {
@@ -3069,6 +3206,7 @@ static struct drm_driver nv_rs_drm_driver = {
 	.num_ioctls                = ARRAY_SIZE(nv_rs_drm_ioctls),
 	.prime_handle_to_fd        = drm_gem_prime_handle_to_fd,
 	.prime_fd_to_handle        = drm_gem_prime_fd_to_handle,
+	.gem_prime_import          = nv_rs_gem_prime_import,
 	.gem_prime_import_sg_table = nv_rs_gem_prime_import_sg_table,
 	.dumb_create               = nv_rs_dumb_create,
 	.name                      = "nvidia-drm",
