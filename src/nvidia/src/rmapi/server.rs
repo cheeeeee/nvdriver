@@ -266,7 +266,7 @@ impl Client {
     }
 }
 
-const MAX_SHARED_CLIENTS: usize = 16;
+const MAX_SHARED_TARGETS: usize = 16;
 
 #[derive(Clone, Copy)]
 struct Resource {
@@ -281,8 +281,8 @@ struct Resource {
     invalidated: bool,
     /// Explicit cross-client share policy (`NV_ESC_RM_SHARE` / `_nv000663rm`).
     shared_all: bool,
-    shared_pid: u32,
-    shared_clients: [u32; MAX_SHARED_CLIENTS],
+    shared_pids: [u32; MAX_SHARED_TARGETS],
+    shared_clients: [u32; MAX_SHARED_TARGETS],
     /// Number of live direct child resources (`parent == self.handle`), used to skip
     /// scanning the resource slab in `update_pending` for leaf objects.
     child_count: u32,
@@ -307,11 +307,39 @@ impl Resource {
             high_priority,
             invalidated: false,
             shared_all: false,
-            shared_pid: 0,
-            shared_clients: [0; MAX_SHARED_CLIENTS],
+            shared_pids: [0; MAX_SHARED_TARGETS],
+            shared_clients: [0; MAX_SHARED_TARGETS],
             child_count: 0,
         }
     }
+}
+
+fn update_share_targets<const N: usize>(
+    slots: &mut [u32; N],
+    target: u32,
+    revoke: bool,
+    stale: impl Fn(u32) -> bool,
+) -> NvStatus {
+    if revoke {
+        for entry in slots.iter_mut() {
+            if target == 0 || *entry == target {
+                *entry = 0;
+            }
+        }
+        return status::OK;
+    }
+    if slots.contains(&target) {
+        return status::OK;
+    }
+    if let Some(empty) = slots.iter_mut().find(|v| **v == 0) {
+        *empty = target;
+        return status::OK;
+    }
+    if let Some(dead) = slots.iter_mut().find(|v| stale(**v)) {
+        *dead = target;
+        return status::OK;
+    }
+    status::INSUFFICIENT_RESOURCES
 }
 
 pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
@@ -900,12 +928,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             || (caller.pid != 0 && src_pid == caller.pid)
             || src.is_some_and(|r| {
                 r.shared_all
-                    || (r.shared_pid != 0 && caller.pid != 0 && r.shared_pid == caller.pid)
+                    || (caller.pid != 0 && r.shared_pids.contains(&caller.pid))
                     || dst_client.is_some_and(|dc| dc != 0 && r.shared_clients.contains(&dc))
             })
             || self.share_list(src_client).is_some_and(|list| {
                 list.entries().any(|p| {
                     p.action & (client::SHARE_ACTION_REVOKE | client::SHARE_ACTION_REQUIRE) == 0
+                        && p.access_mask & client::ACCESS_DUP_OBJECT != 0
                         && (p.kind == 1
                             || (p.kind == 4 && caller.pid != 0 && p.target == caller.pid)
                             || (p.kind == client::SHARE_TYPE_CLIENT
@@ -1204,50 +1233,43 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             _ => return status::NOT_SUPPORTED,
         }
-        // Compute any updated client-share array before mutating `self.resources[slot]` so
+        if share_type == client::SHARE_TYPE_CLIENT && !revoke && !self.client_exists(target) {
+            return status::INVALID_OBJECT_HANDLE;
+        }
+        // Compute updated target arrays before mutating `self.resources[slot]` so
         // stale client handles can be pruned via `self.client_exists` without split borrows.
         let mut next_clients = if compose {
             existing.shared_clients
         } else {
-            [0u32; MAX_SHARED_CLIENTS]
+            [0u32; MAX_SHARED_TARGETS]
         };
-        if share_type == client::SHARE_TYPE_CLIENT {
-            if revoke {
-                for entry in next_clients.iter_mut() {
-                    if target == 0 || *entry == target {
-                        *entry = 0;
-                    }
-                }
-            } else if !next_clients.contains(&target) {
-                if let Some(empty) = next_clients.iter_mut().find(|c| **c == 0) {
-                    *empty = target;
-                } else if let Some(dead) =
-                    next_clients.iter_mut().find(|c| !self.client_exists(**c))
-                {
-                    *dead = target;
-                } else {
-                    return status::INSUFFICIENT_RESOURCES;
-                }
+        let mut next_pids = if compose {
+            existing.shared_pids
+        } else {
+            [0u32; MAX_SHARED_TARGETS]
+        };
+        let update_status = match share_type {
+            client::SHARE_TYPE_CLIENT => {
+                update_share_targets(&mut next_clients, target, revoke, |c| {
+                    !self.client_exists(c)
+                })
             }
+            4 => update_share_targets(&mut next_pids, target, revoke, |_| false),
+            _ => status::OK,
+        };
+        if update_status != status::OK {
+            return update_status;
         }
         let Some(res) = self.resources[slot].as_mut() else {
             return status::OBJECT_NOT_FOUND;
         };
         if !compose {
             res.shared_all = false;
-            res.shared_pid = 0;
         }
         res.shared_clients = next_clients;
-        if revoke {
-            if share_type == 1 {
-                res.shared_all = false;
-            } else if share_type == 4 && (target == 0 || res.shared_pid == target) {
-                res.shared_pid = 0;
-            }
-        } else if share_type == 4 {
-            res.shared_pid = target;
-        } else if share_type == 1 {
-            res.shared_all = true;
+        res.shared_pids = next_pids;
+        if share_type == 1 {
+            res.shared_all = !revoke;
         }
         status::OK
     }
@@ -2046,6 +2068,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             internal_class: CLIENT_CLASS_ID,
         });
         self.clients[client_slot] = None;
+        for res in self.resources.as_mut_slice().iter_mut().flatten() {
+            for entry in &mut res.shared_clients {
+                if *entry == client.handle {
+                    *entry = 0;
+                }
+            }
+        }
+        for other in self.clients.as_mut_slice().iter_mut().flatten() {
+            other.share.remove_client(client.handle);
+        }
     }
 
     /// Frees `handle` of `client` and its subtree whoever asks: the adapter of the GPU the

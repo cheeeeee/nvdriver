@@ -1526,6 +1526,7 @@ pub fn build_version_with_version(
 
 pub const SHARE_TYPE_CLIENT: u16 = 3;
 pub const SHARE_TYPE_MAX: u16 = 8;
+pub const ACCESS_DUP_OBJECT: u32 = 1;
 pub const SHARE_ACTION_REVOKE: u8 = 1;
 pub const SHARE_ACTION_REQUIRE: u8 = 2;
 pub const SHARE_ACTION_COMPOSE: u8 = 4;
@@ -1573,6 +1574,13 @@ impl ShareList {
     pub fn entries(&self) -> impl Iterator<Item = &SharePolicy> {
         self.entries.iter().flatten()
     }
+    pub fn remove_client(&mut self, client: u32) {
+        for slot in &mut self.entries {
+            if slot.is_some_and(|p| p.kind == SHARE_TYPE_CLIENT && p.target == client) {
+                *slot = None;
+            }
+        }
+    }
     fn apply(&mut self, policy: &SharePolicy) -> NvStatus {
         if policy.action & SHARE_ACTION_COMPOSE == 0 {
             for entry in self.entries.iter_mut() {
@@ -1619,10 +1627,6 @@ impl ShareList {
         if policy.kind >= SHARE_TYPE_MAX {
             return status::INVALID_ARGUMENT;
         }
-        let result = self.apply(&policy);
-        if result != status::OK {
-            return result;
-        }
         if policy.kind == SHARE_TYPE_CLIENT
             && policy.action & SHARE_ACTION_REVOKE == 0
             && policy.target != own
@@ -1630,7 +1634,7 @@ impl ShareList {
         {
             return status::INVALID_OBJECT_HANDLE;
         }
-        status::OK
+        self.apply(&policy)
     }
 }
 
@@ -1796,6 +1800,7 @@ pub(crate) mod tests {
             list.set_inherited(own, &block(0, 1, 3, 0), |_| false),
             status::INVALID_OBJECT_HANDLE
         );
+        assert_eq!(list.entries().count(), 1);
         assert_eq!(
             list.set_inherited(own, &block(0, 1, 3, 1), |_| false),
             status::OK
