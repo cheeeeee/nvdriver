@@ -902,6 +902,118 @@ void nv_rs_dmabuf_removal_done(struct nv_rs_dmabuf_removal *removal)
     mutex_unlock(&nv_rs_dmabuf_list_lock);
 }
 
+struct nv_rs_dmabuf_priv *nv_rs_dmabuf_ext_register(struct pci_dev *pdev,
+                                                    struct dma_buf *dmabuf)
+{
+    struct nv_rs_dmabuf_priv *priv;
+
+    if (!pdev || !dmabuf)
+        return ERR_PTR(-EINVAL);
+
+    priv = kzalloc(sizeof(*priv), GFP_KERNEL_ACCOUNT);
+    if (!priv)
+        return ERR_PTR(-ENOMEM);
+    INIT_LIST_HEAD(&priv->list);
+    mutex_init(&priv->lock);
+    init_waitqueue_head(&priv->unmap_wq);
+    priv->pdev = pci_dev_get(pdev);
+    priv->dmabuf = dmabuf;
+
+    mutex_lock(&nv_rs_dmabuf_list_lock);
+    if (nv_rs_dmabuf_removing_locked(pdev) || !pci_device_is_present(pdev)) {
+        mutex_unlock(&nv_rs_dmabuf_list_lock);
+        nv_rs_dmabuf_free_priv(priv);
+        return ERR_PTR(-ENODEV);
+    }
+    atomic_inc(&nv_rs_dmabuf_live_count);
+    list_add_tail(&priv->list, &nv_rs_dmabuf_list);
+    mutex_unlock(&nv_rs_dmabuf_list_lock);
+    return priv;
+}
+EXPORT_SYMBOL(nv_rs_dmabuf_ext_register);
+
+bool nv_rs_dmabuf_ext_is_unavailable(struct nv_rs_dmabuf_priv *priv)
+{
+    bool unavailable;
+
+    if (!priv || !priv->pdev || !pci_device_is_present(priv->pdev))
+        return true;
+    mutex_lock(&nv_rs_dmabuf_list_lock);
+    mutex_lock(&priv->lock);
+    unavailable = priv->revoked || nv_rs_dmabuf_removing_locked(priv->pdev);
+    mutex_unlock(&priv->lock);
+    mutex_unlock(&nv_rs_dmabuf_list_lock);
+    return unavailable;
+}
+EXPORT_SYMBOL(nv_rs_dmabuf_ext_is_unavailable);
+
+int nv_rs_dmabuf_ext_attach_check(struct nv_rs_dmabuf_priv *priv,
+                                  struct dma_buf_attachment *attachment,
+                                  bool foreign)
+{
+    if (!attachment || !attachment->dev)
+        return -EINVAL;
+    if (foreign) {
+        if (!attachment->peer2peer)
+            return -EOPNOTSUPP;
+#if defined(NV_RS_HAVE_DMABUF_ATTACH_REVOCABLE)
+        if (!dma_buf_attach_revocable(attachment))
+            return -EOPNOTSUPP;
+#else
+        return -EOPNOTSUPP;
+#endif
+    }
+    return nv_rs_dmabuf_ext_is_unavailable(priv) ? -ENODEV : 0;
+}
+EXPORT_SYMBOL(nv_rs_dmabuf_ext_attach_check);
+
+int nv_rs_dmabuf_ext_map_begin(struct nv_rs_dmabuf_priv *priv)
+{
+    if (!priv || !priv->pdev || !pci_device_is_present(priv->pdev))
+        return -ENODEV;
+    mutex_lock(&nv_rs_dmabuf_list_lock);
+    mutex_lock(&priv->lock);
+    if (priv->revoked || nv_rs_dmabuf_removing_locked(priv->pdev)) {
+        mutex_unlock(&priv->lock);
+        mutex_unlock(&nv_rs_dmabuf_list_lock);
+        return -ENODEV;
+    }
+    WRITE_ONCE(priv->mapped, priv->mapped + 1);
+    mutex_unlock(&priv->lock);
+    mutex_unlock(&nv_rs_dmabuf_list_lock);
+    return 0;
+}
+EXPORT_SYMBOL(nv_rs_dmabuf_ext_map_begin);
+
+void nv_rs_dmabuf_ext_map_end(struct nv_rs_dmabuf_priv *priv)
+{
+    if (!priv)
+        return;
+    mutex_lock(&priv->lock);
+    if (priv->mapped) {
+        WRITE_ONCE(priv->mapped, priv->mapped - 1);
+        if (!priv->mapped)
+            wake_up_all(&priv->unmap_wq);
+    }
+    mutex_unlock(&priv->lock);
+}
+EXPORT_SYMBOL(nv_rs_dmabuf_ext_map_end);
+
+void nv_rs_dmabuf_ext_release(struct nv_rs_dmabuf_priv *priv)
+{
+    if (!priv)
+        return;
+    mutex_lock(&nv_rs_dmabuf_list_lock);
+    if (!list_empty(&priv->list))
+        list_del_init(&priv->list);
+    atomic_dec(&nv_rs_dmabuf_live_count);
+    atomic_inc(&nv_rs_dmabuf_release_seq);
+    mutex_unlock(&nv_rs_dmabuf_list_lock);
+    wake_up_all(&nv_rs_dmabuf_release_wq);
+    nv_rs_dmabuf_free_priv(priv);
+}
+EXPORT_SYMBOL(nv_rs_dmabuf_ext_release);
+
 struct dma_buf *nv_rs_dmabuf_export_bar1(struct pci_dev *pdev,
                                          u64 bar1_offset,
                                          u64 size)

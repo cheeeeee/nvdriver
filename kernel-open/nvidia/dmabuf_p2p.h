@@ -6,6 +6,8 @@
 
 struct pci_dev;
 struct dma_buf;
+struct dma_buf_attachment;
+struct nv_rs_dmabuf_priv;
 
 /* Page size enum matching NVIDIA GPUDirect RDMA P2P contract (64 KiB pages). */
 #define NV_RS_P2P_PAGE_SIZE_64KB 0x00010000u
@@ -118,6 +120,17 @@ struct nv_rs_dmabuf_removal {
 void nv_rs_dmabuf_revoke_pdev(struct pci_dev *pdev, struct nv_rs_dmabuf_removal *removal);
 void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *pdev);
 void nv_rs_dmabuf_removal_done(struct nv_rs_dmabuf_removal *removal);
+
+/* External dma-buf (DRM PRIME vidmem) revoke-list registration and guard helpers. */
+struct nv_rs_dmabuf_priv *nv_rs_dmabuf_ext_register(struct pci_dev *pdev,
+                                                    struct dma_buf *dmabuf);
+int nv_rs_dmabuf_ext_attach_check(struct nv_rs_dmabuf_priv *priv,
+                                  struct dma_buf_attachment *attachment,
+                                  bool foreign);
+int nv_rs_dmabuf_ext_map_begin(struct nv_rs_dmabuf_priv *priv);
+void nv_rs_dmabuf_ext_map_end(struct nv_rs_dmabuf_priv *priv);
+bool nv_rs_dmabuf_ext_is_unavailable(struct nv_rs_dmabuf_priv *priv);
+void nv_rs_dmabuf_ext_release(struct nv_rs_dmabuf_priv *priv);
 
 /* Pins handed back by released dma-bufs are dropped from a work item that takes
  * nv_rs_rmapi_lock (a dma-buf can be released with that lock held). Flush it before the RM
