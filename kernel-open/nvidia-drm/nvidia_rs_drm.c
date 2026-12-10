@@ -463,7 +463,7 @@ static LIST_HEAD(nv_rs_active_fences);
 
 struct nv_rs_semsurf_wait_cb {
 	struct dma_fence_cb cb;
-	struct work_struct cleanup_work;
+	struct work_struct signal_work;
 	struct nv_rs_kms_semsurf *semsurf;
 	struct nv_rs_gem_object *ctx_gem;
 	u64 index;
@@ -1105,11 +1105,13 @@ static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *ctx
 	return &nf->base;
 }
 
-static void nv_rs_semsurf_wait_cb_cleanup_work(struct work_struct *work)
+static void nv_rs_semsurf_wait_cb_work(struct work_struct *work)
 {
 	struct nv_rs_semsurf_wait_cb *wcb =
-		container_of(work, struct nv_rs_semsurf_wait_cb, cleanup_work);
+		container_of(work, struct nv_rs_semsurf_wait_cb, signal_work);
 
+	if (wcb->semsurf && nv_kms.semsurf_signal)
+		nv_kms.semsurf_signal(wcb->semsurf, wcb->index, wcb->post_wait_value);
 	drm_gem_object_put(&wcb->ctx_gem->base);
 	kfree(wcb);
 	module_put(THIS_MODULE);
@@ -1122,11 +1124,11 @@ static void nv_rs_semsurf_wait_cb_fn(struct dma_fence *fence,
 		container_of(cb, struct nv_rs_semsurf_wait_cb, cb);
 
 	(void)fence;
-	nv_kms.semsurf_signal(wcb->semsurf, wcb->index, wcb->post_wait_value);
+	/* Never call nv_kms.semsurf_signal or drm_gem_object_put inside a
+	 * dma_fence callback (runs with fence->lock held / IRQ context);
+	 * both acquire sleeping RM/KMS locks and must run on nv_rs_fence_wq. */
 	if (nv_rs_fence_wq)
-		queue_work(nv_rs_fence_wq, &wcb->cleanup_work);
-	else
-		nv_rs_semsurf_wait_cb_cleanup_work(&wcb->cleanup_work);
+		queue_work(nv_rs_fence_wq, &wcb->signal_work);
 }
 
 /* =========================================================================
@@ -1954,6 +1956,12 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 		goto out_put;
 	}
 
+	if (!nv_rs_fence_wq || nv_rs_drm_exiting) {
+		dma_fence_put(in_fence);
+		ret = -ENODEV;
+		goto out_put;
+	}
+
 	if (!try_module_get(THIS_MODULE)) {
 		dma_fence_put(in_fence);
 		ret = -ENODEV;
@@ -1967,7 +1975,7 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 		ret = -ENOMEM;
 		goto out_put;
 	}
-	INIT_WORK(&wcb->cleanup_work, nv_rs_semsurf_wait_cb_cleanup_work);
+	INIT_WORK(&wcb->signal_work, nv_rs_semsurf_wait_cb_work);
 	wcb->semsurf = ctx_gem->semsurf;
 	wcb->ctx_gem = ctx_gem;
 	wcb->index = ctx_gem->fence_sem_index;
