@@ -621,6 +621,7 @@ struct nv_rs_kms_semsurf {
 	u32 rm_semsurf_handle;
 	u32 rm_sem_mem_handle;
 	u32 rm_max_mem_handle;
+	bool rm_kcb_supported;
 	struct list_head waiters;
 };
 
@@ -3333,6 +3334,7 @@ static struct nv_rs_kms_semsurf *kms_semsurf_import(struct nv_rs_kms_device *dev
 
 			ss->rm_client = dev->h_client;
 			ss->rm_semsurf_handle = h_dup;
+			ss->rm_kcb_supported = (dev->caps.reserved & NV_RS_KMS_CAP_SEMSURF_KCB) != 0;
 			if (kms_rm_control(dev->h_client, h_dup, 0x00da0001U,
 					   ref_mem, sizeof(ref_mem)) == 0) {
 				ss->rm_sem_mem_handle = ref_mem[0];
@@ -3467,12 +3469,14 @@ static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value
 
 	if (ss->rm_client != 0 && ss->rm_semsurf_handle != 0) {
 		u64 setp[2];
+		u32 st;
 
 		setp[0] = index;
 		setp[1] = value;
-		if (kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
-				   0x00da0004U, setp, sizeof(setp)) != 0)
-			return -EINVAL;
+		st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
+				    0x00da0004U, setp, sizeof(setp));
+		if (st != 0U)
+			return (st == 0x03U) ? -EAGAIN : -EINVAL;
 	}
 
 	spin_lock_irqsave(&nv_rs_semsurf_waiters_lock, gflags);
@@ -3531,7 +3535,7 @@ static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss,
 	w->ctx = ctx;
 	w->armed = true;
 
-	if (ss->rm_client != 0 && ss->rm_semsurf_handle != 0) {
+	if (ss->rm_kcb_supported && ss->rm_client != 0 && ss->rm_semsurf_handle != 0) {
 		u64 reg[4];
 		u32 st;
 

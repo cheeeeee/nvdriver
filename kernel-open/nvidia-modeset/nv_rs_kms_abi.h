@@ -49,13 +49,15 @@ struct nv_rs_kms_gpu_caps {
 	u32 window_channel_class;
 	u32 window_imm_channel_class;
 	u32 cursor_channel_class;
-	u32 reserved;
+	u32 reserved; /* NV_RS_KMS_CAP_* bitmask */
 	u64 bar0_phys;
 	u64 bar0_size;
 	u64 bar1_phys;
 	u64 bar1_size;
 	void *os_device_ptr;
 };
+
+#define NV_RS_KMS_CAP_SEMSURF_KCB (1U << 0)
 
 /* Must match nv_gpu_info_t / NvGpuInfo in src/nvidia/src/gpu/display.rs. */
 struct nv_rs_modeset_gpu_info {
