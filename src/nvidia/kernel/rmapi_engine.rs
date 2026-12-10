@@ -1484,6 +1484,7 @@ pub struct LiveEngine {
     #[cfg(not(nv_rs_edu_guest))]
     deferred_bar1: Option<crate::bar1_bringup::DeferredRuntimeHold>,
     runtime_bar1_reserved: bool,
+    retirement_pending: bool,
     #[cfg(not(nv_rs_edu_guest))]
     removing_pci: *mut c_void,
     uvm_lifetime: u64,
@@ -1601,6 +1602,8 @@ pub struct LiveEngine {
     bar1_ext_dir_end: u32,
     /// VRAM bytes the extended BAR1 identity window maps from 0 (0: only bar1_bringup's window).
     pub bar1_ext_bytes: u64,
+    /// True once `restore_bar1_extended_pde1` has replaced extended identity PDEs with `SPARSE_PTE`.
+    bar1_ext_cleared: bool,
     /// Dynamic BAR1 VA allocator & cached MMU v2 PDE0/PT64K/PT4K state (256 MiB BAR1 SKUs).
     dyn_bar1: DynamicBar1Hw,
     /// GV100 hardware replayable MMU fault buffer ring (`0x100e38..0x100e48`).
@@ -1761,6 +1764,7 @@ impl LiveEngine {
             #[cfg(not(nv_rs_edu_guest))]
             deferred_bar1: None,
             runtime_bar1_reserved: false,
+            retirement_pending: false,
             #[cfg(not(nv_rs_edu_guest))]
             removing_pci: core::ptr::null_mut(),
             uvm_lifetime: 0,
@@ -1828,6 +1832,7 @@ impl LiveEngine {
             bar1_ext_pde1: 0,
             bar1_ext_dir_end: 0,
             bar1_ext_bytes: 0,
+            bar1_ext_cleared: false,
             dyn_bar1: DynamicBar1Hw::new(),
             fault_ring: ReplayableFaultRing::new(),
             fault_ring_phys: 0,
@@ -1974,6 +1979,7 @@ impl LiveEngine {
         self.failed_pte_restores_overflow = false;
         self.unresolved_pd_migrations.clear_and_free();
         self.external_pd_roots.clear_and_free();
+        self.bar1_ext_cleared = false;
     }
 
     /// Allocates a coherent 16 KiB sysmem ring and enables GV100 replayable MMU fault
@@ -2006,24 +2012,11 @@ impl LiveEngine {
         }
     }
 
-    /// Disables replayable MMU fault buffer queue 1 and frees the ring backing memory.
+    /// Clears replayable fault-ring software state and returns any backing
+    /// allocation `(dev, cpu, phys)` so callers can stop polling globally before freeing.
     #[inline(never)]
-    pub fn disable_replayable_fault_buffer(&mut self) {
-        unsafe { nv_rs_uvm_fault_poll_stop() };
-        if self.arch_mode.is_pascal() && !self.pci.is_null() {
-            if let Ok(op) =
-                mmu_v2_pascal::fault_intr_mmio(mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE, false)
-            {
-                self.exec_legacy_mmio(op);
-            }
-            self.fault_ring.enabled = false;
-        } else if self.fault_ring.enabled && !self.pci.is_null() {
-            let mut ring = self.fault_ring;
-            let _ = ring.disable(self);
-            self.fault_ring = ring;
-        } else {
-            self.fault_ring.enabled = false;
-        }
+    fn take_fault_ring_software(&mut self) -> Option<(*mut c_void, *mut c_void, u64)> {
+        self.fault_ring = ReplayableFaultRing::new();
         if !self.fault_ring_cpu.is_null() || !self.fault_ring_dev.is_null() {
             let dev = self.fault_ring_dev;
             let cpu = self.fault_ring_cpu;
@@ -2032,6 +2025,26 @@ impl LiveEngine {
             self.fault_ring_cpu = core::ptr::null_mut();
             self.fault_ring_phys = 0;
             self.fault_ring_entries = 0;
+            Some((dev, cpu, phys))
+        } else {
+            None
+        }
+    }
+
+    pub fn disable_replayable_fault_buffer(&mut self) {
+        unsafe { nv_rs_uvm_fault_poll_stop() };
+        if self.arch_mode.is_pascal() && !self.pci.is_null() {
+            if let Ok(op) =
+                mmu_v2_pascal::fault_intr_mmio(mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE, false)
+            {
+                self.exec_legacy_mmio(op);
+            }
+        } else if self.fault_ring.enabled && !self.pci.is_null() {
+            let mut ring = self.fault_ring;
+            let _ = ring.disable(self);
+            self.fault_ring = ring;
+        }
+        if let Some((dev, cpu, phys)) = self.take_fault_ring_software() {
             unsafe { nv_rs_uvm_free_fault_ring(dev, cpu, phys) };
         }
     }
@@ -6037,11 +6050,13 @@ impl LiveEngine {
     ) -> Result<(), i32> {
         if self.pt_quiescence_unconfirmed {
             self.active = false;
+        self.retirement_pending = false;
             self.pci = core::ptr::null_mut();
             return Err(-16);
         }
         self.gpu_id = gpu_id;
         self.pci = pci;
+        self.retirement_pending = false;
         self.ptop_copy = None;
         #[cfg(not(nv_rs_edu_guest))]
         {
@@ -6113,6 +6128,7 @@ impl LiveEngine {
             0x1000
         };
         self.active = false;
+        self.retirement_pending = false;
         self.dummy_page = 0;
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
             self.pramin_zero(dummy, 0x1000);
@@ -6188,6 +6204,7 @@ impl LiveEngine {
         // and, when dynamic BAR1 mode was selected, dynamic BAR1 initialized cleanly.
         if !golden_ok {
             self.active = false;
+        self.retirement_pending = false;
             return Err(-5);
         }
         if use_dynamic_bar1 {
@@ -6197,6 +6214,7 @@ impl LiveEngine {
                 || self.init_dynamic_bar1(aperture).is_err()
             {
                 self.active = false;
+        self.retirement_pending = false;
                 return Err(-5);
             }
         }
@@ -7071,6 +7089,7 @@ impl LiveEngine {
         self.bar1_ext_pde1 = 0;
         self.bar1_ext_dir_end = 0;
         self.bar1_ext_bytes = 0;
+        self.bar1_ext_cleared = false;
         if !self.active
             || self.pci.is_null()
             || !matches!(self.arch_mode, EngineArchMode::VoltaGv100)
@@ -7197,6 +7216,7 @@ impl LiveEngine {
     #[inline(never)]
     fn restore_bar1_extended_pde1(&mut self) -> Result<(), NvStatus> {
         if self.bar1_ext_dir_end > 4 {
+            self.bar1_ext_cleared = true;
             for dir_idx in 4..self.bar1_ext_dir_end {
                 let slot = self.bar1_ext_pde1 + u64::from(dir_idx) * 8;
                 self.pramin_write64_checked(slot, nv_rs_core::mmu::bar2_setup::SPARSE_PTE)
@@ -7869,14 +7889,16 @@ impl LiveEngine {
         if self.deferred_bar1.is_some() || !self.removing_pci.is_null() {
             return true;
         }
-        self.pt_quiescence_unconfirmed()
+        self.retirement_pending
+            || self.pt_quiescence_unconfirmed()
             || self.has_pascal_userd_bar1()
             || self.has_bar1_pinned_vram()
     }
 
     #[cfg(not(nv_rs_edu_guest))]
     fn retry_retirement(&mut self, pci: *mut c_void) -> bool {
-        if !self.pt_quiescence_unconfirmed()
+        if !self.active
+            && !self.pt_quiescence_unconfirmed()
             && !self.has_pascal_userd_bar1()
             && !self.has_bar1_pinned_vram()
         {
@@ -8252,6 +8274,7 @@ impl LiveEngine {
             }
         };
         self.active = false;
+        self.retirement_pending = false;
         if gr_idle_clean {
             self.gr_ctx_vram = 0;
             self.bundle_cb_phys = 0;
@@ -8911,11 +8934,13 @@ impl LiveEngine {
     ) -> Result<(), i32> {
         if self.pt_quiescence_unconfirmed {
             self.active = false;
+        self.retirement_pending = false;
             self.pci = core::ptr::null_mut();
             return Err(-16);
         }
         self.gpu_id = gpu_id;
         self.pci = pci;
+        self.retirement_pending = false;
         self.ptop_copy = None;
         #[cfg(not(nv_rs_edu_guest))]
         {
@@ -8966,6 +8991,7 @@ impl LiveEngine {
         self.last_map_touched_ptes = false;
         self.rm_default_pdb = 0;
         self.active = false;
+        self.retirement_pending = false;
         self.dummy_page = 0;
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
             self.pramin_zero(dummy, 0x1000);
@@ -11315,6 +11341,14 @@ impl LiveEnginePool {
         vram_bytes: u64,
         vram_probed: bool,
     ) -> Result<(), i32> {
+        #[cfg(not(nv_rs_edu_guest))]
+        let blocked =
+            self.has_active_deferred_bar1(gpu_id) || self.has_active_retirement_pending(gpu_id);
+        #[cfg(nv_rs_edu_guest)]
+        let blocked = self.has_active_retirement_pending(gpu_id);
+        if blocked {
+            return Err(-16);
+        }
         if self.by_gpu(gpu_id).is_some() {
             return Ok(());
         }
@@ -11480,11 +11514,46 @@ impl LiveEnginePool {
         deferred: Option<crate::bar1_bringup::DeferredRuntimeHold>,
     ) {
         let engine = &mut self.engines[slot];
-        engine.deferred_bar1 = deferred;
+        if engine.deferred_bar1.is_none() {
+            engine.deferred_bar1 = deferred;
+        }
         engine.runtime_bar1_reserved = false;
         if !engine.active && !engine.has_retirement_work() {
             engine.gpu_id = 0;
         }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn has_active_deferred_bar1(&self, gpu_id: u32) -> bool {
+        self.engines
+            .iter()
+            .any(|engine| engine.active && engine.gpu_id == gpu_id && engine.deferred_bar1.is_some())
+    }
+
+    pub(crate) fn mark_retirement_pending(&mut self, gpu_id: u32) {
+        for engine in &mut self.engines {
+            if engine.active && engine.gpu_id == gpu_id {
+                engine.retirement_pending = true;
+            }
+        }
+    }
+
+    pub(crate) fn has_active_retirement_pending(&self, gpu_id: u32) -> bool {
+        self.engines
+            .iter()
+            .any(|engine| engine.active && engine.gpu_id == gpu_id && engine.retirement_pending)
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn bar1_translations_torndown(&self, gpu_id: u32) -> bool {
+        self.engines.iter().any(|engine| {
+            engine.gpu_id == gpu_id
+                && (engine.bar1_ext_cleared
+                    || engine
+                        .deferred_bar1
+                        .as_ref()
+                        .is_some_and(crate::bar1_bringup::DeferredRuntimeHold::translations_torndown))
+        })
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -11495,8 +11564,12 @@ impl LiveEnginePool {
     }
 
     fn retains_recovery(engine: &LiveEngine, gpu_id: u32) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        let has_deferred = engine.deferred_bar1.is_some();
+        #[cfg(nv_rs_edu_guest)]
+        let has_deferred = false;
         engine.gpu_id == gpu_id
-            && !engine.active
+            && (!engine.active || has_deferred || engine.retirement_pending)
             && engine.has_retirement_work()
     }
 
@@ -11566,7 +11639,9 @@ impl LiveEnginePool {
         mut drain_dma: impl FnMut(*mut c_void) -> bool,
     ) -> bool {
         let mut drained = true;
-        for engine in &mut self.engines {
+        let mut stopped_fault_ring = false;
+        let mut retired_mask = 0u32;
+        for (idx, engine) in self.engines.iter_mut().enumerate() {
             if engine.gpu_id != gpu_id || engine.removing_pci.is_null() {
                 continue;
             }
@@ -11578,15 +11653,53 @@ impl LiveEnginePool {
                 bar1.retire_removed();
             }
             engine.clear_and_free();
+            if engine.fault_ring.enabled
+                || !engine.fault_ring_cpu.is_null()
+                || !engine.fault_ring_dev.is_null()
+            {
+                stopped_fault_ring = true;
+            }
+            engine.fault_ring = ReplayableFaultRing::new();
+            engine.scrub_ce.active = false;
+            engine.scrub_ce.retire_pending = false;
+            engine.scrub_ce.init_retry_pending = false;
+            engine.irq_armed = false;
+            engine.irq_handle = core::ptr::null_mut();
+            engine.bound_irq_handle = core::ptr::null_mut();
+            engine.bound_irq_gen = 0;
+            engine.bar1_identity_base = 0;
+            engine.bar1_identity_bytes = 0;
+            engine.rm_default_pdb = 0;
+            engine.gr_ctx_vram = 0;
+            engine.bundle_cb_phys = 0;
+            engine.pagepool_phys = 0;
+            engine.attrib_cb_phys = 0;
             engine.bar1_ext_pdb = 0;
             engine.bar1_ext_pde1 = 0;
             engine.bar1_ext_dir_end = 0;
             engine.bar1_ext_bytes = 0;
             engine.pascal_userd_bar1 = None;
             engine.pt_quiescence_unconfirmed = false;
+            engine.retirement_pending = false;
+            engine.active = false;
+            debug_assert!(!engine.runtime_bar1_reserved);
             engine.uvm_lifetime = 0;
+            engine.pci = core::ptr::null_mut();
             engine.removing_pci = core::ptr::null_mut();
             engine.gpu_id = 0;
+            retired_mask |= 1u32 << idx;
+        }
+        if stopped_fault_ring && !self.any_fault_buffer_enabled() {
+            unsafe { nv_rs_uvm_fault_poll_stop() };
+        }
+        if retired_mask != 0 {
+            for (idx, engine) in self.engines.iter_mut().enumerate() {
+                if retired_mask & (1u32 << idx) != 0 {
+                    if let Some((dev, cpu, phys)) = engine.take_fault_ring_software() {
+                        unsafe { nv_rs_uvm_free_fault_ring(dev, cpu, phys) };
+                    }
+                }
+            }
         }
         drained
     }
@@ -14677,6 +14790,47 @@ mod tests {
             assert_eq!(recover(pool), Ok(true));
             assert_eq!(mock.with(|m| (m.bar2_block, m.read64(pte))), (0x200, 0));
         });
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn active_engine_with_deferred_bar1_blocks_re_reserve_and_retires_via_recovery() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_live_dma() -> u32;
+        }
+
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        let mock = MockPraminGuard::install_for(pci);
+        let mut pool = LiveEnginePool::new();
+        let slot = pool.reserve_runtime_bar1(7, 1).unwrap();
+        pool.engines[slot].active = true;
+        pool.engines[slot].pci = pci;
+
+        // Simulate deactivate_runtime returning early before engine teardown:
+        // engine remains active while run_runtime_hold stores DeferredRuntimeHold.
+        let (hold, pte, root) = crate::bar1_bringup::runtime_hold_fixture();
+        pool.complete_runtime_bar1(slot, Some(hold));
+        assert!(pool.has_active_deferred_bar1(7));
+        assert!(pool.has_retained_recovery(7));
+        assert_eq!(pool.reserve_runtime_bar1(7, 1), Err(-16));
+        assert!(pool.engines[slot].deferred_bar1.is_some());
+
+        mock.with(|m| {
+            m.win = 7;
+            m.bar1_block = 0x8000_0100;
+            m.vram.insert(root, 0x8002);
+            m.vram.insert(pte, 0x0004_0001);
+        });
+        assert_eq!(crate::rmapi_node::check_runtime_recovery(&mut pool, 7, pci, 1), Ok(true));
+        assert!(!pool.has_active_deferred_bar1(7));
+        assert!(!pool.has_retained_recovery(7));
+        assert!(!pool.engines[slot].active);
+        assert!(pool.engines[slot].deferred_bar1.is_none());
+        assert_eq!(unsafe { fixture_live_dma() }, 0);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -24428,5 +24582,36 @@ mod tests {
         eng.vram_floor = leg_floor;
         assert_eq!(eng.vram_cursor_init - eng.vram_floor, 464 << 20);
         assert_eq!(eng.internal_window_used_bytes(), 0);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn retire_removed_pci_makes_retirement_pending_active_slot_available() {
+        const GPU_ID: u32 = 0x51a0;
+        let mock = MockPraminGuard::install();
+        let gp100 = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
+        let mut pool = LiveEnginePool::new();
+        pool.engines[0].active = true;
+        pool.engines[0].gpu_id = GPU_ID;
+        pool.engines[0].pci = mock.pci();
+        pool.engines[0].pci_generation = 7;
+        pool.engines[0].fault_ring.enabled = true;
+
+        pool.mark_retirement_pending(GPU_ID);
+        assert!(pool.has_active_retirement_pending(GPU_ID));
+        assert!(pool.has_retained_recovery(GPU_ID));
+        assert_eq!(
+            pool.activate_legacy(GPU_ID, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false),
+            Err(-16)
+        );
+        assert!(pool.defer_pci_removal(GPU_ID, 7, mock.pci()));
+        assert!(pool.retire_removed_pci(GPU_ID, |pci| pci == mock.pci()));
+        assert!(!pool.engines[0].active);
+        assert!(!pool.engines[0].fault_ring.enabled);
+        assert!(pool.engines[0].pci.is_null());
+        assert_eq!(pool.engines[0].gpu_id, 0);
+        assert!(!pool.engines[0].retirement_pending);
+        assert!(!pool.has_retained_recovery(GPU_ID));
+        assert!(pool.engines[0].available());
     }
 }

@@ -29,6 +29,21 @@ extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_has_resume_failed(const void *storage);
 extern bool nv_rs_gpu_pm_retry_dma_leases(u32 gpu_id);
+#ifdef NV_RS_PCI_TEST_EDU
+static inline int nv_rs_gpu_pm_verify_alive(void *storage)
+{
+    (void)storage;
+    return 0;
+}
+#else
+extern int nv_rs_gpu_pm_verify_alive(void *storage);
+#endif
+extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
+extern void nv_rs_rmapi_restore_runtime_bar1(u32 gpu_id);
+extern u64 nv_rs_rmapi_runtime_bar1_seq(u32 gpu_id);
+extern void nv_rs_rmapi_restore_runtime_bar1_seq(u32 gpu_id, u64 expected_seq);
+extern void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
+extern bool nv_rs_rmapi_pm_lost_latched(u32 gpu_id);
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
@@ -66,6 +81,12 @@ struct nv_rs_gpu_owner {
     int runtime_hshub_rc;
     int runtime_error;
 };
+
+static bool nv_rs_gpu_owner_pm_lost_verified(struct nv_rs_gpu_owner *owner, u32 gpu_id)
+{
+    return nv_rs_gpu_pm_verify_alive(owner->gpu) == 0 &&
+           nv_rs_gpu_pm_quarantine_state(gpu_id) == 0;
+}
 static DEFINE_SPINLOCK(registry_lock);
 static DEFINE_MUTEX(rm_api);
 static DEFINE_MUTEX(gsp_sessions_lock);
@@ -1103,11 +1124,16 @@ static bool nv_rs_gpu_owner_runtime_reclaim_locked(struct nv_rs_gpu_owner *owner
     return true;
 }
 
+static int nv_rs_gpu_owner_runtime_stop_locked(struct nv_rs_gpu_owner *owner,
+                                               unsigned int timeout_ms, bool wait_forever,
+                                               unsigned long deadline, bool *out_retired);
+
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
 {
     struct nv_rs_pci *pci;
     struct task_struct *task;
     int err, slot = -1, i;
+
     if (!owner || !runtime_engines)
         return 0;
     /* Acquire a runtime-PM power reference BEFORE taking runtime_lock so any
@@ -1126,11 +1152,56 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     }
     mutex_lock(&owner->runtime_lock);
     if (READ_ONCE(owner->runtime_started)) {
+        u32 gpu_id = nv_rs_pci_gpu_id(pci);
+        struct task_struct *stale_task = READ_ONCE(owner->runtime_task);
+
         err = owner->runtime_error;
-        mutex_unlock(&owner->runtime_lock);
-        nv_rs_pci_power_put(pci);
-        nv_rs_pci_put(pci);
-        return err;
+        if (!err && nv_rs_rmapi_pm_lost_latched(gpu_id)) {
+            /* A prior refused lost-GPU PM suspend latched PM-lost and revoked
+             * native admission without stopping the old runtime worker. Keep
+             * admission closed unless BAR0 liveness and quarantine checks pass,
+             * then retire that exact stale worker so startup reinitializes admission
+             * without tearing down a replacement started by a racing opener. */
+            mutex_unlock(&owner->runtime_lock);
+            if (!nv_rs_gpu_owner_pm_lost_verified(owner, gpu_id)) {
+                nv_rs_pci_power_put(pci);
+                nv_rs_pci_put(pci);
+                return -EIO;
+            }
+            mutex_lock(&owner->runtime_lock);
+            if (READ_ONCE(owner->runtime_task) == stale_task &&
+                nv_rs_rmapi_pm_lost_latched(gpu_id)) {
+                bool retired = true;
+
+                err = nv_rs_gpu_owner_runtime_stop_locked(owner, 0, true, 0, &retired);
+                if (err || !retired) {
+                    mutex_unlock(&owner->runtime_lock);
+                    nv_rs_pci_power_put(pci);
+                    nv_rs_pci_put(pci);
+                    return err ? err : -EBUSY;
+                }
+            } else if (READ_ONCE(owner->runtime_started)) {
+                err = owner->runtime_error;
+                if (!err && nv_rs_rmapi_pm_lost_latched(gpu_id))
+                    err = -EBUSY;
+                mutex_unlock(&owner->runtime_lock);
+                nv_rs_pci_power_put(pci);
+                nv_rs_pci_put(pci);
+                return err;
+            }
+            if (READ_ONCE(owner->runtime_started)) {
+                err = owner->runtime_error;
+                mutex_unlock(&owner->runtime_lock);
+                nv_rs_pci_power_put(pci);
+                nv_rs_pci_put(pci);
+                return err ? err : -EBUSY;
+            }
+        } else {
+            mutex_unlock(&owner->runtime_lock);
+            nv_rs_pci_power_put(pci);
+            nv_rs_pci_put(pci);
+            return err;
+        }
     }
     /* Defense-in-depth: never spawn a runtime worker if PCI was rolled back
      * out of D0 / disabled, or if a non-resume caller raced with a suspended
@@ -1149,6 +1220,19 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         nv_rs_pci_power_put(pci);
         nv_rs_pci_put(pci);
         return -EBUSY;
+    }
+    {
+        u32 gpu_id = nv_rs_pci_gpu_id(pci);
+
+        if (nv_rs_rmapi_pm_lost_latched(gpu_id)) {
+            if (!nv_rs_gpu_owner_pm_lost_verified(owner, gpu_id)) {
+                mutex_unlock(&owner->runtime_lock);
+                nv_rs_pci_power_put(pci);
+                nv_rs_pci_put(pci);
+                return -EIO;
+            }
+            nv_rs_rmapi_runtime_userd_ready(gpu_id, true);
+        }
     }
     atomic_inc(&owner->runtime_starting);
     smp_mb__after_atomic();
@@ -1214,6 +1298,10 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         put_task_struct(task);
         WRITE_ONCE(owner->runtime_task, NULL);
     } else {
+        u32 gpu_id = nv_rs_pci_gpu_id(pci);
+        u64 restore_seq = nv_rs_rmapi_runtime_bar1_seq(gpu_id);
+
+        nv_rs_rmapi_restore_runtime_bar1_seq(gpu_id, restore_seq);
         smp_store_release(&owner->runtime_started, true);
     }
     if (nv_rs_pci_is_pm_resuming_current(pci))
@@ -1236,32 +1324,15 @@ bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner)
            smp_load_acquire(&owner->runtime_stopping);
 }
 
-static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
-                                              unsigned int timeout_ms, bool wait_forever,
-                                              int *out_err)
+static int nv_rs_gpu_owner_runtime_stop_locked(struct nv_rs_gpu_owner *owner,
+                                               unsigned int timeout_ms, bool wait_forever,
+                                               unsigned long deadline, bool *out_retired)
 {
     bool retired = true;
     int stop_err = 0;
-    unsigned long deadline = 0;
 
-    if (out_err)
-        *out_err = 0;
-    if (!owner)
-        return true;
-    if (wait_forever) {
-        mutex_lock(&owner->runtime_lock);
-    } else {
-        deadline = jiffies + msecs_to_jiffies(timeout_ms);
-        while (!mutex_trylock(&owner->runtime_lock)) {
-            if (time_after_eq(jiffies, deadline)) {
-                dev_warn(nv_rs_pci_device(owner->pci),
-                         "nvidia_rs: bounded runtime stop timed out after %ums waiting for runtime_lock\n",
-                         timeout_ms);
-                return false;
-            }
-            msleep(10);
-        }
-    }
+    if (out_retired)
+        *out_retired = true;
     if (READ_ONCE(owner->runtime_started) || READ_ONCE(owner->runtime_task)) {
         struct task_struct *task = READ_ONCE(owner->runtime_task);
 
@@ -1312,6 +1383,39 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
             smp_store_release(&owner->runtime_stopping, false);
         }
     }
+    if (out_retired)
+        *out_retired = retired;
+    return stop_err;
+}
+
+static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
+                                              unsigned int timeout_ms, bool wait_forever,
+                                              int *out_err)
+{
+    bool retired = true;
+    int stop_err = 0;
+    unsigned long deadline = 0;
+
+    if (out_err)
+        *out_err = 0;
+    if (!owner)
+        return true;
+    if (wait_forever) {
+        mutex_lock(&owner->runtime_lock);
+    } else {
+        deadline = jiffies + msecs_to_jiffies(timeout_ms);
+        while (!mutex_trylock(&owner->runtime_lock)) {
+            if (time_after_eq(jiffies, deadline)) {
+                dev_warn(nv_rs_pci_device(owner->pci),
+                         "nvidia_rs: bounded runtime stop timed out after %ums waiting for runtime_lock\n",
+                         timeout_ms);
+                return false;
+            }
+            msleep(10);
+        }
+    }
+    stop_err = nv_rs_gpu_owner_runtime_stop_locked(owner, timeout_ms, wait_forever,
+                                                 deadline, &retired);
     mutex_unlock(&owner->runtime_lock);
     if (out_err)
         *out_err = stop_err;

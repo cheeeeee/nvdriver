@@ -74,8 +74,31 @@ void nv_rs_rmapi_retire_pci_dma(struct nv_rs_pci *pci);
 bool nv_rs_rmapi_defer_pci_dma_unmap(struct nv_rs_pci *pci);
 #endif
 bool nv_rs_rmapi_gp104_ce_config(u32 gpu_id, u32 *value);
-void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
+enum nv_rs_bar1_op {
+    NV_RS_BAR1_OP_QUIESCE_SUSPEND = 0,
+    NV_RS_BAR1_OP_COMMIT_PM_SUSPEND = 1,
+    NV_RS_BAR1_OP_RESTORE_SUSPEND = 2,
+    NV_RS_BAR1_OP_REVOKE_LOST = 3,
+    NV_RS_BAR1_OP_REVOKE_DYN = 4,
+    NV_RS_BAR1_OP_QUIESCE_RUNTIME = 5,
+    NV_RS_BAR1_OP_COMMIT_RUNTIME = 6,
+    NV_RS_BAR1_OP_RESTORE_RUNTIME = 7,
+};
+
+int nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
+int nv_rs_rmapi_revoke_runtime_userd_bounded(u32 gpu_id, bool pm_lost, unsigned long deadline);
+void nv_rs_rmapi_revoke_runtime_userd_lost_nowait(u32 gpu_id);
+int nv_rs_rmapi_quiesce_runtime_bar1(u32 gpu_id);
+void nv_rs_rmapi_commit_pm_bar1_suspend(u32 gpu_id);
+u64 nv_rs_rmapi_commit_runtime_bar1(u32 gpu_id);
+void nv_rs_rmapi_restore_bar1_suspend(u32 gpu_id);
+void nv_rs_rmapi_restore_runtime_bar1(u32 gpu_id);
+u64 nv_rs_rmapi_runtime_bar1_seq(u32 gpu_id);
+void nv_rs_rmapi_restore_runtime_bar1_seq(u32 gpu_id, u64 expected_seq);
+void nv_rs_rmapi_block_pm_bar1_admission(u32 gpu_id);
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
+void nv_rs_rmapi_dyn_bar1_ready(u32 gpu_id);
+bool nv_rs_rmapi_pm_lost_latched(u32 gpu_id);
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);
 void nv_rs_rmapi_file_post(u64 owner);
 bool nv_rs_rmapi_file_post_data(u64 owner, u32 h_object, u32 notify_index, u32 info32, u16 info16);
