@@ -762,6 +762,7 @@ struct nv_rs_kms_semsurf {
 	u32 rm_semsurf_handle;
 	u32 rm_sem_mem_handle;
 	u32 rm_max_mem_handle;
+	bool rm_kcb_supported;
 	struct list_head waiters;
 };
 
@@ -2177,7 +2178,12 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				return -ENODEV;
 			}
 			if (nv_rs_modeset_open_gpu(gpu_id, NULL) == 0) {
+				struct nv_rs_kms_gpu_caps refreshed;
+
 				dev->rm_open = true;
+				/* Refresh caps now that open_gpu() may have activated a GA10x GSP slot. */
+				if (nv_rs_modeset_query_gpu_caps(gpu_id, &refreshed) == 0)
+					dev->caps = refreshed;
 				/* A teardown whose client free GSP-RM refused parked its
 				 * buffers in the core module.  Retry that free here: the RM
 				 * path is alive again, and no client of this open exists yet,
@@ -6164,6 +6170,7 @@ static struct nv_rs_kms_semsurf *kms_semsurf_import(struct nv_rs_kms_device *dev
 
 			ss->rm_client = dev->h_client;
 			ss->rm_semsurf_handle = h_dup;
+			ss->rm_kcb_supported = (dev->caps.rm_abi_flags & NV_RS_KMS_CAP_SEMSURF_KCB) != 0;
 			if (kms_rm_control(dev->h_client, h_dup, 0x00da0001U,
 					   ref_mem, sizeof(ref_mem)) == 0) {
 				ss->rm_sem_mem_handle = ref_mem[0];
@@ -6298,12 +6305,14 @@ static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value
 
 	if (ss->rm_client != 0 && ss->rm_semsurf_handle != 0) {
 		u64 setp[2];
+		u32 st;
 
 		setp[0] = index;
 		setp[1] = value;
-		if (kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
-				   0x00da0004U, setp, sizeof(setp)) != 0)
-			return -EINVAL;
+		st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
+				    0x00da0004U, setp, sizeof(setp));
+		if (st != 0U)
+			return (st == 0x03U) ? -EAGAIN : -EINVAL;
 	}
 
 	spin_lock_irqsave(&nv_rs_semsurf_waiters_lock, gflags);
@@ -6362,7 +6371,7 @@ static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss,
 	w->ctx = ctx;
 	w->armed = true;
 
-	if (ss->rm_client != 0 && ss->rm_semsurf_handle != 0) {
+	if (ss->rm_kcb_supported && ss->rm_client != 0 && ss->rm_semsurf_handle != 0) {
 		u64 reg[4];
 		u32 st;
 
@@ -6390,7 +6399,7 @@ static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss,
 		*out_waiter = NULL;
 		w = kms_semsurf_take_waiter_by_id(id);
 		kfree(w);
-		return (st == 0x7bU) ? 1 : -EINVAL;
+		return (st == 0x7bU) ? 1 : (st == 0x03U) ? -EAGAIN : -EINVAL;
 	}
 
 	spin_lock_irqsave(&nv_rs_semsurf_waiters_lock, gflags);

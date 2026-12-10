@@ -693,6 +693,8 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
 
 /// Bitmask for `NvRsKmsGpuCaps::rm_abi_flags`: active RM interface is GMCAPI/R620+.
 pub const NV_RS_KMS_ABI_FLAG_GMC: u32 = 1 << 0;
+/// Bitmask for `NvRsKmsGpuCaps::rm_abi_flags`: GA10x RM `0x00da` waiter kernel callbacks active.
+pub const NV_RS_KMS_CAP_SEMSURF_KCB: u32 = 1 << 1;
 
 /// Per-GPU display & memory-layout capabilities exposed to standalone
 /// `nvidia_rs_modeset.ko` and `nvidia_rs_drm.ko` (matching 580.178.04 DRM/KAPI).
@@ -782,6 +784,16 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
             (0xfeu8, 0u8)
         };
         let display_present = u8::from((opt_display_fuse & 1) == 0);
+        let semsurf_kcb = {
+            #[cfg(not(nv_rs_edu_guest))]
+            {
+                u32::from(crate::ga10x::is_ga10x(gpu_id))
+            }
+            #[cfg(nv_rs_edu_guest)]
+            {
+                0u32
+            }
+        };
         *out = NvRsKmsGpuCaps {
             gpu_id,
             boot0,
@@ -800,8 +812,12 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
             window_channel_class: prof.window_channel_class,
             window_imm_channel_class: prof.window_imm_channel_class,
             cursor_channel_class: prof.cursor_channel_class,
-            rm_abi_flags: if nv_rs_core::rmapi::abi::current() == nv_rs_core::rmapi::abi::Abi::Gmc {
+            rm_abi_flags: (if nv_rs_core::rmapi::abi::current() == nv_rs_core::rmapi::abi::Abi::Gmc {
                 NV_RS_KMS_ABI_FLAG_GMC
+            } else {
+                0
+            }) | if semsurf_kcb != 0 {
+                NV_RS_KMS_CAP_SEMSURF_KCB
             } else {
                 0
             },

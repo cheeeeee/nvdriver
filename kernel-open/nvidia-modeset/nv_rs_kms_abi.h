@@ -33,7 +33,8 @@ struct nv_rs_nvkms_ioctl_params {
 	      struct nv_rs_nvkms_ioctl_params)
 
 /* Bitmask for nv_rs_kms_gpu_caps::rm_abi_flags. */
-#define NV_RS_KMS_ABI_FLAG_GMC  (1U << 0)
+#define NV_RS_KMS_ABI_FLAG_GMC    (1U << 0)
+#define NV_RS_KMS_CAP_SEMSURF_KCB (1U << 1)
 
 /* Must match Rust #[repr(C)] NvRsKmsGpuCaps in src/nvidia/kernel/modeset_ffi.rs. */
 struct nv_rs_kms_gpu_caps {
