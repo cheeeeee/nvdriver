@@ -7894,6 +7894,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let slot = self.entry_slot(client, handle)?;
         self.entries[slot]
     }
+    /// Updates the recorded parent of an existing `(client, handle)` entry when firmware
+    /// confirms a replacement allocation at the same handle under a different parent.
+    pub fn set_entry_parent(&mut self, client: u32, handle: u32, parent: u32) {
+        if let Some(slot) = self.entry_slot(client, handle)
+            && let Some(entry) = self.entries[slot].as_mut()
+        {
+            entry.parent = parent;
+        }
+    }
     fn find_device(&self, client: u32, handle: u32) -> Option<Entry> {
         if handle == 0 {
             return None;
@@ -8106,6 +8115,32 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 entry.kind == Kind::Device && entry.gpu_id == gpu_id && pred(entry.client)
             })
             .copied()
+    }
+    /// The first entry bound to `gpu_id` whose `(client, handle)` satisfies `pred`.
+    pub fn entry_on_matching(
+        &self,
+        gpu_id: u32,
+        mut pred: impl FnMut(u32, u32) -> bool,
+    ) -> Option<Entry> {
+        if gpu_id == 0 {
+            return None;
+        }
+        self.entries
+            .iter()
+            .flatten()
+            .find(|entry| entry.gpu_id == gpu_id && pred(entry.client, entry.handle))
+            .copied()
+    }
+    /// Visits every `GpuClasses` entry belonging to `gpu_id`.
+    pub fn for_each_entry_on_gpu(&self, gpu_id: u32, mut f: impl FnMut(&Entry)) {
+        if gpu_id == 0 {
+            return;
+        }
+        for entry in self.entries.iter().flatten() {
+            if entry.gpu_id == gpu_id {
+                f(entry);
+            }
+        }
     }
     /// Whether a device bound to `gpu_id` belongs to a client `counts` accepts.
     pub fn any_device_on(&self, gpu_id: u32, mut counts: impl FnMut(u32) -> bool) -> bool {
@@ -9527,13 +9562,20 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         gpu_id: u32,
         mut should_skip_client: impl FnMut(u32) -> bool,
     ) {
+        self.remove_gpu_except_handles(gpu_id, |c, _| should_skip_client(c));
+    }
+    pub fn remove_gpu_except_handles(
+        &mut self,
+        gpu_id: u32,
+        mut should_skip: impl FnMut(u32, u32) -> bool,
+    ) {
         if gpu_id == 0 {
             return;
         }
         self.events.clear_host_trigger_marks(gpu_id);
         for idx in 0..self.entries.len() {
             if let Some(entry) = self.entries[idx] {
-                if entry.gpu_id == gpu_id && !should_skip_client(entry.client) {
+                if entry.gpu_id == gpu_id && !should_skip(entry.client, entry.handle) {
                     let _ = self.entries.clear_slot(idx);
                     self.entry_index.remove(entry.client, entry.handle, idx);
                     if entry.kind == Kind::Device {

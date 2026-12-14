@@ -572,6 +572,33 @@ fn control_target_reports_missing_then_lost_before_dispatch() {
         status::RESOURCE_LOST
     );
     assert_eq!(
+        server.share_resource(&CALLER, root, SUBDEVICE, 0, 1, 1, 0),
+        status::RESOURCE_LOST
+    );
+    assert_eq!(
+        server
+            .validate_dup(&CALLER, root, root, false, root, SUBDEVICE)
+            .err(),
+        Some(status::RESOURCE_LOST)
+    );
+    assert_eq!(
+        server.may_share(&CALLER, root, SUBDEVICE),
+        Err(status::RESOURCE_LOST)
+    );
+    assert!(!server.may_dup_from(&CALLER, root, root, SUBDEVICE));
+    assert_eq!(
+        server.may_share(
+            &Caller {
+                owner: 9,
+                pid: 99,
+                ..CALLER
+            },
+            root,
+            SUBDEVICE
+        ),
+        Err(status::RESOURCE_LOST)
+    );
+    assert_eq!(
         control(&mut server, &mut objects, SPACE),
         status::OBJECT_NOT_FOUND
     );
@@ -685,9 +712,17 @@ fn gsp_dup_forwarding_follows_the_dup_share_policy() {
         status::OK
     );
     assert!(!node.gsp_forward_allowed(&caller, 0x34, &dup(theirs, shared)));
+    // R580 RS_SHARE_TYPE_PID checks src_client.pid vs dst_client.pid rather than `target`,
+    // so sharing with another process requires RS_SHARE_TYPE_CLIENT (or _ALL).
     assert_eq!(
         node.server
-            .share_resource(&other, theirs, shared, 100, 4, 0),
+            .share_resource(&other, theirs, shared, 100, 1, 4, 0),
+        status::OK
+    );
+    assert!(!node.gsp_forward_allowed(&caller, 0x34, &dup(theirs, shared)));
+    assert_eq!(
+        node.server
+            .share_resource(&other, theirs, shared, mine, 1, 3, 0),
         status::OK
     );
     assert!(node.gsp_forward_allowed(&caller, 0x34, &dup(theirs, shared)));
@@ -752,12 +787,15 @@ fn may_share_follows_the_dup_share_policy() {
         Err(status::INSUFFICIENT_PERMISSIONS)
     );
     // NV_ESC_RM_SHARE (rs_access.h: action 0 = share, NVBIT(0) = revoke; type 1 = ALL, 4 = PID)
-    // to one PID, then to everyone, then revoked
+    // R580 RS_SHARE_TYPE_PID never grants a different process access by numeric target.
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 99, 4, 0),
+        server.share_resource(&CALLER, root, 0x200, 99, 1, 4, 0),
         status::OK
     );
-    assert_eq!(server.may_share(&stranger, root, 0x200), Ok(()));
+    assert_eq!(
+        server.may_share(&stranger, root, 0x200),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
     assert_eq!(
         server.may_share(
             &Caller {
@@ -770,9 +808,10 @@ fn may_share_follows_the_dup_share_policy() {
         Err(status::INSUFFICIENT_PERMISSIONS)
     );
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 0, 1, 0),
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 1, 0),
         status::OK
     );
+    assert_eq!(server.may_share(&stranger, root, 0x200), Ok(()));
     assert_eq!(
         server.may_share(
             &Caller {
@@ -785,50 +824,59 @@ fn may_share_follows_the_dup_share_policy() {
         Ok(())
     );
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 0, 1, 1),
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 1, 1),
         status::OK
     );
     assert_eq!(
         server.may_share(&stranger, root, 0x200),
         Err(status::INSUFFICIENT_PERMISSIONS)
     );
-    // Invalid action, zero-PID share, and unsupported share_type must never fall through to shared_all.
+    // Invalid action, zero-target CLIENT, and unsupported share_type must never fall through;
+    // PID (share_type=4) allows target=0 per R580 clientShareResource parity.
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 0, 1, 8),
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 1, 8),
         status::INVALID_ARGUMENT
     );
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 0, 4, 0),
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 3, 0),
         status::INVALID_ARGUMENT
     );
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 0, 99, 0),
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 4, 4),
+        status::OK
+    );
+    assert_eq!(
+        server.may_share(&stranger, root, 0x200),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 99, 0),
         status::NOT_SUPPORTED
     );
     // REQUIRE (0x2, 0x6) is refused and leaves the grants alone; COMPOSE (0x4, 0x5) adds/revokes
     // policies cleanly including RS_SHARE_TYPE_CLIENT (3). An unsupported type is refused first.
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 0, 1, 0),
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 1, 0),
         status::OK
     );
     for action in [2u16, 6] {
         assert_eq!(
-            server.share_resource(&CALLER, root, 0x200, 99, 4, action),
+            server.share_resource(&CALLER, root, 0x200, 99, 1, 4, action),
             status::NOT_SUPPORTED
         );
     }
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 0, 99, 1),
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 99, 1),
         status::NOT_SUPPORTED
     );
     assert_eq!(server.may_share(&stranger, root, 0x200), Ok(()));
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 0, 1, 1),
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 1, 1),
         status::OK
     );
     // Sharing to a nonexistent client is refused.
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 0xc1d0_9999, 3, 4),
+        server.share_resource(&CALLER, root, 0x200, 0xc1d0_9999, 1, 3, 4),
         status::INVALID_OBJECT_HANDLE
     );
     // Allocate destination client 0xc1d0_9999 owned by `stranger`.
@@ -843,8 +891,19 @@ fn may_share_follows_the_dup_share_policy() {
         server.alloc(&stranger, &mut dst_req, false, &mut [], &mut objects),
         status::OK
     );
+    // A grant without ACCESS_DUP_OBJECT (e.g., 0 or 0x2) must not authorize duplication.
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 0xc1d0_9999, 3, 4),
+        server.share_resource(&CALLER, root, 0x200, 0xc1d0_9999, 0, 3, 4),
+        status::OK
+    );
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x200));
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0xc1d0_9999, 0x2, 3, 4),
+        status::OK
+    );
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x200));
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0xc1d0_9999, 1, 3, 4),
         status::OK
     );
     assert!(server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x200));
@@ -858,101 +917,330 @@ fn may_share_follows_the_dup_share_policy() {
     assert!(!server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x200));
     // Re-grant and revoke via COMPOSE|REVOKE (5).
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 0xc1d0_9999, 3, 4),
+        server.share_resource(&CALLER, root, 0x200, 0xc1d0_9999, 1, 3, 4),
         status::OK
     );
     assert!(server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x200));
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 0xc1d0_9999, 3, 5),
+        server.share_resource(&CALLER, root, 0x200, 0xc1d0_9999, 1, 3, 5),
         status::OK
     );
     assert!(!server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x200));
-    // COMPOSE PID grants retain prior PIDs.
+    // R580 RS_SHARE_TYPE_PID compares source and destination client process identity, ignoring numeric targets.
+    let same_pid_dst_owner = Caller {
+        owner: 11,
+        ..same_pid
+    };
+    let mut same_pid_dst_req = Alloc {
+        root: 0xc1d0_4242,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 99, 4, 4),
-        status::OK
-    );
-    assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 100, 4, 4),
-        status::OK
-    );
-    assert_eq!(server.may_share(&stranger, root, 0x200), Ok(()));
-    assert_eq!(
-        server.may_share(
-            &Caller {
-                pid: 100,
-                ..stranger
-            },
-            root,
-            0x200
+        server.alloc(
+            &same_pid_dst_owner,
+            &mut same_pid_dst_req,
+            false,
+            &mut [],
+            &mut objects
         ),
-        Ok(())
+        status::OK
+    );
+    // Issuing process matching src_client's PID keeps the implicit same-process allowance
+    // even when dst_client was created by another process.
+    let src_pid_caller = Caller {
+        pid: 4242,
+        ..stranger
+    };
+    assert!(server.may_dup_from(&src_pid_caller, 0xc1d0_9999, root, 0x200));
+    let forked_caller = Caller {
+        pid: 777,
+        ..same_pid_dst_owner
+    };
+    assert!(!server.may_dup_from(&forked_caller, 0xc1d0_4242, root, 0x200));
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 99, 1, 4, 4),
+        status::OK
     );
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 99, 4, 5),
+        server.share_resource(&CALLER, root, 0x200, 100, 1, 4, 4),
         status::OK
     );
     assert_eq!(
         server.may_share(&stranger, root, 0x200),
         Err(status::INSUFFICIENT_PERMISSIONS)
     );
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x200));
+    assert!(server.may_dup_from(&forked_caller, 0xc1d0_4242, root, 0x200));
+    // Revoking PID ignores target (matching R580 rsSharePolicyEquals).
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 100, 4, 5),
+        server.share_resource(&CALLER, root, 0x200, 123, 1, 4, 5),
         status::OK
     );
-    // Inherited CLIENT share policy honors access_mask revocation and client teardown.
+    assert!(!server.may_dup_from(&forked_caller, 0xc1d0_4242, root, 0x200));
+    assert!(server.free_client_by_handle(0xc1d0_4242, &mut objects));
+    // COMPOSE|REVOKE with target=0 on CLIENT must not wildcard-revoke existing CLIENT grants.
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0xc1d0_9999, 1, 3, 4),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x200));
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 3, 5),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x200));
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0xc1d0_9999, 1, 3, 5),
+        status::OK
+    );
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x200));
+    // Inherited CLIENT share policy applies to fresh child `0x202`, honors access_mask
+    // revocation and client teardown, and is superseded once `0x202` sets its own policy.
+    assert_eq!(
+        child(&mut server, &mut objects, root, root, 0x202, 0xcb33),
+        status::OK
+    );
+    let set_share_kind = |srv: &mut Server<4, 64>,
+                          objs: &mut AnyClass,
+                          target: u32,
+                          mask: u32,
+                          kind: u16,
+                          action: u8| {
+        let mut p = [0u8; 12];
+        p[0..4].copy_from_slice(&target.to_le_bytes());
+        p[4..8].copy_from_slice(&mask.to_le_bytes());
+        p[8..10].copy_from_slice(&kind.to_le_bytes());
+        p[10] = action;
+        srv.control(
+            &CALLER,
+            &Control {
+                client: root,
+                object: root,
+                cmd: 0xd04,
+                flags: 0,
+                params_size: 12,
+                pointer_nonnull: true,
+            },
+            &mut p,
+            &EMPTY,
+            objs,
+            &mut UserWrites::default(),
+        )
+    };
     let set_share =
         |srv: &mut Server<4, 64>, objs: &mut AnyClass, target: u32, mask: u32, action: u8| {
-            let mut p = [0u8; 12];
-            p[0..4].copy_from_slice(&target.to_le_bytes());
-            p[4..8].copy_from_slice(&mask.to_le_bytes());
-            p[8..10].copy_from_slice(&3u16.to_le_bytes());
-            p[10] = action;
-            srv.control(
-                &CALLER,
-                &Control {
-                    client: root,
-                    object: root,
-                    cmd: 0xd04,
-                    flags: 0,
-                    params_size: 12,
-                    pointer_nonnull: true,
-                },
-                &mut p,
-                &EMPTY,
-                objs,
-                &mut UserWrites::default(),
-            )
+            set_share_kind(srv, objs, target, mask, 3, action)
         };
     assert_eq!(
         set_share(&mut server, &mut objects, 0xc1d0_8888, 0xffff_ffff, 4),
         status::INVALID_OBJECT_HANDLE
     );
-    assert!(!server.may_dup_from(&stranger, 0xc1d0_8888, root, 0x200));
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_8888, root, 0x202));
     assert_eq!(
         set_share(&mut server, &mut objects, 0xc1d0_9999, 0xffff_ffff, 4),
         status::OK
     );
-    assert!(server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x200));
+    assert!(server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x202));
     assert_eq!(
         set_share(&mut server, &mut objects, 0xc1d0_9999, 0xffff_ffff, 5),
         status::OK
     );
-    assert!(!server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x200));
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x202));
     assert_eq!(
         set_share(&mut server, &mut objects, 0xc1d0_9999, 1, 4),
         status::OK
     );
-    assert!(server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x200));
+    assert!(server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x202));
+    // Per-resource COMPOSE|REVOKE supersedes the active inherited grant.
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x202, 0xc1d0_9999, 1, 3, 5),
+        status::OK
+    );
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x202));
+    // Test first-COMPOSE seeding preserves other inherited entries while removing one,
+    // and non-COMPOSE replacement on a fresh object drops all inherited entries.
+    assert_eq!(
+        child(&mut server, &mut objects, root, root, 0x203, 0xcb33),
+        status::OK
+    );
+    assert_eq!(
+        child(&mut server, &mut objects, root, root, 0x204, 0xcb33),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x203));
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x203, 100, 1, 4, 4),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x203));
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x204, 100, 1, 4, 0),
+        status::OK
+    );
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x204));
+    // Freeing 0xc1d0_9999 clears both copied explicit grants (0x203) and inherited 0xd04
+    // grants on unmodified siblings (0x20a) so handle reuse cannot inherit them.
+    assert_eq!(
+        child(&mut server, &mut objects, root, root, 0x20a, 0xcb33),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x20a));
     assert!(server.free_client_by_handle(0xc1d0_9999, &mut objects));
     assert_eq!(
         server.alloc(&stranger, &mut dst_req, false, &mut [], &mut objects),
         status::OK
     );
-    assert!(!server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x200));
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x203));
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x20a));
+    // Nearest modified ancestor override applies to unmodified children and first-COMPOSE seeding.
+    let mut dst_other = Alloc {
+        root: 0xc1d0_8888,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&stranger, &mut dst_other, false, &mut [], &mut objects),
+        status::OK
+    );
+    assert_eq!(
+        set_share(&mut server, &mut objects, 0xc1d0_9999, 1, 4),
+        status::OK
+    );
+    assert_eq!(
+        child(&mut server, &mut objects, root, root, 0x208, 0x80),
+        status::OK
+    );
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x208, 0xc1d0_8888, 1, 3, 0),
+        status::OK
+    );
+    assert_eq!(
+        child(&mut server, &mut objects, root, 0x208, 0x209, 0x2080),
+        status::OK
+    );
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x209));
+    assert!(server.may_dup_from(&stranger, 0xc1d0_8888, root, 0x209));
+    // First COMPOSE on child 0x209 seeds from nearest modified ancestor (0x208), retaining 0xc1d0_8888.
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x209, 0xc1d0_9999, 1, 3, 4),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x209));
+    assert!(server.may_dup_from(&stranger, 0xc1d0_8888, root, 0x209));
+    assert!(server.free_client_by_handle(0xc1d0_8888, &mut objects));
+    // Inherited REQUIRE entries restrict inherited ALL grants and survive first-COMPOSE seeding.
+    let mut dst2 = Alloc {
+        root: 0xc1d0_7777,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&stranger, &mut dst2, false, &mut [], &mut objects),
+        status::OK
+    );
+    assert_eq!(
+        set_share_kind(&mut server, &mut objects, 0, 1, 1, 0),
+        status::OK
+    );
+    assert_eq!(
+        set_share_kind(&mut server, &mut objects, 0xc1d0_9999, 1, 3, 4 | 2),
+        status::OK
+    );
+    assert_eq!(
+        child(&mut server, &mut objects, root, root, 0x207, 0xcb33),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x207));
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_7777, root, 0x207));
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x207, 100, 1, 4, 4),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x207));
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_7777, root, 0x207));
+    // Freeing required client 0xc1d0_9999 retains REQUIRE as unsatisfiable on both
+    // explicit (0x207) and inherited (0x20b) resources, never widening ALL grants.
+    assert_eq!(
+        child(&mut server, &mut objects, root, root, 0x20b, 0xcb33),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x20b));
+    assert!(server.free_client_by_handle(0xc1d0_9999, &mut objects));
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_7777, root, 0x207));
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_7777, root, 0x20b));
+    assert_eq!(
+        server.alloc(&stranger, &mut dst_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x207));
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x20b));
+    // Targeted COMPOSE|REVOKE|REQUIRE (`7`) removes the closed client's copied REQUIRE on 0x207
+    // without touching ALL or 0x20b, and 0xd04 COMPOSE|REVOKE|REQUIRE removes it from ShareList.
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x207, 0xc1d0_9999, 1, 3, 7),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, 0xc1d0_7777, root, 0x207));
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_7777, root, 0x20b));
+    assert_eq!(
+        set_share_kind(&mut server, &mut objects, 0xc1d0_9999, 1, 3, 4 | 2 | 1),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, 0xc1d0_7777, root, 0x20b));
+    // Re-adding REQUIRE for a previously closed handle clears `stale` without carrying over
+    // the prior `access_mask` bits (`0x2` does not retain old `ACCESS_DUP_OBJECT = 0x1`).
+    assert_eq!(
+        set_share_kind(&mut server, &mut objects, 0xc1d0_9999, 1, 3, 4 | 2),
+        status::OK
+    );
+    assert!(server.free_client_by_handle(0xc1d0_9999, &mut objects));
+    assert_eq!(
+        server.alloc(&stranger, &mut dst_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x20b));
+    assert_eq!(
+        set_share_kind(&mut server, &mut objects, 0xc1d0_9999, 0x2, 3, 4 | 2),
+        status::OK
+    );
+    // `0x2` replaces `0x1` cleanly (so REQUIRE check skips `ACCESS_DUP_OBJECT` as irrelevant,
+    // letting inherited ALL allow `0xc1d0_7777` without carrying stale `0x1` into `0xc1d0_9999`).
+    assert!(server.may_dup_from(&stranger, 0xc1d0_7777, root, 0x20b));
+    assert_eq!(
+        set_share_kind(&mut server, &mut objects, 0xc1d0_9999, 1, 3, 4 | 2),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, 0xc1d0_9999, root, 0x20b));
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_7777, root, 0x20b));
+    // First COMPOSE also preserves unsatisfiable REQUIRE entries (e.g., PID=0 REQUIRE).
+    assert_eq!(
+        set_share_kind(&mut server, &mut objects, 0, 1, 1, 0),
+        status::OK
+    );
+    assert_eq!(
+        set_share_kind(&mut server, &mut objects, 0, 1, 4, 4 | 2),
+        status::OK
+    );
+    assert_eq!(
+        child(&mut server, &mut objects, root, root, 0x20c, 0xcb33),
+        status::OK
+    );
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_7777, root, 0x20c));
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x20c, 99, 1, 4, 4),
+        status::OK
+    );
+    assert!(!server.may_dup_from(&stranger, 0xc1d0_7777, root, 0x20c));
     // RS_SHARE_TYPE_SMC_PARTITION (5) is not a PID share.
     assert_eq!(
-        server.share_resource(&CALLER, root, 0x200, 7, 5, 0),
+        server.share_resource(&CALLER, root, 0x200, 7, 1, 5, 0),
         status::NOT_SUPPORTED
     );
     assert_eq!(
@@ -1370,6 +1658,151 @@ fn debugger_alloc_keeps_own_client_and_admin() {
         &mut params,
     );
     assert_eq!(st, status::OK);
+}
+
+#[test]
+fn debugger_alloc_requires_debug_right_not_dup_only_and_rejects_lost_target() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Dependant {
+        dependant: 0x101,
+        owner: 0x110,
+        controlled: Vec::new(),
+    };
+    let victim_caller = Caller {
+        owner: 8,
+        pid: 10,
+        ..CALLER
+    };
+    let observer_caller = Caller {
+        owner: 9,
+        pid: 20,
+        ..CALLER
+    };
+    let victim = subdevice_tree(&mut server, &mut objects, &victim_caller);
+    let va_size = resources::parameter_size(0x90f1, true).unwrap() as usize;
+    let mut va_params = std::vec![0u8; va_size];
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &victim_caller,
+        (victim, 0x100, 0x110, 0x90f1),
+        &mut va_params,
+    );
+    assert_eq!(st, status::OK);
+    let observer = subdevice_tree(&mut server, &mut objects, &observer_caller);
+    let mut params = [0u8; 12];
+    params[4..8].copy_from_slice(&victim.to_le_bytes());
+    params[8..12].copy_from_slice(&0x101u32.to_le_bytes());
+
+    // A duplicate-only grant (ACCESS_DUP_OBJECT = 0x1) lets `observer` dup, not attach a debugger.
+    assert_eq!(
+        server.share_resource(
+            &victim_caller,
+            victim,
+            0x101,
+            observer,
+            crate::rmapi::client::ACCESS_DUP_OBJECT,
+            crate::rmapi::client::SHARE_TYPE_CLIENT,
+            4,
+        ),
+        status::OK
+    );
+    assert!(server.may_dup_from(&observer_caller, observer, victim, 0x101));
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &observer_caller,
+        (observer, 0x100, 0x200, 0x83de),
+        &mut params,
+    );
+    assert_eq!(st, status::INSUFFICIENT_PERMISSIONS);
+
+    // Granting ACCESS_DEBUG (0x4) permits debugger attach; an ACCESS_DEBUG-only grant still
+    // rejects duplication (`may_dup_from` checks ACCESS_DUP_OBJECT).
+    assert_eq!(
+        server.share_resource(
+            &victim_caller,
+            victim,
+            0x101,
+            observer,
+            crate::rmapi::client::ACCESS_DEBUG,
+            crate::rmapi::client::SHARE_TYPE_CLIENT,
+            0,
+        ),
+        status::OK
+    );
+    assert!(!server.may_dup_from(&observer_caller, observer, victim, 0x101));
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &observer_caller,
+        (observer, 0x100, 0x200, 0x83de),
+        &mut params,
+    );
+    assert_eq!(st, status::OK);
+
+    // Freeing 0x110 invalidates dependent 0x101; both dup and debugger attach reject lost targets.
+    assert_eq!(
+        server
+            .free(&victim_caller, victim, 0x110, &mut objects)
+            .status,
+        status::OK
+    );
+    assert!(!server.may_dup_from(&victim_caller, victim, victim, 0x101));
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &observer_caller,
+        (observer, 0x100, 0x201, 0x83de),
+        &mut params,
+    );
+    assert_eq!(st, status::RESOURCE_LOST);
+
+    // `may_caller_dup_from` (DRM/modeset kernel dup preflight) ignores CLIENT grants targeting a
+    // destination client, while honoring ALL/PID shares matching the caller.
+    assert_eq!(
+        server.share_resource(
+            &victim_caller,
+            victim,
+            0x100,
+            observer,
+            crate::rmapi::client::ACCESS_DUP_OBJECT,
+            crate::rmapi::client::SHARE_TYPE_CLIENT,
+            4,
+        ),
+        status::OK
+    );
+    assert!(server.may_dup_from(&observer_caller, observer, victim, 0x100));
+    assert!(!server.may_caller_dup_from(&observer_caller, victim, 0x100));
+    assert_eq!(
+        server.share_resource(
+            &victim_caller,
+            victim,
+            0x100,
+            observer_caller.pid,
+            crate::rmapi::client::ACCESS_DUP_OBJECT,
+            4,
+            4,
+        ),
+        status::OK
+    );
+    // R580 RS_SHARE_TYPE_PID checks src_pid vs caller.pid when no dst_client is passed,
+    // so PID grants still require matching process PIDs (`observer_caller.pid != victim_caller.pid`),
+    // while RS_SHARE_TYPE_ALL authorizes any caller.
+    assert!(!server.may_caller_dup_from(&observer_caller, victim, 0x100));
+    assert_eq!(
+        server.share_resource(
+            &victim_caller,
+            victim,
+            0x100,
+            0,
+            crate::rmapi::client::ACCESS_DUP_OBJECT,
+            1,
+            4,
+        ),
+        status::OK
+    );
+    assert!(server.may_caller_dup_from(&observer_caller, victim, 0x100));
 }
 
 #[test]
@@ -2241,4 +2674,988 @@ fn constructor_internal_children_enforce_max_resource_depth() {
     assert!(pos(mid) < pos(depth6));
     assert!(pos(depth7) < pos(depth6));
     assert!(pos(depth6) < pos(client));
+}
+
+#[test]
+fn share_resource_inherited_same_key_compose_needs_only_one_slot() {
+    use crate::rmapi::slab::{RmAlloc, VecStorage};
+
+    const SHARE_SLOT_CAP: usize = 2;
+    struct CappedVec<T>(Vec<T>);
+    impl<T> VecStorage<T> for CappedVec<T> {
+        const EMPTY: Self = Self(Vec::new());
+        fn as_slice(&self) -> &[T] {
+            self.0.as_slice()
+        }
+        fn as_mut_slice(&mut self) -> &mut [T] {
+            self.0.as_mut_slice()
+        }
+        fn try_push(&mut self, value: T) -> bool {
+            self.0.len() < SHARE_SLOT_CAP && self.0.try_push(value)
+        }
+        fn pop(&mut self) -> Option<T> {
+            self.0.pop()
+        }
+        fn reserve_total(&mut self, min_cap: usize) -> bool {
+            min_cap <= SHARE_SLOT_CAP && self.0.reserve_total(min_cap)
+        }
+        fn clear(&mut self) {
+            self.0.clear();
+        }
+    }
+    struct BoundedAlloc;
+    impl RmAlloc for BoundedAlloc {
+        type Slots<T> = Vec<Option<T>>;
+        type Vec<T> = CappedVec<T>;
+    }
+
+    let mut server: Server<4, 16, BoundedAlloc> = Server::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let mut root_req = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut root_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    let root = root_req.new;
+    for new in [0x100u32, 0x101u32] {
+        let mut obj = Alloc {
+            root,
+            parent: root,
+            new,
+            class: 0xcb33,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut obj, false, &mut [], &mut objects),
+            status::OK
+        );
+    }
+    // Occupy 1 of the 2 available `resource_shares` slots, leaving 1 free slot.
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x100, 0, 1, 1, 0),
+        status::OK
+    );
+    let mut p = [0u8; 12];
+    p[4..8].copy_from_slice(&0x2u32.to_le_bytes());
+    p[8..10].copy_from_slice(&1u16.to_le_bytes());
+    assert_eq!(
+        server.control(
+            &CALLER,
+            &Control {
+                client: root,
+                object: root,
+                cmd: 0xd04,
+                flags: 0,
+                params_size: 12,
+                pointer_nonnull: true,
+            },
+            &mut p,
+            &EMPTY,
+            &mut objects,
+            &mut UserWrites::default(),
+        ),
+        status::OK
+    );
+    // Composing ALL onto `0x101` seeds the inherited ALL entry and merges in place (1 slot total).
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x101, 0, 1, 1, 4),
+        status::OK
+    );
+    assert_eq!(
+        server.may_share(
+            &Caller {
+                owner: 9,
+                pid: 99,
+                ..CALLER
+            },
+            root,
+            0x101
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn reset_confirmed_share_policy_refuses_different_parent() {
+    let mut server: Server<4, 16> = Server::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let mut root_req = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut root_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    let root = root_req.new;
+    let mut params = [0u8; 24];
+    for (parent, new) in [(root, 0x100u32), (root, 0x101u32), (0x100u32, 0x200u32)] {
+        let mut obj = Alloc {
+            root,
+            parent,
+            new,
+            class: 0x05,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut obj, true, &mut params, &mut objects),
+            status::OK
+        );
+    }
+    // Grant ALL on branch `0x100` only; `0x101` has no grant.
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x100, 0, 1, 1, 0),
+        status::OK
+    );
+    let foreign = Caller {
+        owner: 9,
+        pid: 99,
+        ..CALLER
+    };
+    assert_eq!(server.may_share(&foreign, root, 0x200), Ok(()));
+
+    // Simulate ambiguous free followed by confirmed reuse under a different parent (`0x101`).
+    server.suspend_share_policy_subtree(root, 0x200);
+    server.clear_share_suspended(root, 0x200);
+    server.reset_confirmed_share_policy(root, 0x101, 0x200);
+    assert!(server.may_share(&foreign, root, 0x200).is_err());
+
+    // Confirming under the matching parent restores inheritance from `0x100`.
+    server.reset_confirmed_share_policy(root, 0x100, 0x200);
+    assert_eq!(server.may_share(&foreign, root, 0x200), Ok(()));
+}
+
+#[test]
+fn reset_confirmed_share_policy_retries_when_retained_children_freed() {
+    let mut server: Server<4, 16> = Server::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let mut root_req = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut root_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    let root = root_req.new;
+    let mut params = [0u8; 24];
+    for (parent, new) in [(root, 0x100u32), (0x100u32, 0x200u32), (0x200u32, 0x300u32)] {
+        let mut obj = Alloc {
+            root,
+            parent,
+            new,
+            class: 0x05,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut obj, true, &mut params, &mut objects),
+            status::OK
+        );
+    }
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x100, 0, 1, 1, 0),
+        status::OK
+    );
+    let foreign = Caller {
+        owner: 9,
+        pid: 99,
+        ..CALLER
+    };
+    assert_eq!(server.may_share(&foreign, root, 0x200), Ok(()));
+
+    // Confirming `0x200` while retained child `0x300` exists defers the reset.
+    server.suspend_share_policy_subtree(root, 0x200);
+    server.clear_share_suspended(root, 0x200);
+    server.reset_confirmed_share_policy(root, 0x100, 0x200);
+    assert!(server.may_share(&foreign, root, 0x200).is_err());
+
+    // Freeing the last child retries the deferred reset and restores inheritance.
+    assert!(server.free_object(root, 0x300, &mut objects));
+    assert_eq!(server.may_share(&foreign, root, 0x200), Ok(()));
+
+    // An explicit empty policy must NOT be cleared when a child is freed.
+    let mut child2 = Alloc {
+        root,
+        parent: 0x200,
+        new: 0x301,
+        class: 0x05,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut child2, true, &mut params, &mut objects),
+        status::OK
+    );
+    server.clear_share_policy(root, 0x200);
+    assert!(server.free_object(root, 0x301, &mut objects));
+    assert!(server.may_share(&foreign, root, 0x200).is_err());
+}
+
+#[test]
+fn reset_confirmed_share_policy_detaches_reparented_policy_mirror() {
+    let mut server: Server<4, 16> = Server::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let mut root_req = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut root_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    let root = root_req.new;
+    let mut params = [0u8; 24];
+    for new in [0x100u32, 0x101u32] {
+        let mut obj = Alloc {
+            root,
+            parent: root,
+            new,
+            class: 0x05,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut obj, true, &mut params, &mut objects),
+            status::OK
+        );
+    }
+    let mut h = 0x200u32;
+    assert!(server
+        .import_policy_mirror(&CALLER, root, 0x100, &mut h, 0x05, 0x05)
+        .is_ok());
+    assert!(server.is_policy_mirror(root, 0x200));
+
+    // Even if old parent `0x100` is suspended, confirming replacement `0x200` under `0x101`
+    // detaches the stale leaf policy-only mirror so future SHARE attaches under `0x101`.
+    server.suspend_share_policy_subtree(root, 0x100);
+    server.clear_share_suspended(root, 0x200);
+    server.reset_confirmed_share_policy(root, 0x101, 0x200);
+    assert!(!server.is_policy_mirror(root, 0x200));
+
+    let mut h2 = 0x200u32;
+    assert!(server
+        .import_policy_mirror(&CALLER, root, 0x101, &mut h2, 0x05, 0x05)
+        .is_ok());
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, 0, 1, 1, 0),
+        status::OK
+    );
+    let foreign = Caller {
+        owner: 9,
+        pid: 99,
+        ..CALLER
+    };
+    assert_eq!(server.may_share(&foreign, root, 0x200), Ok(()));
+
+    // Freeing the old parent `0x100` must not drop the replacement's policy on `0x200`.
+    assert!(server.free_object(root, 0x100, &mut objects));
+    assert_eq!(server.may_share(&foreign, root, 0x200), Ok(()));
+}
+
+#[test]
+fn reset_confirmed_share_policy_defers_detach_until_last_child_freed() {
+    let mut server: Server<4, 16> = Server::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let mut root_req = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut root_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    let root = root_req.new;
+    let mut params = [0u8; 24];
+    for new in [0x100u32, 0x101u32] {
+        let mut obj = Alloc {
+            root,
+            parent: root,
+            new,
+            class: 0x05,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut obj, true, &mut params, &mut objects),
+            status::OK
+        );
+    }
+    let mut h = 0x200u32;
+    assert!(server
+        .import_policy_mirror(&CALLER, root, 0x100, &mut h, 0x05, 0x05)
+        .is_ok());
+    let mut c = 0x300u32;
+    assert!(server
+        .import_policy_mirror(&CALLER, root, 0x200, &mut c, 0x05, 0x05)
+        .is_ok());
+    server.suspend_share_policy_subtree(root, 0x100);
+    server.clear_share_suspended(root, 0x200);
+    // While retained child `0x300` exists, confirmed reparenting to live `0x101` keeps
+    // `0x200` fail-closed immediately, routes SHARE suspension checks to `0x101` (not
+    // suspended old parent `0x100`), and preserves the accepted policy across detachment
+    // from `0x100`.
+    server.reset_confirmed_share_policy(root, 0x101, 0x200);
+    assert!(server.is_policy_mirror(root, 0x200));
+    let foreign = Caller {
+        owner: 9,
+        pid: 99,
+        ..CALLER
+    };
+    let allowed = Caller {
+        owner: 10,
+        pid: 1234,
+        ..CALLER
+    };
+    let mut allowed_req = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&allowed, &mut allowed_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    let allowed_client = allowed_req.new;
+    let mut foreign_req = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&foreign, &mut foreign_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    let foreign_client = foreign_req.new;
+    assert!(server.may_share(&foreign, root, 0x200).is_err());
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, allowed_client, 1, 3, 0),
+        status::OK
+    );
+    assert!(server.may_dup_from(&allowed, allowed_client, root, 0x200));
+    assert!(!server.may_dup_from(&foreign, foreign_client, root, 0x200));
+
+    // Freeing the last retained child detaches `0x200` from `0x100` and attaches it to
+    // `0x101` without losing the policy accepted above.
+    assert!(server.remove_policy_mirror_leaf(root, 0x300));
+    assert!(server.is_policy_mirror(root, 0x200));
+    assert_eq!(server.object(root, 0x200).map(|o| o.parent), Some(0x101));
+    assert!(server.free_object(root, 0x100, &mut objects));
+    assert!(server.may_dup_from(&allowed, allowed_client, root, 0x200));
+    assert!(!server.may_dup_from(&foreign, foreign_client, root, 0x200));
+}
+
+#[test]
+fn reset_confirmed_share_policy_preserves_reset_while_ancestor_suspended() {
+    let mut server: Server<4, 16> = Server::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let mut root_req = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut root_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    let root = root_req.new;
+    let mut params = [0u8; 24];
+    for (parent, new) in [(root, 0x100u32), (0x100u32, 0x200u32)] {
+        let mut obj = Alloc {
+            root,
+            parent,
+            new,
+            class: 0x05,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut obj, true, &mut params, &mut objects),
+            status::OK
+        );
+    }
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x100, 0, 1, 1, 0),
+        status::OK
+    );
+    let foreign = Caller {
+        owner: 9,
+        pid: 99,
+        ..CALLER
+    };
+    assert_eq!(server.may_share(&foreign, root, 0x200), Ok(()));
+
+    // Confirming child `0x200` while ancestor `0x100` is still suspended keeps the reset
+    // pending and automatically clears `0x200`'s `policy_modified` once `0x100`'s suspension clears.
+    server.suspend_share_policy_subtree(root, 0x100);
+    server.clear_share_suspended(root, 0x200);
+    server.reset_confirmed_share_policy(root, 0x100, 0x200);
+    assert!(server.may_share(&foreign, root, 0x200).is_err());
+
+    server.clear_share_suspended(root, 0x100);
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x100, 0, 1, 1, 0),
+        status::OK
+    );
+    assert_eq!(server.may_share(&foreign, root, 0x200), Ok(()));
+}
+
+#[test]
+fn free_old_parent_reparents_pending_detach_mirror_without_invalidating() {
+    let mut server: Server<4, 16> = Server::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let mut root_req = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut root_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    let root = root_req.new;
+    let mut params = [0u8; 24];
+    for new in [0x100u32, 0x101u32] {
+        let mut obj = Alloc {
+            root,
+            parent: root,
+            new,
+            class: 0x05,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut obj, true, &mut params, &mut objects),
+            status::OK
+        );
+    }
+    let mut h = 0x200u32;
+    assert!(server
+        .import_policy_mirror(&CALLER, root, 0x100, &mut h, 0x05, 0x05)
+        .is_ok());
+    let mut c = 0x300u32;
+    assert!(server
+        .import_policy_mirror(&CALLER, root, 0x200, &mut c, 0x05, 0x05)
+        .is_ok());
+    server.suspend_share_policy_subtree(root, 0x100);
+    server.clear_share_suspended(root, 0x200);
+    server.reset_confirmed_share_policy(root, 0x101, 0x200);
+
+    let allowed = Caller {
+        owner: 10,
+        pid: 1234,
+        ..CALLER
+    };
+    let foreign = Caller {
+        owner: 9,
+        pid: 99,
+        ..CALLER
+    };
+    let mut allowed_req = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&allowed, &mut allowed_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    let allowed_client = allowed_req.new;
+    let mut foreign_req = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&foreign, &mut foreign_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    let foreign_client = foreign_req.new;
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, allowed_client, 1, 3, 0),
+        status::OK
+    );
+    assert!(server.may_dup_from(&allowed, allowed_client, root, 0x200));
+
+    // Freeing old parent `0x100` while retained child `0x300` still hangs off `0x200`
+    // must destroy `0x300` and `0x100`, reparent `0x200` to `0x101`, preserve the
+    // accepted RS_SHARE_TYPE_CLIENT policy, and never mark `0x200` invalidated.
+    assert!(server.free_object(root, 0x100, &mut objects));
+    assert_eq!(server.object(root, 0x100), None);
+    assert_eq!(server.object(root, 0x300), None);
+    assert!(server.is_policy_mirror(root, 0x200));
+    assert_eq!(server.object(root, 0x200).map(|o| o.parent), Some(0x101));
+    assert!(server.may_dup_from(&allowed, allowed_client, root, 0x200));
+    assert!(!server.may_dup_from(&foreign, foreign_client, root, 0x200));
+    assert!(server.may_share(&foreign, root, 0x200).is_err());
+}
+
+#[test]
+fn free_ancestor_includes_pending_detach_mirror_reparented_inside_subtree() {
+    let mut server: Server<4, 16> = Server::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let mut root_req = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut root_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    let root = root_req.new;
+    let mut params = [0u8; 24];
+    for (parent, new) in [(root, 0x100u32), (0x100u32, 0x101u32)] {
+        let mut obj = Alloc {
+            root,
+            parent,
+            new,
+            class: 0x05,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut obj, true, &mut params, &mut objects),
+            status::OK
+        );
+    }
+    let mut m = 0x200u32;
+    assert!(server
+        .import_policy_mirror(&CALLER, root, 0x101, &mut m, 0x05, 0x05)
+        .is_ok());
+    let mut c = 0x300u32;
+    assert!(server
+        .import_policy_mirror(&CALLER, root, 0x200, &mut c, 0x05, 0x05)
+        .is_ok());
+    server.suspend_share_policy_subtree(root, 0x101);
+    server.clear_share_suspended(root, 0x200);
+    // Replacement `0x200` is confirmed under `0x100` (inside the subtree of `0x100`).
+    server.reset_confirmed_share_policy(root, 0x100, 0x200);
+    assert!(server.free_object(root, 0x100, &mut objects));
+    assert_eq!(server.object(root, 0x100), None);
+    assert_eq!(server.object(root, 0x101), None);
+    assert_eq!(server.object(root, 0x200), None);
+    assert_eq!(server.object(root, 0x300), None);
+}
+
+#[test]
+fn promoted_pending_detach_mirror_completes_reparent_on_last_child_free() {
+    let mut server: Server<4, 16> = Server::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let mut root_req = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut root_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    let root = root_req.new;
+    let mut params = [0u8; 24];
+    for new in [0x100u32, 0x101u32] {
+        let mut obj = Alloc {
+            root,
+            parent: root,
+            new,
+            class: 0x05,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut obj, true, &mut params, &mut objects),
+            status::OK
+        );
+    }
+    let mut m = 0x200u32;
+    assert!(server
+        .import_policy_mirror(&CALLER, root, 0x100, &mut m, 0x05, 0x05)
+        .is_ok());
+    let mut c = 0x300u32;
+    assert!(server
+        .import_policy_mirror(&CALLER, root, 0x200, &mut c, 0x05, 0x05)
+        .is_ok());
+    server.suspend_share_policy_subtree(root, 0x100);
+    server.clear_share_suspended(root, 0x200);
+    server.reset_confirmed_share_policy(root, 0x101, 0x200);
+
+    // Promote `0x200` to host-owned (`policy_only = false`) before removing its last child.
+    server.clear_policy_only(root, 0x200);
+    assert!(!server.is_policy_mirror(root, 0x200));
+
+    let allowed = Caller {
+        owner: 10,
+        pid: 1234,
+        ..CALLER
+    };
+    let mut allowed_req = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&allowed, &mut allowed_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    let allowed_client = allowed_req.new;
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, allowed_client, 1, 3, 0),
+        status::OK
+    );
+
+    // Freeing last child `0x300` must preserve host-owned `0x200` and finish reparenting
+    // it to `0x101`, keeping owner SHARE working even while old parent `0x100` stays suspended.
+    assert!(server.remove_policy_mirror_leaf(root, 0x300));
+    assert_eq!(server.object(root, 0x200).map(|o| o.parent), Some(0x101));
+    assert!(!server.is_policy_mirror(root, 0x200));
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, allowed_client, 1, 3, 0),
+        status::OK
+    );
+    assert!(server.may_dup_from(&allowed, allowed_client, root, 0x200));
+}
+
+#[test]
+fn suspend_old_subtree_preserves_replacement_policy_but_suspends_retained_child() {
+    let mut server: Server<4, 16> = Server::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let mut root_req = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut root_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    let root = root_req.new;
+    let mut params = [0u8; 24];
+    for new in [0x100u32, 0x101u32] {
+        let mut obj = Alloc {
+            root,
+            parent: root,
+            new,
+            class: 0x05,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut obj, true, &mut params, &mut objects),
+            status::OK
+        );
+    }
+    let mut m = 0x200u32;
+    assert!(server
+        .import_policy_mirror(&CALLER, root, 0x100, &mut m, 0x05, 0x05)
+        .is_ok());
+    let mut c = 0x300u32;
+    assert!(server
+        .import_policy_mirror(&CALLER, root, 0x200, &mut c, 0x05, 0x05)
+        .is_ok());
+    server.suspend_share_policy_subtree(root, 0x100);
+    server.clear_share_suspended(root, 0x200);
+    server.reset_confirmed_share_policy(root, 0x101, 0x200);
+
+    let allowed = Caller {
+        owner: 10,
+        pid: 1234,
+        ..CALLER
+    };
+    let mut allowed_req = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&allowed, &mut allowed_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    let allowed_client = allowed_req.new;
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, allowed_client, 1, 3, 0),
+        status::OK
+    );
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x300, allowed_client, 1, 3, 0),
+        status::OK
+    );
+    assert!(server.may_dup_from(&allowed, allowed_client, root, 0x200));
+    assert!(server.may_dup_from(&allowed, allowed_client, root, 0x300));
+
+    // A later ambiguous free of old parent `0x100` must preserve accepted share entries
+    // on confirmed replacement `0x200` (under `0x101`), while still stripping policies
+    // from retained old-lifetime child `0x300`.
+    server.suspend_share_policy_subtree(root, 0x100);
+    assert!(server.may_dup_from(&allowed, allowed_client, root, 0x200));
+    assert!(!server.may_dup_from(&allowed, allowed_client, root, 0x300));
+}
+
+#[test]
+fn free_parent_follows_confirmed_ancestry_for_chained_pending_detach_mirrors() {
+    let mut server: Server<4, 16> = Server::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let mut root_req = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut root_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    let root = root_req.new;
+    let mut params = [0u8; 24];
+    for new in [0x100u32, 0x101u32] {
+        let mut obj = Alloc {
+            root,
+            parent: root,
+            new,
+            class: 0x05,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut obj, true, &mut params, &mut objects),
+            status::OK
+        );
+    }
+    // `M` (0x200) sorts before `N` (0x201); both live under `P` (0x100) with retained children.
+    let mut m = 0x200u32;
+    assert!(server
+        .import_policy_mirror(&CALLER, root, 0x100, &mut m, 0x05, 0x05)
+        .is_ok());
+    let mut cm = 0x300u32;
+    assert!(server
+        .import_policy_mirror(&CALLER, root, 0x200, &mut cm, 0x05, 0x05)
+        .is_ok());
+    let mut n = 0x201u32;
+    assert!(server
+        .import_policy_mirror(&CALLER, root, 0x100, &mut n, 0x05, 0x05)
+        .is_ok());
+    let mut cn = 0x301u32;
+    assert!(server
+        .import_policy_mirror(&CALLER, root, 0x201, &mut cn, 0x05, 0x05)
+        .is_ok());
+
+    server.suspend_share_policy_subtree(root, 0x100);
+    server.clear_share_suspended(root, 0x200);
+    server.clear_share_suspended(root, 0x201);
+    // Confirm `N` under `Q` (0x101, outside `P`), then `M` under `N`.
+    server.reset_confirmed_share_policy(root, 0x101, 0x201);
+    server.reset_confirmed_share_policy(root, 0x201, 0x200);
+
+    let allowed = Caller {
+        owner: 10,
+        pid: 1234,
+        ..CALLER
+    };
+    let mut allowed_req = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&allowed, &mut allowed_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    let allowed_client = allowed_req.new;
+    assert_eq!(
+        server.share_resource(&CALLER, root, 0x200, allowed_client, 1, 3, 0),
+        status::OK
+    );
+
+    assert!(server.free_object(root, 0x100, &mut objects));
+    assert_eq!(server.object(root, 0x100), None);
+    assert_eq!(server.object(root, 0x300), None);
+    assert_eq!(server.object(root, 0x301), None);
+    assert_eq!(server.object(root, 0x201).map(|o| o.parent), Some(0x101));
+    assert_eq!(server.object(root, 0x200).map(|o| o.parent), Some(0x201));
+    assert!(server.may_dup_from(&allowed, allowed_client, root, 0x200));
+}
+
+#[test]
+fn free_subtree_removes_pending_detach_mirror_when_confirmed_parent_freed_first() {
+    let mut server: Server<4, 16> = Server::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let mut root_req = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut root_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    let root = root_req.new;
+    let mut params = [0u8; 24];
+    // `P` (0x100) -> `A` (0x101) -> `M` (0x200) -> `C` (0x300), and `P` -> `Q` (0x102).
+    // `A` sorts before `Q` (same class 0x05), so `destroy_listed` removes `Q` before `C`.
+    for (parent, new) in [(root, 0x100u32), (0x100u32, 0x101u32), (0x100u32, 0x102u32)] {
+        let mut obj = Alloc {
+            root,
+            parent,
+            new,
+            class: 0x05,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut obj, true, &mut params, &mut objects),
+            status::OK
+        );
+    }
+    let mut m = 0x200u32;
+    assert!(server
+        .import_policy_mirror(&CALLER, root, 0x101, &mut m, 0x05, 0x05)
+        .is_ok());
+    let mut c = 0x300u32;
+    assert!(server
+        .import_policy_mirror(&CALLER, root, 0x200, &mut c, 0x05, 0x05)
+        .is_ok());
+    server.suspend_share_policy_subtree(root, 0x101);
+    server.clear_share_suspended(root, 0x200);
+    server.reset_confirmed_share_policy(root, 0x102, 0x200);
+
+    assert!(server.free_object(root, 0x100, &mut objects));
+    assert_eq!(server.object(root, 0x100), None);
+    assert_eq!(server.object(root, 0x101), None);
+    assert_eq!(server.object(root, 0x102), None);
+    assert_eq!(server.object(root, 0x200), None);
+    assert_eq!(server.object(root, 0x300), None);
+}
+
+#[test]
+fn pending_detach_mirror_rejects_new_children_until_detached() {
+    let mut server: Server<4, 16> = Server::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let mut root_req = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut root_req, false, &mut [], &mut objects),
+        status::OK
+    );
+    let root = root_req.new;
+    let mut params = [0u8; 24];
+    for new in [0x100u32, 0x101u32] {
+        let mut obj = Alloc {
+            root,
+            parent: root,
+            new,
+            class: 0x05,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut obj, true, &mut params, &mut objects),
+            status::OK
+        );
+    }
+    let mut m = 0x200u32;
+    assert!(server
+        .import_policy_mirror(&CALLER, root, 0x100, &mut m, 0x05, 0x05)
+        .is_ok());
+    let mut c = 0x300u32;
+    assert!(server
+        .import_policy_mirror(&CALLER, root, 0x200, &mut c, 0x05, 0x05)
+        .is_ok());
+    server.suspend_share_policy_subtree(root, 0x100);
+    server.clear_share_suspended(root, 0x200);
+    server.reset_confirmed_share_policy(root, 0x101, 0x200);
+
+    // Reject new children (import, policy mirror, and alloc) while detachment is pending.
+    let mut d = 0x400u32;
+    assert_eq!(
+        server.import_resource(&CALLER, root, 0x200, &mut d, 0x05, 0x05, false),
+        Err(status::INVALID_OBJECT_PARENT)
+    );
+    assert_eq!(
+        server.import_policy_mirror(&CALLER, root, 0x200, &mut d, 0x05, 0x05),
+        Err(status::INVALID_OBJECT_PARENT)
+    );
+    let mut d_alloc = Alloc {
+        root,
+        parent: 0x200,
+        new: 0x400,
+        class: 0x05,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut d_alloc, true, &mut params, &mut objects),
+        status::INVALID_OBJECT_PARENT
+    );
+
+    // Once the last retained child is removed and `0x200` reparents to `0x101`,
+    // new child insertion succeeds and freeing old parent `0x100` preserves it.
+    assert!(server.remove_policy_mirror_leaf(root, 0x300));
+    assert_eq!(server.object(root, 0x200).map(|o| o.parent), Some(0x101));
+    assert!(server
+        .import_resource(&CALLER, root, 0x200, &mut d, 0x05, 0x05, false)
+        .is_ok());
+    assert!(server.free_object(root, 0x100, &mut objects));
+    assert!(server.object(root, 0x400).is_some());
 }

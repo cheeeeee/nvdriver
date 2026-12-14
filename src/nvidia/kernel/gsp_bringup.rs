@@ -3954,6 +3954,18 @@ pub fn forward_escape(
         0x29 if top.len() >= 0x10 => {
             let client = idx::u32(top, 0);
             let object = idx::u32(top, 8);
+            #[cfg(not(nv_rs_edu_guest))]
+            if object != client {
+                let mut suspend_count = 0usize;
+                ws.legacy_objects
+                    .for_each_subtree(client, object, |_, _| suspend_count += 1);
+                if !unsafe { crate::rmapi_node::reserve_gsp_object_free_suspension(suspend_count) }
+                {
+                    let st = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;
+                    idx::put_u32(top, 12, st.0);
+                    return Some(st);
+                }
+            }
             let rpc_res = session.engine.rm_free_staged(
                 &mut host,
                 &mut ws.cmdq,
@@ -3991,6 +4003,7 @@ pub fn forward_escape(
                                     crate::rmapi_node::on_gsp_object_free_pending(client, obj)
                                 };
                             });
+                        unsafe { crate::rmapi_node::on_gsp_object_free_pending(client, object) };
                     }
                 }
                 _ => {}
@@ -4349,6 +4362,9 @@ pub fn forward_escape(
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 if st == NvStatus::OK {
+                    unsafe {
+                        crate::rmapi_node::on_gsp_object_alloc_confirmed(client, parent, object)
+                    };
                     let _ = ws.legacy_objects.record(client, parent, object, class);
                     if class != 0x0080 {
                         let _ = unsafe {
@@ -4484,6 +4500,13 @@ pub fn forward_escape(
                 .unwrap_or_else(|e| e);
             #[cfg(not(nv_rs_edu_guest))]
             if st == NvStatus::OK {
+                unsafe {
+                    crate::rmapi_node::on_gsp_object_alloc_confirmed(
+                        payload.client,
+                        payload.parent,
+                        payload.object,
+                    )
+                };
                 let _ = ws
                     .legacy_objects
                     .record(payload.client, payload.parent, payload.object, 0);

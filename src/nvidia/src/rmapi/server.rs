@@ -280,6 +280,7 @@ pub struct Freed {
 }
 
 const MAX_CLIENT_GPUS: usize = 8;
+const MAX_CLIENT_OVERFLOW_SUSPENDED: usize = 8;
 
 #[derive(Clone, Copy)]
 struct Client {
@@ -293,6 +294,15 @@ struct Client {
     /// DMA mappings, or GSP sessions (survives remote FREE and GPU teardown).
     gpus: [u32; MAX_CLIENT_GPUS],
     gpus_overflow: bool,
+    /// Inline zero-allocation fallback for object suspensions when `suspended_handles`
+    /// cannot grow, so individual object FREEs can clear their own suspension without
+    /// permanently suspending the entire client.
+    overflow_suspended: [u32; MAX_CLIENT_OVERFLOW_SUSPENDED],
+    /// Set when `overflow_suspended` also fills up (distinct from `share_suspended`).
+    share_overflow_suspended: bool,
+    /// Set after an ambiguous root-client GSP free so non-privileged authorization and
+    /// owner share updates stay blocked until confirmed client FREE or retirement.
+    share_suspended: bool,
 }
 
 impl Client {
@@ -316,12 +326,41 @@ struct Resource {
     /// Destroyed as a dependant of another resource; the handle is still assigned.
     invalidated: bool,
     /// Explicit cross-client share policy (`NV_ESC_RM_SHARE` / `_nv000663rm`).
-    shared_all: bool,
-    shared_pids: [u32; MAX_SHARED_TARGETS],
-    shared_clients: [u32; MAX_SHARED_TARGETS],
+    /// Once `policy_modified` is set by `share_resource()`, the resource's explicit
+    /// entries in `Server::resource_shares` supersede the client's `0xd04` `ShareList`.
+    policy_modified: bool,
+    /// Temporary mirror of a class-table-only GSP object created solely to host a share
+    /// policy (owns no host destructors/backings and may be dropped on GSP retirement).
+    policy_only: bool,
+    /// True for a resource originally imported as a firmware-only policy mirror;
+    /// preserved across ancestor `clear_policy_only()` promotion so native DUP/export
+    /// never aliases a handle lacking a firmware counterpart.
+    firmware_only_mirror: bool,
+    /// Deferred inherited-policy reset requested after GSP-RM confirmed a replacement
+    /// allocation under the matching `parent` while retained children still existed.
+    pending_policy_reset: bool,
+    /// Deferred removal or reparenting of a `policy_only` mirror whose retained children
+    /// still existed when GSP-RM confirmed the handle under a different `parent`.
+    pending_mirror_detach: bool,
+    /// Confirmed replacement parent handle paired with `pending_mirror_detach`.
+    pending_detach_parent: u32,
+    /// Marked by `update_pending()` when a pending-detach mirror's confirmed replacement
+    /// sits inside the freed subtree, so removing its confirmed parent earlier in
+    /// `destroy_listed()` cannot demote the mirror to `invalidated`.
+    free_with_confirmed_parent: bool,
     /// Number of live direct child resources (`parent == self.handle`), used to skip
     /// scanning the resource slab in `update_pending` for leaf objects.
     child_count: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ResourceShareEntry {
+    resource_id: u64,
+    target: u32,
+    access_mask: u32,
+    kind: u16,
+    require: bool,
+    stale: bool,
 }
 
 impl Resource {
@@ -342,45 +381,62 @@ impl Resource {
             internal_class,
             high_priority,
             invalidated: false,
-            shared_all: false,
-            shared_pids: [0; MAX_SHARED_TARGETS],
-            shared_clients: [0; MAX_SHARED_TARGETS],
+            policy_modified: false,
+            policy_only: false,
+            firmware_only_mirror: false,
+            pending_policy_reset: false,
+            pending_mirror_detach: false,
+            pending_detach_parent: 0,
+            free_with_confirmed_parent: false,
             child_count: 0,
         }
     }
 }
 
-fn update_share_targets<const N: usize>(
-    slots: &mut [u32; N],
-    target: u32,
-    revoke: bool,
-    stale: impl Fn(u32) -> bool,
-) -> NvStatus {
-    if revoke {
-        for entry in slots.iter_mut() {
-            if target == 0 || *entry == target {
-                *entry = 0;
-            }
+const fn normalize_share_target(kind: u16, target: u32) -> u32 {
+    if kind == client::SHARE_TYPE_CLIENT {
+        target
+    } else {
+        0
+    }
+}
+
+fn share_policy_permits(
+    entries: impl Iterator<Item = (u16, u32, u32, bool, bool)>,
+    required_access: u32,
+    pid_matches: bool,
+    dst_client: Option<u32>,
+) -> bool {
+    let mut granted = false;
+    for (kind, target, access_mask, require, stale) in entries {
+        if access_mask & required_access == 0 {
+            continue;
         }
-        return status::OK;
+        let matches = !stale
+            && (kind == 1
+                || (kind == 4 && pid_matches)
+                || (kind == client::SHARE_TYPE_CLIENT
+                    && dst_client.is_some_and(|dc| dc != 0 && target == dc)));
+        if require {
+            if !matches {
+                return false;
+            }
+        } else if matches {
+            granted = true;
+        }
     }
-    if slots.contains(&target) {
-        return status::OK;
-    }
-    if let Some(empty) = slots.iter_mut().find(|v| **v == 0) {
-        *empty = target;
-        return status::OK;
-    }
-    if let Some(dead) = slots.iter_mut().find(|v| stale(**v)) {
-        *dead = target;
-        return status::OK;
-    }
-    status::INSUFFICIENT_RESOURCES
+    granted
 }
 
 pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     clients: Slab<Client, C, A>,
     resources: Slab<Resource, R, A>,
+    /// Explicit per-resource share policy entries stored out-of-line so `Resource`
+    /// stays small enough for zero-memcpy kernel codegen.
+    resource_shares: DynVec<ResourceShareEntry, A>,
+    /// Class-table-only `(client, handle)` entries suspended after an ambiguous GSP free
+    /// so inherited `0xd04` grants cannot authorize forwarding until free/retire confirms.
+    suspended_handles: DynVec<(u32, u32), A>,
     /// O(1) chained hash index over `resources` keyed by `(client, handle)`.
     res_index: HandleIndex<A>,
     /// RsServer `clientCurrentHandleIndex`.
@@ -897,6 +953,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         Self {
             clients: Slab::new(),
             resources: Slab::new(),
+            resource_shares: DynVec::new(),
+            suspended_handles: DynVec::new(),
             res_index: HandleIndex::new(),
             client_index: 0,
             next_instance_id: 1,
@@ -983,6 +1041,33 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             .as_ref()
             .is_some_and(|client| client.gpus_overflow || client.gpus.contains(&gpu_id))
     }
+    /// Walks `src` and its parent resources to find the nearest ancestor (or `src`
+    /// itself) whose policy was explicitly modified (`policy_modified == true`).
+    fn effective_share_owner(&self, src: Option<&Resource>) -> Option<u64> {
+        let mut cur = src.copied();
+        let max_depth = self.resources.len().max(1);
+        for _ in 0..max_depth {
+            let res = cur?;
+            if res.policy_modified {
+                return Some(res.instance_id);
+            }
+            if res.parent == res.client || res.parent == 0 || res.parent == res.handle {
+                break;
+            }
+            cur = self
+                .resource_slot(res.client, res.parent)
+                .and_then(|slot| self.resources[slot]);
+        }
+        None
+    }
+    /// Returns `true` when `caller` bypasses cross-process share restrictions for `src_client`
+    /// (owning client, admin, or matching non-zero PID).
+    pub(crate) fn is_privileged_share_caller(&self, caller: &Caller, src_client: u32) -> bool {
+        let src_pid = self.client_pid(src_client).unwrap_or(0);
+        self.client_owned_by(src_client, caller)
+            || caller.admin
+            || (caller.pid != 0 && src_pid == caller.pid)
+    }
     /// Cross-process share policy that `dup_resource` enforces (`_nv000655rm` ->
     /// `serverDupResource` -> `clientCanShareResource`): same owner, same non-zero PID,
     /// admin, or explicitly shared via `NV_ESC_RM_SHARE` (`_nv000663rm`) or
@@ -994,30 +1079,59 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         src_client: u32,
         dst_client: Option<u32>,
         src: Option<&Resource>,
+        required_access: u32,
     ) -> bool {
         let src_pid = self.client_pid(src_client).unwrap_or(0);
-        self.client_owned_by(src_client, caller)
-            || caller.admin
-            || (caller.pid != 0 && src_pid == caller.pid)
-            || src.is_some_and(|r| {
-                r.shared_all
-                    || (caller.pid != 0 && r.shared_pids.contains(&caller.pid))
-                    || dst_client.is_some_and(|dc| dc != 0 && r.shared_clients.contains(&dc))
-            })
-            || self.share_list(src_client).is_some_and(|list| {
-                list.entries().any(|p| {
-                    p.action & (client::SHARE_ACTION_REVOKE | client::SHARE_ACTION_REQUIRE) == 0
-                        && p.access_mask & client::ACCESS_DUP_OBJECT != 0
-                        && (p.kind == 1
-                            || (p.kind == 4 && caller.pid != 0 && p.target == caller.pid)
-                            || (p.kind == client::SHARE_TYPE_CLIENT
-                                && dst_client.is_some_and(|dc| dc != 0 && p.target == dc)))
-                })
-            })
+        let dst_pid_matches = src_pid != 0
+            && match dst_client {
+                Some(dc) => self.client_pid(dc).unwrap_or(0) == src_pid,
+                None => caller.pid != 0 && caller.pid == src_pid,
+            };
+        if self.is_privileged_share_caller(caller, src_client) {
+            return true;
+        }
+        if self.is_client_share_suspended(src_client) {
+            return false;
+        }
+        if let Some(res) = src
+            && self.is_share_chain_suspended(src_client, res.handle)
+        {
+            return false;
+        }
+        if let Some(owner_id) = self.effective_share_owner(src) {
+            return share_policy_permits(
+                self.resource_shares
+                    .as_slice()
+                    .iter()
+                    .filter(|e| e.resource_id == owner_id)
+                    .map(|e| (e.kind, e.target, e.access_mask, e.require, e.stale)),
+                required_access,
+                dst_pid_matches,
+                dst_client,
+            );
+        }
+        self.share_list(src_client).is_some_and(|list| {
+            share_policy_permits(
+                list.entries()
+                    .filter(|p| p.action & client::SHARE_ACTION_REVOKE == 0)
+                    .map(|p| {
+                        (
+                            p.kind,
+                            p.target,
+                            p.access_mask,
+                            p.action & client::SHARE_ACTION_REQUIRE != 0,
+                            p.stale,
+                        )
+                    }),
+                required_access,
+                dst_pid_matches,
+                dst_client,
+            )
+        })
     }
     /// `ksmdbgssnConstruct_IMPL` (CPU-RM) for a `GT200_DEBUGGER` (`0x83de`) of a user: the debugged client
-    /// (`hAppClient` at +4, 0 = the caller's) must exist and hold `hClass3dObject` (+8), and the caller needs debug
-    /// rights on that object (`rsAccessCheckRights` RS_ACCESS_DEBUG, the share policy here).
+    /// (`hAppClient` at +4, 0 = the caller's) must exist and hold `hClass3dObject` (+8), and the caller needs
+    /// `client::ACCESS_DEBUG` (`RS_ACCESS_DEBUG`) rights on that object.
     #[inline(never)]
     fn debugger_target(&self, caller: &Caller, root: u32, params: &[u8]) -> NvStatus {
         // a short buffer reads as zero: the API checks the application's PID, never the layout
@@ -1030,10 +1144,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !self.client_exists(app) {
             return status::INVALID_CLIENT;
         }
-        if object == app || self.object(app, object).is_none() {
+        if object == app {
             return status::INVALID_OBJECT_PARENT;
         }
-        if !self.may_dup_from(caller, app, object) {
+        let Some(res) = self
+            .resource_slot(app, object)
+            .and_then(|slot| self.resources[slot])
+        else {
+            return status::INVALID_OBJECT_PARENT;
+        };
+        if res.invalidated {
+            return status::RESOURCE_LOST;
+        }
+        if !self.may_share_from(caller, app, Some(root), Some(&res), client::ACCESS_DEBUG) {
             return status::INSUFFICIENT_PERMISSIONS;
         }
         status::OK
@@ -1047,9 +1170,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             .is_some_and(|r| is_non_copyable_class(r.class))
     }
     /// `may_share_from` for `(src_client, src_handle)` into `dst_client`, using the
-    /// object's share flags when this table holds it. Declines non-copyable host-side
-    /// classes (`0xc639`/`0xc640`) so GSP forwarding falls through to
-    /// `ControlNode::dup_object` / `validate_dup`.
+    /// object's share flags when this table holds it. Declines invalidated sources and
+    /// non-copyable host-side classes (`0xc639`/`0xc640`) so GSP forwarding falls through
+    /// to `ControlNode::dup_object` / `validate_dup`.
     pub fn may_dup_from(
         &self,
         caller: &Caller,
@@ -1057,13 +1180,39 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         src_client: u32,
         src_handle: u32,
     ) -> bool {
+        self.may_dup_from_target(caller, Some(dst_client), src_client, src_handle)
+    }
+    /// `may_dup_from` without a caller-owned destination client (e.g. DRM/modeset preflight
+    /// duplicating into a kernel client on behalf of a userspace requester). Never matches
+    /// destination `CLIENT` grants so a grant to the kernel client cannot bypass requester checks.
+    pub fn may_caller_dup_from(&self, caller: &Caller, src_client: u32, src_handle: u32) -> bool {
+        self.may_dup_from_target(caller, None, src_client, src_handle)
+    }
+    fn may_dup_from_target(
+        &self,
+        caller: &Caller,
+        dst_client: Option<u32>,
+        src_client: u32,
+        src_handle: u32,
+    ) -> bool {
+        if self.is_share_chain_suspended(src_client, src_handle)
+            && !self.is_privileged_share_caller(caller, src_client)
+        {
+            return false;
+        }
         let src = self
             .resource_slot(src_client, src_handle)
             .and_then(|slot| self.resources[slot]);
-        if src.is_some_and(|r| is_non_copyable_class(r.class)) {
+        if src.is_some_and(|r| r.invalidated || is_non_copyable_class(r.class)) {
             return false;
         }
-        self.may_share_from(caller, src_client, Some(dst_client), src.as_ref())
+        self.may_share_from(
+            caller,
+            src_client,
+            dst_client,
+            src.as_ref(),
+            client::ACCESS_DUP_OBJECT,
+        )
     }
     /// Parent and class of a live object; the client's root object has parent 0.
     pub fn object(&self, client: u32, handle: u32) -> Option<ObjectRef> {
@@ -1101,7 +1250,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(res) = self.resources[slot] else {
             return Err(status::OBJECT_NOT_FOUND);
         };
-        if !self.may_share_from(caller, client, dst_client, Some(&res)) {
+        if res.invalidated {
+            return Err(status::RESOURCE_LOST);
+        }
+        if !self.may_share_from(
+            caller,
+            client,
+            dst_client,
+            Some(&res),
+            client::ACCESS_DUP_OBJECT,
+        ) {
             return Err(status::INSUFFICIENT_PERMISSIONS);
         }
         Ok(slot)
@@ -1141,6 +1299,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(src) = self.resources[src_slot] else {
             return Err(status::OBJECT_NOT_FOUND);
         };
+        if src.invalidated {
+            return Err(status::RESOURCE_LOST);
+        }
         let parent_in_server = self.object_exists(dst_client, dst_parent);
         if !parent_in_server && !dst_parent_in_classes {
             return Err(status::INVALID_OBJECT_PARENT);
@@ -1158,7 +1319,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !self.parent_depth_ok(dst_client, dst_parent) {
             return Err(status::INVALID_OBJECT_PARENT);
         }
-        if !self.may_share_from(caller, src_client, Some(dst_client), Some(&src)) {
+        if !self.may_share_from(
+            caller,
+            src_client,
+            Some(dst_client),
+            Some(&src),
+            client::ACCESS_DUP_OBJECT,
+        ) {
             return Err(status::INSUFFICIENT_PERMISSIONS);
         }
         Ok(ValidatedDup {
@@ -1177,6 +1344,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         &mut self,
         validated: ValidatedDup,
         dst_handle: &mut u32,
+        promote_ancestors: bool,
     ) -> Result<ObjectRef, NvStatus> {
         let handle = if *dst_handle == 0 {
             self.generate_resource_handle(validated.dst_client_slot)?
@@ -1203,7 +1371,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             validated.internal_class,
             validated.high_priority,
         );
-        self.insert_resource_at(slot, dup);
+        self.insert_resource_at(slot, dup, promote_ancestors);
         Ok(dup.object())
     }
 
@@ -1221,7 +1389,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let validated = self.validate_dup(
             caller, dst_client, dst_parent, false, src_client, src_handle,
         )?;
-        self.commit_dup(validated, dst_handle)
+        self.commit_dup(validated, dst_handle, true)
     }
 
     /// Allocates an internal duplicated resource handle (e.g. `semsurfCtrlCmdRefMemory_IMPL`
@@ -1261,7 +1429,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         let res = Resource::new(dst_client, handle, dst_parent, class, class, false);
-        self.insert_resource_at(slot, res);
+        self.insert_resource_at(slot, res, true);
         Ok(res.object())
     }
 
@@ -1273,13 +1441,197 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
     }
 
+    fn swap_remove_shares(&mut self, mut pred: impl FnMut(&ResourceShareEntry) -> bool) {
+        let mut i = 0;
+        while i < self.resource_shares.len() {
+            if pred(&self.resource_shares[i]) {
+                let last = self.resource_shares.len() - 1;
+                self.resource_shares.swap(i, last);
+                let _ = self.resource_shares.pop();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn revoke_share_entry(
+        &mut self,
+        resource_id: u64,
+        kind: u16,
+        target: u32,
+        access_mask: u32,
+        require: bool,
+    ) {
+        let key_target = normalize_share_target(kind, target);
+        let mut i = 0;
+        while i < self.resource_shares.len() {
+            let e = &mut self.resource_shares[i];
+            if e.resource_id == resource_id
+                && e.require == require
+                && e.kind == kind
+                && e.target == key_target
+            {
+                let next = e.access_mask & !access_mask;
+                if next == 0 {
+                    let last = self.resource_shares.len() - 1;
+                    self.resource_shares.swap(i, last);
+                    let _ = self.resource_shares.pop();
+                } else {
+                    e.access_mask = next;
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn upsert_share_entry(
+        &mut self,
+        resource_id: u64,
+        kind: u16,
+        target: u32,
+        access_mask: u32,
+        require: bool,
+        stale: bool,
+    ) -> NvStatus {
+        let key_target = normalize_share_target(kind, target);
+        for e in self.resource_shares.iter_mut() {
+            if e.resource_id == resource_id
+                && e.kind == kind
+                && e.require == require
+                && e.target == key_target
+            {
+                e.access_mask |= access_mask;
+                return status::OK;
+            }
+        }
+        if access_mask == 0 {
+            return status::OK;
+        }
+        if kind != 1 {
+            let mut count = 0usize;
+            for e in self.resource_shares.iter() {
+                if e.resource_id == resource_id && e.kind == kind {
+                    count += 1;
+                }
+            }
+            if count >= MAX_SHARED_TARGETS {
+                if kind == client::SHARE_TYPE_CLIENT && !require {
+                    let mut stale_idx = None;
+                    for idx in 0..self.resource_shares.len() {
+                        let e = self.resource_shares[idx];
+                        if e.resource_id == resource_id
+                            && e.kind == client::SHARE_TYPE_CLIENT
+                            && !e.require
+                            && !self.client_exists(e.target)
+                        {
+                            stale_idx = Some(idx);
+                            break;
+                        }
+                    }
+                    if let Some(idx) = stale_idx {
+                        self.resource_shares[idx].target = key_target;
+                        self.resource_shares[idx].access_mask = access_mask;
+                        return status::OK;
+                    }
+                }
+                return status::INSUFFICIENT_RESOURCES;
+            }
+        }
+        if !self.resource_shares.try_push(ResourceShareEntry {
+            resource_id,
+            target: key_target,
+            access_mask,
+            kind,
+            require,
+            stale,
+        }) {
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        status::OK
+    }
+
+    fn is_active_ancestor_share(&self, e: ResourceShareEntry) -> bool {
+        e.access_mask != 0
+            && (e.require
+                || e.kind != client::SHARE_TYPE_CLIENT
+                || (e.target != 0 && self.client_exists(e.target)))
+    }
+
+    fn seedable_client_policy(
+        &self,
+        p: &client::SharePolicy,
+    ) -> Option<(u16, u32, u32, bool, bool)> {
+        if p.action & client::SHARE_ACTION_REVOKE != 0 || p.access_mask == 0 {
+            return None;
+        }
+        let require = p.action & client::SHARE_ACTION_REQUIRE != 0;
+        if require {
+            return Some((p.kind, p.target, p.access_mask, true, p.stale));
+        }
+        match p.kind {
+            1 | 4 => Some((p.kind, 0, p.access_mask, false, false)),
+            client::SHARE_TYPE_CLIENT if p.target != 0 && self.client_exists(p.target) => Some((
+                client::SHARE_TYPE_CLIENT,
+                p.target,
+                p.access_mask,
+                false,
+                false,
+            )),
+            _ => None,
+        }
+    }
+
+    fn seed_share_entries_from_ancestor(&mut self, resource_id: u64, ancestor_id: u64) {
+        let len = self.resource_shares.len();
+        for idx in 0..len {
+            let e = self.resource_shares[idx];
+            if e.resource_id == ancestor_id && self.is_active_ancestor_share(e) {
+                let _ = self.upsert_share_entry(
+                    resource_id,
+                    e.kind,
+                    e.target,
+                    e.access_mask,
+                    e.require,
+                    e.stale,
+                );
+            }
+        }
+    }
+
+    fn seed_share_entries_from_client(&mut self, resource_id: u64, client: u32) {
+        let client_slot = self.client_slot(client);
+        let seed_count = client_slot
+            .and_then(|cs| self.clients[cs].as_ref())
+            .map_or(0, |c| c.share.entries().count());
+        for idx in 0..seed_count {
+            let p = {
+                let Some(cs) = client_slot else { break };
+                let Some(c) = self.clients[cs].as_ref() else {
+                    break;
+                };
+                c.share.entries().nth(idx).copied()
+            };
+            let Some(p) = p else { break };
+            if let Some((kind, target, access_mask, require, stale)) =
+                self.seedable_client_policy(&p)
+            {
+                let _ =
+                    self.upsert_share_entry(resource_id, kind, target, access_mask, require, stale);
+            }
+        }
+    }
+
     /// `NV_ESC_RM_SHARE` (`_nv000663rm`): updates the share policy of `(client, handle)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn share_resource(
         &mut self,
         caller: &Caller,
         client: u32,
         handle: u32,
         target: u32,
+        access_mask: u32,
         share_type: u16,
         action: u16,
     ) -> NvStatus {
@@ -1292,64 +1644,148 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(existing) = self.resources[slot] else {
             return status::OBJECT_NOT_FOUND;
         };
-        // rs_access.h: RS_SHARE_ACTION_FLAG_REVOKE = NVBIT(0), _REQUIRE = NVBIT(1),
-        // _COMPOSE = NVBIT(2); action 0 = plain share, action 4 = compose share.
-        // RS_SHARE_TYPE_ALL = 1, RS_SHARE_TYPE_CLIENT = 3, RS_SHARE_TYPE_PID = 4.
-        if action & !0x7 != 0 {
-            return status::INVALID_ARGUMENT;
+        if existing.invalidated || self.is_share_chain_suspended(client, handle) {
+            return status::RESOURCE_LOST;
         }
-        if action & 0x2 != 0 {
-            return status::NOT_SUPPORTED;
+        let arg_status = self.validate_share_args(target, share_type, action);
+        if arg_status != status::OK {
+            return arg_status;
         }
         let revoke = action & 0x1 != 0;
+        let require = action & 0x2 != 0;
         let compose = action & 0x4 != 0;
-        match share_type {
-            1 => {}
-            3 | 4 => {
-                if !revoke && target == 0 {
-                    return status::INVALID_ARGUMENT;
+        let resource_id = existing.instance_id;
+        let eff_parent = if existing.pending_mirror_detach {
+            existing.pending_detach_parent
+        } else {
+            existing.parent
+        };
+        let parent_owner = if eff_parent != existing.client && eff_parent != 0 {
+            self.resource_slot(client, eff_parent)
+                .and_then(|ps| self.resources[ps])
+                .and_then(|parent| self.effective_share_owner(Some(&parent)))
+        } else {
+            None
+        };
+        let key_target = normalize_share_target(share_type, target);
+        let needs_seed = compose && !existing.policy_modified;
+        let (seed_slots, seeded_present) = if needs_seed {
+            match parent_owner {
+                Some(aid) => {
+                    let mut count = 0usize;
+                    let mut present = false;
+                    for &e in self.resource_shares.iter() {
+                        if e.resource_id == aid && self.is_active_ancestor_share(e) {
+                            count += 1;
+                            if !e.require && e.kind == share_type && e.target == key_target {
+                                present = true;
+                            }
+                        }
+                    }
+                    (count, present)
                 }
+                None => self.share_list(client).map_or((0, false), |list| {
+                    let mut count = 0usize;
+                    let mut present = false;
+                    for p in list.entries() {
+                        if let Some((kind, p_target, _, p_require, _)) =
+                            self.seedable_client_policy(p)
+                        {
+                            count += 1;
+                            if !p_require
+                                && kind == share_type
+                                && normalize_share_target(kind, p_target) == key_target
+                            {
+                                present = true;
+                            }
+                        }
+                    }
+                    (count, present)
+                }),
             }
-            _ => return status::NOT_SUPPORTED,
-        }
-        if share_type == client::SHARE_TYPE_CLIENT && !revoke && !self.client_exists(target) {
-            return status::INVALID_OBJECT_HANDLE;
-        }
-        // Compute updated target arrays before mutating `self.resources[slot]` so
-        // stale client handles can be pruned via `self.client_exists` without split borrows.
-        let mut next_clients = if compose {
-            existing.shared_clients
         } else {
-            [0u32; MAX_SHARED_TARGETS]
+            (0, false)
         };
-        let mut next_pids = if compose {
-            existing.shared_pids
-        } else {
-            [0u32; MAX_SHARED_TARGETS]
-        };
-        let update_status = match share_type {
-            client::SHARE_TYPE_CLIENT => {
-                update_share_targets(&mut next_clients, target, revoke, |c| {
-                    !self.client_exists(c)
-                })
+        let extra_needed = if compose && existing.policy_modified {
+            if revoke || access_mask == 0 {
+                0
+            } else {
+                let mut present = false;
+                let mut count = 0usize;
+                let mut has_stale = false;
+                for idx in 0..self.resource_shares.len() {
+                    let e = self.resource_shares[idx];
+                    if e.resource_id == resource_id && e.kind == share_type {
+                        if !e.require && e.target == key_target {
+                            present = true;
+                            break;
+                        }
+                        if share_type != 1 {
+                            count += 1;
+                            if share_type == client::SHARE_TYPE_CLIENT
+                                && !e.require
+                                && !self.client_exists(e.target)
+                            {
+                                has_stale = true;
+                            }
+                        }
+                    }
+                }
+                if share_type != 1 && !present && count >= MAX_SHARED_TARGETS && !has_stale {
+                    return status::INSUFFICIENT_RESOURCES;
+                }
+                let overwrites_stale = share_type == client::SHARE_TYPE_CLIENT
+                    && count >= MAX_SHARED_TARGETS
+                    && has_stale;
+                usize::from(!present && !overwrites_stale)
             }
-            4 => update_share_targets(&mut next_pids, target, revoke, |_| false),
-            _ => status::OK,
+        } else if !compose {
+            if revoke || access_mask == 0 {
+                0
+            } else {
+                let has_own = existing.policy_modified
+                    && self
+                        .resource_shares
+                        .iter()
+                        .any(|e| e.resource_id == resource_id);
+                usize::from(!has_own)
+            }
+        } else {
+            seed_slots + usize::from(!revoke && access_mask != 0 && !seeded_present)
+        };
+        if extra_needed > 0
+            && !self
+                .resource_shares
+                .reserve_total(self.resource_shares.len() + extra_needed)
+        {
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        if !compose {
+            self.swap_remove_shares(|e| e.resource_id == resource_id);
+        } else if needs_seed {
+            if let Some(ancestor_id) = parent_owner {
+                self.seed_share_entries_from_ancestor(resource_id, ancestor_id);
+            } else {
+                self.seed_share_entries_from_client(resource_id, client);
+            }
+        }
+        let update_status = if revoke {
+            self.revoke_share_entry(resource_id, share_type, target, access_mask, require);
+            status::OK
+        } else {
+            self.upsert_share_entry(resource_id, share_type, target, access_mask, false, false)
         };
         if update_status != status::OK {
+            if needs_seed {
+                self.swap_remove_shares(|e| e.resource_id == resource_id);
+            }
             return update_status;
         }
         let Some(res) = self.resources[slot].as_mut() else {
             return status::OBJECT_NOT_FOUND;
         };
-        if !compose {
-            res.shared_all = false;
-        }
-        res.shared_clients = next_clients;
-        res.shared_pids = next_pids;
-        if share_type == 1 {
-            res.shared_all = !revoke;
-        }
+        res.policy_modified = true;
+        res.pending_policy_reset = false;
         status::OK
     }
 
@@ -1372,6 +1808,84 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         class: u32,
         internal_class: u32,
         high_priority: bool,
+    ) -> Result<ObjectRef, NvStatus> {
+        self.import_resource_with_policy_mode(
+            caller,
+            dst_client,
+            dst_parent,
+            dst_handle,
+            class,
+            internal_class,
+            high_priority,
+            false,
+            true,
+        )
+    }
+
+    /// Inserts a policy-only mirror of a class-table-only GSP resource so `share_resource`
+    /// can hold its policy without claiming host destructor ownership.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn import_policy_mirror(
+        &mut self,
+        caller: &Caller,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_handle: &mut u32,
+        class: u32,
+        internal_class: u32,
+    ) -> Result<ObjectRef, NvStatus> {
+        self.import_resource_with_policy_mode(
+            caller,
+            dst_client,
+            dst_parent,
+            dst_handle,
+            class,
+            internal_class,
+            false,
+            true,
+            false,
+        )
+    }
+
+    /// Like [`Self::import_resource`], but defers clearing `policy_only` on ancestor
+    /// resources until the caller finishes all fallible table insertions and invokes
+    /// [`Self::clear_policy_only`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn import_resource_deferred_promote(
+        &mut self,
+        caller: &Caller,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_handle: &mut u32,
+        class: u32,
+        internal_class: u32,
+        high_priority: bool,
+    ) -> Result<ObjectRef, NvStatus> {
+        self.import_resource_with_policy_mode(
+            caller,
+            dst_client,
+            dst_parent,
+            dst_handle,
+            class,
+            internal_class,
+            high_priority,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn import_resource_with_policy_mode(
+        &mut self,
+        caller: &Caller,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_handle: &mut u32,
+        class: u32,
+        internal_class: u32,
+        high_priority: bool,
+        policy_only: bool,
+        promote_ancestors: bool,
     ) -> Result<ObjectRef, NvStatus> {
         let Some(dst_client_slot) = self.client_slot(dst_client) else {
             return Err(status::INVALID_CLIENT);
@@ -1402,7 +1916,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.alloc_resource_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
-        let dup = Resource::new(
+        let mut dup = Resource::new(
             dst_client,
             handle,
             dst_parent,
@@ -1410,7 +1924,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             internal_class,
             high_priority,
         );
-        self.insert_resource_at(slot, dup);
+        dup.policy_only = policy_only;
+        dup.firmware_only_mirror = policy_only;
+        self.insert_resource_at(slot, dup, promote_ancestors && !policy_only);
         Ok(dup.object())
     }
 
@@ -1459,18 +1975,532 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.parent_depth_ok_with(client, parent, None, &[])
     }
 
-    fn insert_resource_at(&mut self, slot: usize, mut res: Resource) {
+    /// Marks `(client, handle)` and its ancestor chain in `Server` as host-owned so
+    /// GSP session retirement preserves them for host teardown.
+    pub(crate) fn clear_policy_only(&mut self, client: u32, mut handle: u32) {
+        for _ in 0..32 {
+            if handle == 0 || handle == client {
+                break;
+            }
+            let Some(slot) = self.resource_slot(client, handle) else {
+                break;
+            };
+            let Some(res) = self.resources[slot].as_mut() else {
+                break;
+            };
+            res.policy_only = false;
+            if res.parent == handle {
+                break;
+            }
+            handle = res.parent;
+        }
+    }
+
+    /// Validates `NV_ESC_RM_SHARE` policy arguments (`type`, `action`, and `target`)
+    /// without mutating server state or allocating a policy-mirror slot.
+    pub(crate) fn validate_share_args(
+        &self,
+        target: u32,
+        share_type: u16,
+        action: u16,
+    ) -> NvStatus {
+        // rs_access.h: RS_SHARE_ACTION_FLAG_REVOKE = NVBIT(0), _REQUIRE = NVBIT(1),
+        // _COMPOSE = NVBIT(2); action 0 = plain share, action 4 = compose share.
+        // RS_SHARE_TYPE_ALL = 1, RS_SHARE_TYPE_CLIENT = 3, RS_SHARE_TYPE_PID = 4.
+        if action & !0x7 != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        let revoke = action & 0x1 != 0;
+        let require = action & 0x2 != 0;
+        if !revoke && require {
+            return status::NOT_SUPPORTED;
+        }
+        match share_type {
+            1 | 4 => {}
+            3 => {
+                if !revoke && target == 0 {
+                    return status::INVALID_ARGUMENT;
+                }
+            }
+            _ => return status::NOT_SUPPORTED,
+        }
+        if share_type == client::SHARE_TYPE_CLIENT && !revoke && !self.client_exists(target) {
+            return status::INVALID_OBJECT_HANDLE;
+        }
+        status::OK
+    }
+
+    /// Clears explicit per-resource share entries on `(client, handle)` without removing the
+    /// `Resource` slot or clearing `policy_modified` (used when a promoted GSP resource is
+    /// retired from `GpuClasses` while retained for later host destructor cleanup). Keeping
+    /// `policy_modified = true` with zero entries fails closed instead of falling back to the
+    /// owning client's inherited `0xd04` `ShareList`.
+    pub(crate) fn clear_share_policy(&mut self, client: u32, handle: u32) {
+        let Some(slot) = self.resource_slot(client, handle) else {
+            return;
+        };
+        let Some(res) = self.resources[slot].as_mut() else {
+            return;
+        };
+        let was_modified = res.policy_modified;
+        res.policy_modified = true;
+        res.pending_policy_reset = false;
+        let id = res.instance_id;
+        if was_modified {
+            self.swap_remove_shares(|e| e.resource_id == id);
+        }
+    }
+
+    /// Resets `policy_modified` back to inherited policy on a retained mirror after
+    /// GSP-RM confirms a brand-new allocation at `(client, handle)` under `parent` and
+    /// clears its handle-keyed suspension. When `parent` changed, removes a retained leaf
+    /// `policy_only` mirror so future `SHARE` calls attach under the new parent and freeing
+    /// the old parent cannot drop the replacement's policy; otherwise preserves the slot
+    /// fail-closed. Records `pending_policy_reset` when retained children remain so freeing
+    /// the last child retries the reset.
+    pub fn reset_confirmed_share_policy(&mut self, client: u32, parent: u32, handle: u32) {
+        let Some(slot) = self.resource_slot(client, handle) else {
+            return;
+        };
+        let Some((id, res_parent, policy_modified, policy_only, child_count)) =
+            self.resources[slot].as_ref().map(|r| {
+                (
+                    r.instance_id,
+                    r.parent,
+                    r.policy_modified,
+                    r.policy_only,
+                    r.child_count,
+                )
+            })
+        else {
+            return;
+        };
+        if res_parent != parent {
+            if policy_only && child_count == 0 {
+                let _ = self.remove_resource_at(slot);
+                return;
+            }
+            if policy_only {
+                if policy_modified {
+                    self.swap_remove_shares(|e| e.resource_id == id);
+                }
+                if let Some(res) = self.resources[slot].as_mut() {
+                    res.policy_modified = true;
+                    res.pending_policy_reset = false;
+                    res.pending_mirror_detach = true;
+                    res.pending_detach_parent = parent;
+                }
+            } else if let Some(res) = self.resources[slot].as_mut() {
+                res.pending_policy_reset = false;
+            }
+            return;
+        }
+        if let Some(res) = self.resources[slot].as_mut() {
+            res.pending_mirror_detach = false;
+            res.pending_detach_parent = 0;
+        }
+        let has_explicit_shares = self.resource_shares.iter().any(|e| e.resource_id == id);
+        if self.is_share_chain_suspended(client, handle) {
+            if let Some(res) = self.resources[slot].as_mut() {
+                res.pending_policy_reset = policy_modified && !has_explicit_shares;
+            }
+            return;
+        }
+        if !policy_modified || has_explicit_shares {
+            if let Some(res) = self.resources[slot].as_mut() {
+                res.pending_policy_reset = false;
+            }
+            return;
+        }
+        if child_count != 0 {
+            if let Some(res) = self.resources[slot].as_mut() {
+                res.pending_policy_reset = true;
+            }
+            return;
+        }
+        if let Some(res) = self.resources[slot].as_mut() {
+            res.policy_modified = false;
+            res.pending_policy_reset = false;
+        }
+    }
+
+    fn finish_pending_policy_reset(&mut self, client: u32, handle: u32) {
+        let Some(slot) = self.resource_slot(client, handle) else {
+            return;
+        };
+        if self.is_share_chain_suspended(client, handle) {
+            return;
+        }
+        let Some((id, policy_modified, child_count)) = self.resources[slot]
+            .as_ref()
+            .map(|r| (r.instance_id, r.policy_modified, r.child_count))
+        else {
+            return;
+        };
+        if let Some(res) = self.resources[slot].as_mut() {
+            res.pending_policy_reset = false;
+        }
+        if !policy_modified || child_count != 0 {
+            return;
+        }
+        if self.resource_shares.iter().any(|e| e.resource_id == id) {
+            return;
+        }
+        if let Some(res) = self.resources[slot].as_mut() {
+            res.policy_modified = false;
+        }
+    }
+
+    fn retry_pending_policy_resets(&mut self, client: u32) {
+        for idx in 0..self.resources.len() {
+            let Some(handle) = self.resources[idx]
+                .filter(|r| r.client == client && r.pending_policy_reset && r.child_count == 0)
+                .map(|r| r.handle)
+            else {
+                continue;
+            };
+            if !self.is_share_chain_suspended(client, handle) {
+                self.finish_pending_policy_reset(client, handle);
+            }
+        }
+    }
+
+    fn detach_or_reparent_policy_mirror(&mut self, client: u32, handle: u32) {
+        let Some(slot) = self.resource_slot(client, handle) else {
+            return;
+        };
+        let Some((old_parent, new_parent, policy_only, policy_modified, child_count, pending)) =
+            self.resources[slot].as_ref().map(|r| {
+                (
+                    r.parent,
+                    r.pending_detach_parent,
+                    r.policy_only,
+                    r.policy_modified,
+                    r.child_count,
+                    r.pending_mirror_detach,
+                )
+            })
+        else {
+            return;
+        };
+        if !pending || child_count != 0 {
+            return;
+        }
+        if policy_only && !policy_modified {
+            let _ = self.remove_policy_mirror_leaf(client, handle);
+            return;
+        }
+        if let Some(res) = self.resources[slot].as_mut() {
+            res.parent = 0;
+            res.pending_mirror_detach = false;
+            res.pending_detach_parent = 0;
+            res.pending_policy_reset = false;
+        }
+        self.dec_parent_children(client, old_parent);
+        let attach_new = new_parent == client
+            || (new_parent != 0
+                && self.object_exists(client, new_parent)
+                && self.parent_depth_ok(client, new_parent));
+        if attach_new {
+            if let Some(res) = self.resources[slot].as_mut() {
+                res.parent = new_parent;
+            }
+            self.inc_parent_children(client, new_parent);
+        }
+    }
+
+    /// Returns `true` when `(client, handle)` or any `Server` ancestor (including the root
+    /// client itself) is suspended after an ambiguous GSP free.
+    fn is_share_chain_suspended(&self, client: u32, handle: u32) -> bool {
+        if self.is_client_share_suspended(client) {
+            return true;
+        }
+        let mut cur = handle;
+        for _ in 0..=usize::from(MAX_RESOURCE_DEPTH) {
+            if cur == 0 || cur == client {
+                break;
+            }
+            if self.is_share_suspended(client, cur) {
+                return true;
+            }
+            let Some(parent) = self
+                .resource_slot(client, cur)
+                .and_then(|slot| self.resources[slot])
+                .map(|r| {
+                    if r.pending_mirror_detach {
+                        r.pending_detach_parent
+                    } else {
+                        r.parent
+                    }
+                })
+            else {
+                break;
+            };
+            if parent == cur {
+                break;
+            }
+            cur = parent;
+        }
+        false
+    }
+
+    /// Returns `true` when `client` itself is suspended after an ambiguous GSP root-client free
+    /// or exhausted inline object-suspension overflow storage.
+    pub(crate) fn is_client_share_suspended(&self, client: u32) -> bool {
+        self.client_slot(client)
+            .and_then(|slot| self.clients[slot].as_ref())
+            .is_some_and(|entry| entry.share_suspended || entry.share_overflow_suspended)
+    }
+
+    /// Returns `true` when `(client, handle)` is suspended after an ambiguous GSP free
+    /// (in either the dynamic list or the per-client inline overflow slots).
+    pub(crate) fn is_share_suspended(&self, client: u32, handle: u32) -> bool {
+        if self
+            .suspended_handles
+            .iter()
+            .any(|&(c, h)| c == client && h == handle)
+        {
+            return true;
+        }
+        handle != 0
+            && self
+                .client_slot(client)
+                .and_then(|slot| self.clients[slot].as_ref())
+                .is_some_and(|entry| entry.overflow_suspended.contains(&handle))
+    }
+
+    /// Reserves `additional` slots in `suspended_handles` before issuing a GSP object
+    /// free so an ambiguous response can always record every suspended handle without
+    /// falling back to client-wide overflow suspension.
+    pub fn reserve_share_suspended(&mut self, additional: usize) -> bool {
+        let Some(needed) = self.suspended_handles.len().checked_add(additional) else {
+            return false;
+        };
+        self.suspended_handles.reserve_total(needed)
+    }
+
+    fn record_share_suspended(&mut self, client: u32, handle: u32) {
+        if client == 0 || handle == 0 || self.is_share_suspended(client, handle) {
+            return;
+        }
+        if self.suspended_handles.try_push((client, handle)) {
+            return;
+        }
+        if let Some(slot) = self.client_slot(client)
+            && let Some(entry) = self.clients[slot].as_mut()
+            && let Some(free) = entry.overflow_suspended.iter_mut().find(|h| **h == 0)
+        {
+            *free = handle;
+            return;
+        }
+        // Fail-closed backstop only if a caller bypassed `reserve_share_suspended`
+        // and all inline per-client overflow slots are already occupied.
+        self.suspend_client_share_policies_inner(client, false);
+    }
+
+    /// Removes `(client, handle)` from the ambiguous-free suspension list (or inline
+    /// overflow slots) once free or GPU retirement removes the object. Never clears
+    /// root-client `share_suspended`.
+    pub fn clear_share_suspended(&mut self, client: u32, handle: u32) {
+        let mut i = 0;
+        while i < self.suspended_handles.len() {
+            let (c, h) = self.suspended_handles[i];
+            if c == client && h == handle {
+                let last = self.suspended_handles.len() - 1;
+                self.suspended_handles.swap(i, last);
+                let _ = self.suspended_handles.pop();
+            } else {
+                i += 1;
+            }
+        }
+        if handle != 0
+            && let Some(slot) = self.client_slot(client)
+            && let Some(entry) = self.clients[slot].as_mut()
+        {
+            for h in &mut entry.overflow_suspended {
+                if *h == handle {
+                    *h = 0;
+                }
+            }
+        }
+        self.retry_pending_policy_resets(client);
+    }
+
+    fn clear_client_share_suspended(&mut self, client: u32) {
+        let mut i = 0;
+        while i < self.suspended_handles.len() {
+            if self.suspended_handles[i].0 == client {
+                let last = self.suspended_handles.len() - 1;
+                self.suspended_handles.swap(i, last);
+                let _ = self.suspended_handles.pop();
+            } else {
+                i += 1;
+            }
+        }
+        self.retry_pending_policy_resets(client);
+    }
+
+    /// Suspends share authorization for `(client, handle)` and any `Server` descendants
+    /// after an ambiguous GSP free (timeout / `0x65`), removing explicit entries while
+    /// setting `policy_modified = true` (or recording class-only handles in
+    /// `suspended_handles`) so neither stale grants nor inherited `0xd04` policies
+    /// authorize forwarding if firmware completed the free and reused the handle.
+    pub fn suspend_share_policy_subtree(&mut self, client: u32, handle: u32) {
+        let Some(slot) = self.resource_slot(client, handle) else {
+            self.record_share_suspended(client, handle);
+            return;
+        };
+        let Some((root_id, root_modified, child_count)) = self.resources[slot]
+            .as_ref()
+            .map(|r| (r.instance_id, r.policy_modified, r.child_count))
+        else {
+            return;
+        };
+        if let Some(res) = self.resources[slot].as_mut() {
+            res.policy_modified = true;
+            res.pending_policy_reset = false;
+        }
+        self.record_share_suspended(client, handle);
+        if root_modified {
+            self.swap_remove_shares(|e| e.resource_id == root_id);
+        }
+        if child_count == 0 {
+            return;
+        }
+        for idx in 0..self.resources.len() {
+            let Some(res) = self.resources[idx] else {
+                continue;
+            };
+            if res.client != client || res.handle == handle {
+                continue;
+            }
+            let follow_confirmed = res.pending_mirror_detach;
+            let mut cur = if follow_confirmed {
+                res.pending_detach_parent
+            } else {
+                res.parent
+            };
+            let mut is_descendant = false;
+            for _ in 0..MAX_RESOURCE_DEPTH {
+                if cur == handle {
+                    is_descendant = true;
+                    break;
+                }
+                if cur == 0 || cur == client {
+                    break;
+                }
+                let Some(pslot) = self.resource_slot(client, cur) else {
+                    break;
+                };
+                let Some(parent) = self.resources[pslot] else {
+                    break;
+                };
+                let next = if follow_confirmed && parent.pending_mirror_detach {
+                    parent.pending_detach_parent
+                } else {
+                    parent.parent
+                };
+                if next == cur {
+                    break;
+                }
+                cur = next;
+            }
+            if is_descendant {
+                let id = res.instance_id;
+                let was_modified = res.policy_modified;
+                if let Some(entry) = self.resources[idx].as_mut() {
+                    entry.policy_modified = true;
+                    entry.pending_policy_reset = false;
+                }
+                if was_modified {
+                    self.swap_remove_shares(|e| e.resource_id == id);
+                }
+            }
+        }
+    }
+
+    /// Suspends share authorization for all `Server` resources and the inherited `0xd04`
+    /// `ShareList` of `client` after an ambiguous GSP client free.
+    pub fn suspend_client_share_policies(&mut self, client: u32) {
+        self.suspend_client_share_policies_inner(client, true);
+    }
+
+    fn suspend_client_share_policies_inner(&mut self, client: u32, root_free: bool) {
+        if let Some(slot) = self.client_slot(client)
+            && let Some(entry) = self.clients[slot].as_mut()
+        {
+            entry.share.suspend_all();
+            if root_free {
+                entry.share_suspended = true;
+            } else {
+                entry.share_overflow_suspended = true;
+            }
+        }
+        for idx in 0..self.resources.len() {
+            let Some((id, was_modified)) = self.resources[idx]
+                .filter(|r| r.client == client)
+                .map(|r| (r.instance_id, r.policy_modified))
+            else {
+                continue;
+            };
+            if let Some(entry) = self.resources[idx].as_mut() {
+                entry.policy_modified = true;
+                entry.pending_policy_reset = false;
+            }
+            if was_modified {
+                self.swap_remove_shares(|e| e.resource_id == id);
+            }
+        }
+    }
+
+    /// Returns `true` when `(client, handle)` is a policy-only mirror in `Server`.
+    pub(crate) fn is_policy_mirror(&self, client: u32, handle: u32) -> bool {
+        self.resource_slot(client, handle)
+            .and_then(|slot| self.resources[slot])
+            .is_some_and(|res| res.policy_only)
+    }
+
+    pub(crate) fn is_firmware_only_mirror(&self, client: u32, handle: u32) -> bool {
+        self.resource_slot(client, handle)
+            .and_then(|slot| self.resources[slot])
+            .is_some_and(|res| res.firmware_only_mirror)
+    }
+
+    /// Removes a leaf policy-only mirror `(client, handle)` without invoking destructors or
+    /// growing `self.order`. Returns `false` if absent, host-owned, or still has children.
+    pub(crate) fn remove_policy_mirror_leaf(&mut self, client: u32, handle: u32) -> bool {
+        let Some(slot) = self.resource_slot(client, handle) else {
+            return false;
+        };
+        let Some(res) = self.resources[slot] else {
+            return false;
+        };
+        if !res.policy_only || res.child_count != 0 {
+            return false;
+        }
+        let _ = self.remove_resource_at(slot);
+        true
+    }
+
+    fn insert_resource_at(&mut self, slot: usize, mut res: Resource, promote_ancestors: bool) {
         res.instance_id = self.next_instance_id;
         self.next_instance_id += 1;
+        let (client, parent) = (res.client, res.parent);
         self.resources[slot] = Some(res);
         self.res_index.insert(res.client, res.handle, slot);
-        self.inc_parent_children(res.client, res.parent);
+        self.inc_parent_children(client, parent);
+        if promote_ancestors && !res.policy_only {
+            self.clear_policy_only(client, parent);
+        }
     }
 
     fn remove_resource_at(&mut self, slot: usize) -> Option<Resource> {
         let res = self.resources.clear_slot(slot)?;
         self.res_index.remove(res.client, res.handle, slot);
         self.dec_parent_children(res.client, res.parent);
+        if res.policy_modified {
+            self.swap_remove_shares(|e| e.resource_id == res.instance_id);
+        }
         Some(res)
     }
 
@@ -1489,10 +2519,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if parent == 0 || parent == client {
             return;
         }
-        if let Some(slot) = self.resource_slot(client, parent) {
+        let (retry_detach, retry_reset) = if let Some(slot) = self.resource_slot(client, parent) {
             if let Some(res) = self.resources[slot].as_mut() {
                 res.child_count = res.child_count.saturating_sub(1);
+                if res.child_count == 0 && res.pending_mirror_detach {
+                    (true, false)
+                } else {
+                    (false, res.child_count == 0 && res.pending_policy_reset)
+                }
+            } else {
+                (false, false)
             }
+        } else {
+            (false, false)
+        };
+        if retry_detach {
+            self.detach_or_reparent_policy_mirror(client, parent);
+        } else if retry_reset {
+            self.finish_pending_policy_reset(client, parent);
         }
     }
 
@@ -1539,11 +2583,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         handle == client || self.resource_slot(client, handle).is_some()
     }
 
-    /// Whether `(client, parent)` is a resource of a class that takes no children ([`is_childless_class`]).
+    /// Whether `(client, parent)` cannot currently accept new children: either a class
+    /// that takes no children ([`is_childless_class`]), or a replacement mirror still
+    /// awaiting detachment from its old parent (`pending_mirror_detach`).
     fn childless_parent(&self, client: u32, parent: u32) -> bool {
         self.resource_slot(client, parent)
             .and_then(|slot| self.resources[slot])
-            .is_some_and(|resource| is_childless_class(resource.class))
+            .is_some_and(|resource| {
+                is_childless_class(resource.class) || resource.pending_mirror_detach
+            })
     }
 
     /// `_serverCreateEntryAndLockForNewClient` with a zero handle: the index advances once
@@ -1610,6 +2658,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             share: ShareList::new(),
             gpus: [0; MAX_CLIENT_GPUS],
             gpus_overflow: false,
+            overflow_suspended: [0; MAX_CLIENT_OVERFLOW_SUSPENDED],
+            share_overflow_suspended: false,
+            share_suspended: false,
         });
         if params.len() >= 4 {
             params[..4].copy_from_slice(&handle.to_le_bytes());
@@ -1705,7 +2756,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return status::INVALID_CLASS;
         }
         if let Some(parent) = parent {
-            if is_childless_class(parent.class) {
+            if self.childless_parent(parent.client, parent.handle) {
                 return status::INVALID_OBJECT_PARENT;
             }
             if !descriptor.multi_instance {
@@ -1898,6 +2949,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                         child.internal_class,
                         descriptor.free_priority != 0,
                     ),
+                    true,
                 );
             }
             // the slot `alloc_resource_slot` took stays empty: the next allocation takes it again
@@ -1908,7 +2960,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 constructed
             };
         }
-        self.insert_resource_at(slot, resource);
+        self.insert_resource_at(slot, resource, true);
         for (handle, parent, class) in pending.iter().take(count) {
             // Room was held for every granted child; a class without a record (no constructor asks for one) or a
             // slot gone missing is not skipped: the new object and the children inserted so far are freed again,
@@ -1921,19 +2973,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             };
             self.insert_resource_at(
                 child_slot,
-                Resource {
-                    instance_id: 0,
-                    client: request.root,
-                    handle: *handle,
-                    parent: *parent,
-                    class: *class,
-                    internal_class: descriptor.internal_class,
-                    high_priority: descriptor.free_priority != 0,
-                    invalidated: false,
-                    shared_all: false,
-                    shared_pid: 0,
-                    child_count: 0,
-                },
+                Resource::new(
+                    request.root,
+                    *handle,
+                    *parent,
+                    *class,
+                    descriptor.internal_class,
+                    descriptor.free_priority != 0,
+                ),
+                true,
             );
         }
         status::OK
@@ -1988,7 +3036,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(parent_obj) = self.object(root, parent) else {
             return status::OBJECT_NOT_FOUND;
         };
-        if is_childless_class(parent_obj.class)
+        if self.childless_parent(parent_obj.client, parent_obj.handle)
             || (!descriptor.any_parent && !descriptor.parents.contains(&parent_obj.internal_class))
         {
             return status::INVALID_OBJECT_PARENT;
@@ -2015,6 +3063,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 descriptor.internal_class,
                 descriptor.free_priority != 0,
             ),
+            true,
         );
         status::OK
     }
@@ -2136,6 +3185,38 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         Some(best.0)
     }
+    fn pending_detach_outside(&self, client: u32, mut new_parent: u32, ancestor: usize) -> bool {
+        let Some(root) = self.resources[ancestor] else {
+            return true;
+        };
+        for _ in 0..MAX_WALK_DEPTH {
+            if new_parent == 0 || new_parent == client {
+                return true;
+            }
+            if root.client == client && new_parent == root.handle {
+                return false;
+            }
+            let Some(parent_slot) = self.resource_slot(client, new_parent) else {
+                return true;
+            };
+            let Some(parent_res) = self.resources[parent_slot] else {
+                return true;
+            };
+            if parent_res.client != root.client {
+                return true;
+            }
+            let next = if parent_res.pending_mirror_detach {
+                parent_res.pending_detach_parent
+            } else {
+                parent_res.parent
+            };
+            if next == new_parent {
+                return true;
+            }
+            new_parent = next;
+        }
+        true
+    }
     /// `clientUpdatePendingFreeList(target, move)`: prepends `slot` (or moves it to the
     /// front when `move_to_front`), then recurses on its children in `(internal_class,
     /// handle)` order and its live dependants in `(internal_class, handle)` order.
@@ -2145,6 +3226,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         move_to_front: bool,
         objects: &O,
         depth: u8,
+        free_target: Option<usize>,
     ) {
         if depth >= MAX_WALK_DEPTH {
             return;
@@ -2152,6 +3234,34 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(current) = self.resources[slot] else {
             return;
         };
+        if let Some(ancestor) = free_target {
+            if depth > 0 && current.pending_mirror_detach {
+                if self.pending_detach_outside(
+                    current.client,
+                    current.pending_detach_parent,
+                    ancestor,
+                ) {
+                    // A mirror awaiting detach whose confirmed replacement sits outside
+                    // `ancestor`: omit it from `self.order` so freeing the old parent
+                    // destroys only its retained children and reparents it without
+                    // setting `invalidated` (and skips dependants of the replacement handle).
+                    if current.child_count > 0 {
+                        let mut after = None;
+                        while let Some(child) =
+                            self.next_child(current.client, current.handle, after)
+                        {
+                            let child_res = self.resources[child].expect("slot is live");
+                            after = Some((child_res.internal_class, child_res.handle));
+                            self.update_pending(child, true, objects, depth + 1, free_target);
+                        }
+                    }
+                    return;
+                }
+                if let Some(entry) = self.resources[slot].as_mut() {
+                    entry.free_with_confirmed_parent = true;
+                }
+            }
+        }
         let present = self.order.as_slice().contains(&slot);
         if !present || move_to_front {
             self.move_to_front(slot);
@@ -2162,7 +3272,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             while let Some(child) = self.next_child(current.client, current.handle, after) {
                 let child_res = self.resources[child].expect("slot is live");
                 after = Some((child_res.internal_class, child_res.handle));
-                self.update_pending(child, true, objects, depth + 1);
+                self.update_pending(child, true, objects, depth + 1, free_target);
             }
         }
         if objects.may_have_dependants(&object) {
@@ -2170,7 +3280,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             while let Some(dep) = self.next_dependant(&object, after, objects) {
                 let dep_res = self.resources[dep].expect("slot is live");
                 after = Some((dep_res.internal_class, dep_res.handle));
-                self.update_pending(dep, true, objects, depth + 1);
+                self.update_pending(dep, true, objects, depth + 1, free_target);
             }
         }
     }
@@ -2181,13 +3291,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     fn build_free_order<O: Objects>(&mut self, client: u32, target: Option<usize>, objects: &O) {
         self.order.clear();
         match target {
-            Some(slot) => self.update_pending(slot, false, objects, 0),
+            Some(slot) => self.update_pending(slot, false, objects, 0, target),
             None => {
                 let mut after = None;
                 while let Some(child) = self.next_child(client, client, after) {
                     let resource = self.resources[child].expect("slot is live");
                     after = Some((resource.internal_class, resource.handle));
-                    self.update_pending(child, true, objects, 0);
+                    self.update_pending(child, true, objects, 0, target);
                 }
             }
         }
@@ -2205,7 +3315,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 break;
             }
             if self.resources[slot].is_some_and(|resource| resource.high_priority) {
-                self.update_pending(slot, true, objects, 0);
+                self.update_pending(slot, true, objects, 0, target);
             }
             let Some(next_slot) = next else {
                 break;
@@ -2286,7 +3396,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 continue;
             };
             let object = resource.object();
-            let real_free = self.is_freed(slot, target);
+            let real_free = self.is_freed(slot, target) || resource.free_with_confirmed_parent;
             let nested = objects.nested_free(&object);
             if real_free {
                 let _ = self.remove_resource_at(slot);
@@ -2365,11 +3475,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             internal_class: CLIENT_CLASS_ID,
         });
         self.clients[client_slot] = None;
-        for res in self.resources.as_mut_slice().iter_mut().flatten() {
-            for entry in &mut res.shared_clients {
-                if *entry == client.handle {
-                    *entry = 0;
-                }
+        self.clear_client_share_suspended(client.handle);
+        self.swap_remove_shares(|e| {
+            !e.require && e.kind == client::SHARE_TYPE_CLIENT && e.target == client.handle
+        });
+        for e in self.resource_shares.iter_mut() {
+            if e.require && e.kind == client::SHARE_TYPE_CLIENT && e.target == client.handle {
+                e.stale = true;
             }
         }
         for other in self.clients.as_mut_slice().iter_mut().flatten() {
@@ -2879,19 +3991,16 @@ mod dependant_order_tests {
         let mut handles = Vec::new();
         for i in 0..128u32 {
             let slot = server.resources.alloc_slot().unwrap();
-            let resource = Resource {
-                instance_id: u64::from(i),
-                client: if i % 11 == 0 { 2 } else { 1 },
-                handle: i + 1,
-                parent: 1,
-                class: 0x80,
-                internal_class: i % 7,
-                high_priority: false,
-                invalidated: i % 13 == 0,
-                shared_all: false,
-                shared_pid: 0,
-                child_count: 0,
-            };
+            let mut resource = Resource::new(
+                if i % 11 == 0 { 2 } else { 1 },
+                i + 1,
+                1,
+                0x80,
+                i % 7,
+                false,
+            );
+            resource.instance_id = u64::from(i);
+            resource.invalidated = i % 13 == 0;
             if i % 17 == 0 {
                 continue;
             }

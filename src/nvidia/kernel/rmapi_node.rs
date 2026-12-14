@@ -2680,12 +2680,39 @@ pub(crate) unsafe fn on_gsp_object_free(client: u32, object: u32) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr).free_native_subtree(
+            let node = &mut *ptr;
+            node.free_native_subtree(
                 &mut KernelOs,
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                 client,
                 object,
             );
+            node.server.clear_share_suspended(client, object);
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn reserve_gsp_object_free_suspension(count: usize) -> bool {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return true;
+        }
+        (*ptr).server.reserve_share_suspended(count)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_gsp_object_alloc_confirmed(client: u32, parent: u32, object: u32) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            let node = &mut *ptr;
+            node.classes.set_entry_parent(client, object, parent);
+            node.server.clear_share_suspended(client, object);
+            node.server
+                .reset_confirmed_share_policy(client, parent, object);
         }
     }
 }
@@ -2695,9 +2722,9 @@ pub(crate) unsafe fn on_gsp_object_free_pending(client: u32, object: u32) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr)
-                .gpu_nice
-                .mark_object_free_pending(client, object);
+            let node = &mut *ptr;
+            node.gpu_nice.mark_object_free_pending(client, object);
+            node.server.suspend_share_policy_subtree(client, object);
         }
     }
 }
@@ -2707,7 +2734,9 @@ pub(crate) unsafe fn on_gsp_client_free_pending(client: u32) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr).gpu_nice.mark_client_free_pending(client);
+            let node = &mut *ptr;
+            node.gpu_nice.mark_client_free_pending(client);
+            node.server.suspend_client_share_policies(client);
         }
     }
 }
@@ -2738,11 +2767,9 @@ pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32) {
         }
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr).gpu_nice.clear_gpu_scheduling(gpu_id);
             let node = &mut *ptr;
-            let server = &node.server;
-            node.classes.remove_gpu_except(gpu_id, |client| {
-                client_device_pinned(gpu_id, client, server.client_owner(client))
+            node.retire_gsp_gpu_except(gpu_id, |client, owner| {
+                client_device_pinned(gpu_id, client, owner)
             });
             reconcile_gsp_clients(node, RETAINED_GSP_CLOSE_OWNER);
         }
@@ -9268,8 +9295,8 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
         // itself so a caller cannot bypass requester checks by naming modeset's own
         // `dev->h_client` and duplicated alias handle. Because the DRM import ABI
         // carries only numeric `(rm_client, rm_object)` handles with no `/dev/nvidiactl`
-        // file descriptor, authorization intentionally relies on `Server::may_dup_from`
-        // (same TGID, CAP_SYS_ADMIN, or explicit `NV_ESC_RM_SHARE`).
+        // file descriptor, authorization intentionally relies on `Server::may_caller_dup_from`
+        // (same TGID, CAP_SYS_ADMIN, or explicit non-destination `NV_ESC_RM_SHARE` / `0xd04`).
         #[cfg(not(nv_rs_edu_guest))]
         if escape == 0x34 && top.len() >= 0x1c {
             let h_client_src = nv_rs_core::le::idx::u32(top, 0x0c);
@@ -9288,9 +9315,12 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                     pinned: false,
                 };
                 if src_is_modeset
-                    || !(&*node)
-                        .server
-                        .may_dup_from(&user_caller, h_client_src, h_object_src)
+                    || !(&*node).may_dup_source(
+                        &user_caller,
+                        None,
+                        h_client_src,
+                        h_object_src,
+                    )
                 {
                     nv_rs_core::le::idx::put_u32(
                         top,

@@ -1577,6 +1577,8 @@ pub fn build_version_with_version(
 pub const SHARE_TYPE_CLIENT: u16 = 3;
 pub const SHARE_TYPE_MAX: u16 = 8;
 pub const ACCESS_DUP_OBJECT: u32 = 1;
+/// `RS_ACCESS_DEBUG` (`rs_access.h`: index 2 -> mask `1 << 2`).
+pub const ACCESS_DEBUG: u32 = 1 << 2;
 pub const SHARE_ACTION_REVOKE: u8 = 1;
 pub const SHARE_ACTION_REQUIRE: u8 = 2;
 pub const SHARE_ACTION_COMPOSE: u8 = 4;
@@ -1588,6 +1590,7 @@ pub struct SharePolicy {
     pub access_mask: u32,
     pub kind: u16,
     pub action: u8,
+    pub stale: bool,
 }
 
 impl SharePolicy {
@@ -1597,11 +1600,12 @@ impl SharePolicy {
             access_mask: get(params, 4),
             kind: u16::from_le_bytes([params[8], params[9]]),
             action: params[10],
+            stale: false,
         }
     }
     fn same_key(&self, other: &Self) -> bool {
         self.kind == other.kind
-            && self.target == other.target
+            && (self.kind != SHARE_TYPE_CLIENT || self.target == other.target)
             && (self.action ^ other.action) & SHARE_ACTION_REQUIRE == 0
     }
 }
@@ -1626,8 +1630,30 @@ impl ShareList {
     }
     pub fn remove_client(&mut self, client: u32) {
         for slot in &mut self.entries {
-            if slot.is_some_and(|p| p.kind == SHARE_TYPE_CLIENT && p.target == client) {
-                *slot = None;
+            if let Some(p) = slot.as_mut()
+                && p.kind == SHARE_TYPE_CLIENT
+                && p.target == client
+            {
+                if p.action & SHARE_ACTION_REQUIRE != 0 {
+                    // Mark unsatisfiable while preserving `target` so handle reuse cannot
+                    // satisfy the requirement and a targeted revoke can still remove it.
+                    p.stale = true;
+                } else {
+                    *slot = None;
+                }
+            }
+        }
+    }
+    /// Removes all inherited grants after an ambiguous client free while marking any
+    /// `REQUIRE` entries stale so they stay unsatisfiable rather than widening access.
+    pub fn suspend_all(&mut self) {
+        for slot in &mut self.entries {
+            if let Some(p) = slot.as_mut() {
+                if p.action & SHARE_ACTION_REQUIRE != 0 {
+                    p.stale = true;
+                } else {
+                    *slot = None;
+                }
             }
         }
     }
@@ -1637,19 +1663,32 @@ impl ShareList {
                 *entry = core::hint::black_box(None);
             }
         }
-        let found = self
+        let idx = self
             .entries
-            .iter_mut()
-            .flatten()
-            .find(|entry| entry.same_key(policy));
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|entry| entry.same_key(policy)));
         if policy.action & SHARE_ACTION_REVOKE != 0 {
-            if let Some(entry) = found {
+            if let Some(i) = idx
+                && let Some(entry) = self.entries[i].as_mut()
+            {
                 entry.access_mask &= !policy.access_mask;
+                if entry.access_mask == 0 {
+                    self.entries[i] = None;
+                }
             }
             return status::OK;
         }
-        if let Some(entry) = found {
-            entry.access_mask |= policy.access_mask;
+        if let Some(i) = idx
+            && let Some(entry) = self.entries[i].as_mut()
+        {
+            if entry.stale {
+                // Reused handle explicitly updated for the new live client: clear `stale` and
+                // replace `access_mask` so rights from the closed client are not carried over.
+                entry.stale = false;
+                entry.access_mask = policy.access_mask;
+            } else {
+                entry.access_mask |= policy.access_mask;
+            }
             return status::OK;
         }
         match self.entries.iter_mut().find(|entry| entry.is_none()) {
@@ -1846,11 +1885,12 @@ pub(crate) mod tests {
         );
         assert_eq!(list.entries().count(), 1);
         assert_eq!(list.entries().next().unwrap().access_mask, 5);
+        let before = list;
         assert_eq!(
             list.set_inherited(own, &block(0, 1, 3, 0), |_| false),
             status::INVALID_OBJECT_HANDLE
         );
-        assert_eq!(list.entries().count(), 1);
+        assert_eq!(list, before);
         assert_eq!(
             list.set_inherited(own, &block(0, 1, 3, 1), |_| false),
             status::OK
@@ -1859,6 +1899,25 @@ pub(crate) mod tests {
             list.set_inherited(own, &block(own, 1, 8, 0), |_| true),
             status::INVALID_ARGUMENT
         );
+        let required = 0xc1d0_0001;
+        assert_eq!(
+            list.set_inherited(own, &block(required, 0x3, 3, 4 | 2), |h| h == required),
+            status::OK
+        );
+        list.remove_client(required);
+        assert!(list.entries().any(|e| e.target == required && e.stale));
+        // Reusing `required` with an explicit COMPOSE|REQUIRE update clears `stale` and
+        // replaces the stale access_mask instead of ORing old rights back in.
+        assert_eq!(
+            list.set_inherited(own, &block(required, 0x4, 3, 4 | 2), |h| h == required),
+            status::OK
+        );
+        let updated = list
+            .entries()
+            .find(|e| e.target == required && e.action & SHARE_ACTION_REQUIRE != 0)
+            .unwrap();
+        assert!(!updated.stale);
+        assert_eq!(updated.access_mask, 0x4);
     }
     #[test]
     fn p2p_get_caps_v2_matches_nv019707rm_and_stock_v100() {
