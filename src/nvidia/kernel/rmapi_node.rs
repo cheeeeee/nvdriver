@@ -2071,8 +2071,7 @@ pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32) {
         }
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr).gpu_nice.clear_gpu_scheduling(gpu_id);
-            (&mut *ptr).classes.remove_gpu(gpu_id);
+            (&mut *ptr).retire_gsp_gpu(gpu_id);
         }
     }
 }
@@ -7013,8 +7012,8 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
         // itself so a caller cannot bypass requester checks by naming modeset's own
         // `dev->h_client` and duplicated alias handle. Because the DRM import ABI
         // carries only numeric `(rm_client, rm_object)` handles with no `/dev/nvidiactl`
-        // file descriptor, authorization intentionally relies on `Server::may_dup_from`
-        // (same TGID, CAP_SYS_ADMIN, or explicit `NV_ESC_RM_SHARE`).
+        // file descriptor, authorization intentionally relies on `Server::may_caller_dup_from`
+        // (same TGID, CAP_SYS_ADMIN, or explicit non-destination `NV_ESC_RM_SHARE` / `0xd04`).
         #[cfg(not(nv_rs_edu_guest))]
         if escape == 0x34 && top.len() >= 0x1c {
             let h_client_src = nv_rs_core::le::idx::u32(top, 0x0c);
@@ -7033,9 +7032,11 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                     pinned: false,
                 };
                 if src_is_modeset
-                    || !(&*node)
-                        .server
-                        .may_dup_from(&user_caller, h_client_src, h_object_src)
+                    || !(&*node).server.may_caller_dup_from(
+                        &user_caller,
+                        h_client_src,
+                        h_object_src,
+                    )
                 {
                     nv_rs_core::le::idx::put_u32(
                         top,

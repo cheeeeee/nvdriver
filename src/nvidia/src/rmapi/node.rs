@@ -550,10 +550,30 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         match escape {
             0x2a => !(top.len() >= 12 && server::gsp_forwarder_keeps_host_side(word(top, 8))),
             0x34 => {
-                top.len() >= 20
-                    && self
-                        .server
-                        .may_dup_from(caller, word(top, 0), word(top, 12), word(top, 16))
+                if top.len() < 20 {
+                    return false;
+                }
+                let (dst_client, src_client, src_handle) =
+                    (word(top, 0), word(top, 12), word(top, 16));
+                let mut check_handle = src_handle;
+                if self.server.resource_meta(src_client, src_handle).is_none() {
+                    let mut cur = src_handle;
+                    for _ in 0..8 {
+                        let Some(entry) = self.classes.find(src_client, cur) else {
+                            break;
+                        };
+                        if entry.parent == 0 || entry.parent == src_client || entry.parent == cur {
+                            break;
+                        }
+                        cur = entry.parent;
+                        if self.server.resource_meta(src_client, cur).is_some() {
+                            check_handle = cur;
+                            break;
+                        }
+                    }
+                }
+                self.server
+                    .may_dup_from(caller, dst_client, src_client, check_handle)
             }
             _ => true,
         }
@@ -1449,18 +1469,111 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
+    /// Mirrors `(client, handle)` and any unmirrored `self.classes` ancestors into `self.server`
+    /// so `share_resource` covers forwarded GSP Device, Subdevice, and `BinaryApi` handles.
+    /// Returns the newly imported handles (top-down order) so callers can roll back only new
+    /// mirrors on failure.
+    fn mirror_classes_chain(
+        &mut self,
+        caller: &Caller,
+        client: u32,
+        handle: u32,
+    ) -> Result<([u32; 8], usize), NvStatus> {
+        let mut chain = [(0u32, 0u32, 0u32, 0u32); 8];
+        let mut chain_len = 0usize;
+        let mut cur = handle;
+        loop {
+            if cur == 0 || cur == client || self.server.resource_meta(client, cur).is_some() {
+                break;
+            }
+            if chain_len == chain.len()
+                || chain[..chain_len]
+                    .iter()
+                    .any(|&(seen, _, _, _)| seen == cur)
+            {
+                return Err(status::INVALID_OBJECT_PARENT);
+            }
+            let Some(entry) = self.classes.find(client, cur) else {
+                return Err(if chain_len == 0 {
+                    status::OBJECT_NOT_FOUND
+                } else {
+                    status::INVALID_OBJECT_PARENT
+                });
+            };
+            let (class, internal_class) = match entry.kind {
+                Kind::Device => (0x0080, 0xe0ac20),
+                Kind::Subdevice => (crate::rmapi::gpu::CLASS_SUBDEVICE, 0x4b01b3),
+                _ => (entry.instance, entry.instance),
+            };
+            let parent = if entry.parent == 0 {
+                client
+            } else {
+                entry.parent
+            };
+            chain[chain_len] = (cur, parent, class, internal_class);
+            chain_len += 1;
+            if parent == cur {
+                break;
+            }
+            cur = parent;
+        }
+        let mut imported = [0u32; 8];
+        let mut imported_len = 0usize;
+        for idx in (0..chain_len).rev() {
+            let (h, parent, class, internal_class) = chain[idx];
+            let mut obj_h = h;
+            if let Err(st) = self.server.import_policy_mirror(
+                caller,
+                client,
+                parent,
+                &mut obj_h,
+                class,
+                internal_class,
+            ) {
+                for &added in imported[..imported_len].iter().rev() {
+                    self.server.remove_resource(client, added);
+                }
+                return Err(st);
+            }
+            imported[imported_len] = h;
+            imported_len += 1;
+        }
+        Ok((imported, imported_len))
+    }
+
     /// `NV_ESC_RM_SHARE` (`_nv000663rm`, NVOS57_PARAMETERS): records/validates share policy.
     fn share_object(&mut self, caller: &Caller, top: &[u8]) -> NvStatus {
         let client = word(top, 0);
         let handle = word(top, 4);
+        if !self.server.client_owned_by(client, caller) {
+            return status::INVALID_CLIENT;
+        }
         // RS_SHARE_POLICY at offset +8: target (u32 @ +8), accessMask (u32 @ +12),
         // type (u16 @ +16), action (u8 @ +18; +19 is padding).
         let target = word(top, 8);
+        let access_mask = word(top, 12);
         let type_action = word(top, 16);
         let share_type = (type_action & 0xffff) as u16;
         let action = ((type_action >> 16) & 0xff) as u16;
-        self.server
-            .share_resource(caller, client, handle, target, share_type, action)
+        let (imported, imported_len) = match self.mirror_classes_chain(caller, client, handle) {
+            Ok(mirrored) => mirrored,
+            Err(st) => return st,
+        };
+        let st = self.server.share_resource(
+            caller,
+            client,
+            handle,
+            target,
+            access_mask,
+            share_type,
+            action,
+        );
+        if st != status::OK {
+            for &added in imported[..imported_len].iter().rev() {
+                self.server.remove_resource(client, added);
+            }
+        }
+        st
     }
 
     /// `NV_ESC_RM_MAP_MEMORY` (NVOS33 and a descriptor): `_nv000661rm`, then
@@ -5694,11 +5807,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// `on_gsp_legacy_object_alloc`) into `self.server` so `import_resource` and `RM_FREE`
     /// accept `device` as a valid parent.
     fn ensure_server_device(&mut self, caller: &Caller, client: u32, device: u32) -> NvStatus {
-        if self.server.resource_meta(client, device).is_none()
-            && self
-                .classes
-                .find(client, device)
-                .is_some_and(|e| e.kind == Kind::Device)
+        if self.server.resource_meta(client, device).is_some() {
+            self.server.clear_policy_only(client, device);
+            return status::OK;
+        }
+        if self
+            .classes
+            .find(client, device)
+            .is_some_and(|e| e.kind == Kind::Device)
         {
             let mut dev_h = device;
             if let Err(st) = self
@@ -5724,6 +5840,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// state through such a handle.
     fn ensure_server_host_target(&mut self, caller: &Caller, client: u32, object: u32) -> NvStatus {
         if self.server.resource_meta(client, object).is_some() {
+            self.server.clear_policy_only(client, object);
             return status::OK;
         }
         let Some(entry) = self.classes.find(client, object) else {
@@ -6956,6 +7073,40 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.detach_full_except(os, engine, gpu_id, |_, _| false)
     }
 
+    /// Retires GSP-RM session state for `gpu_id`, removing policy-only `Server` mirrors and
+    /// clearing retired explicit share policies on any kept host-owned records so reused
+    /// handles cannot inherit stale grants while ordinary client close / detach still runs
+    /// their real destructors.
+    pub fn retire_gsp_gpu(&mut self, gpu_id: u32) {
+        self.gpu_nice.clear_gpu_scheduling(gpu_id);
+        if gpu_id == 0 {
+            return;
+        }
+        loop {
+            let mut removed = false;
+            let server = &mut self.server;
+            self.classes.for_each_entry_on_gpu(gpu_id, |entry| {
+                if server.remove_policy_mirror_leaf(entry.client, entry.handle) {
+                    removed = true;
+                }
+            });
+            if !removed {
+                break;
+            }
+        }
+        {
+            let server = &mut self.server;
+            self.classes.for_each_entry_on_gpu(gpu_id, |entry| {
+                if !server.is_policy_mirror(entry.client, entry.handle) {
+                    server.clear_share_policy(entry.client, entry.handle);
+                }
+            });
+        }
+        let server = &self.server;
+        self.classes
+            .remove_gpu_except_handles(gpu_id, |c, h| server.is_policy_mirror(c, h));
+    }
+
     /// [`Self::detach_full`] skipping devices whose `(client, owner)` satisfies `should_skip_client`.
     pub fn detach_full_except<F: FnMut(u32, Option<u64>) -> bool>(
         &mut self,
@@ -6966,6 +7117,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     ) -> usize {
         self.gpu_nice.remove_gpu(gpu_id);
         let mut freed = 0;
+        let mut retain_classes = false;
         loop {
             let server = &self.server;
             let Some(device) = self
@@ -6974,6 +7126,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             else {
                 break;
             };
+            if self
+                .server
+                .resource_meta(device.client, device.handle)
+                .is_none()
+            {
+                // Forwarded GSP-RM devices live in `self.classes` without `self.server` entries.
+                let _ = self.classes.remove_entry(device.client, device.handle);
+                freed += 1;
+                continue;
+            }
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
@@ -6981,18 +7143,49 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 engine: &mut *engine,
                 nested: &mut [],
             };
-            if !self
+            let _ = self
                 .server
-                .free_object(device.client, device.handle, &mut bound)
+                .free_object(device.client, device.handle, &mut bound);
+            if self
+                .server
+                .resource_meta(device.client, device.handle)
+                .is_some()
             {
-                // Forwarded GSP-RM devices live in `self.classes` without `self.server` entries.
-                let _ = self.classes.remove_entry(device.client, device.handle);
+                retain_classes = true;
+                break;
             }
             freed += 1;
         }
-        let server = &self.server;
-        self.classes
-            .remove_gpu_except(gpu_id, |c| should_skip_client(c, server.client_owner(c)));
+        if !retain_classes {
+            while let Some(entry) = self.classes.entry_on_matching(gpu_id, |c, h| {
+                !should_skip_client(c, self.server.client_owner(c))
+                    && self.server.resource_meta(c, h).is_some()
+            }) {
+                let mut bound = Bound {
+                    classes: &mut self.classes,
+                    gpus: &mut self.gpus,
+                    os: &mut *os,
+                    engine: &mut *engine,
+                    nested: &mut [],
+                };
+                let _ = self
+                    .server
+                    .free_object(entry.client, entry.handle, &mut bound);
+                if self
+                    .server
+                    .resource_meta(entry.client, entry.handle)
+                    .is_some()
+                {
+                    retain_classes = true;
+                    break;
+                }
+            }
+        }
+        if !retain_classes {
+            let server = &self.server;
+            self.classes
+                .remove_gpu_except(gpu_id, |c| should_skip_client(c, server.client_owner(c)));
+        }
         self.classes.channels.recover_retired_channels_with_memory(
             engine,
             &mut self.classes.memory,
@@ -9730,5 +9923,177 @@ mod version_negotiation_tests {
         assert_eq!(node.classes.events.generation, gen_before_os_only + 1);
         assert!(find_os_record(&node, client_os_only, 99).is_none());
         assert!(find_os_record(&node, client_live, 88).is_some());
+    }
+
+    #[test]
+    fn gsp_device_only_in_classes_can_be_shared_with_client_compose() {
+        let mut node = ControlNode::<0, 0>::new();
+        let gpu = ga102_gpu();
+        let gpu_id = gpu.card.gpu_id;
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let src_owner = 0x4010u64;
+        let dst_owner = 0x5010u64;
+        let src_client = 0xc1d0_0050u32;
+        let dst_client = 0xc1d0_0051u32;
+        let dev = 0x0080_0050u32;
+        let sub = 0x2080_0050u32;
+        alloc_root(&mut node, src_owner, src_client);
+        alloc_root(&mut node, dst_owner, dst_client);
+
+        let insert_class_entry = |node: &mut ControlNode<0, 0>, handle, parent, kind| {
+            node.classes
+                .insert_entry(crate::rmapi::gpu::Entry {
+                    client: src_client,
+                    handle,
+                    parent,
+                    kind,
+                    gpu_id,
+                    instance: 0,
+                    cache_instance: None,
+                    watchdog: Default::default(),
+                    resource_locks: [0; 3],
+                    va_mode: 0,
+                    va_plain: false,
+                    default_va_geometry: false,
+                    dma_offset: 0,
+                    dma_limit: 0,
+                    default_pdb: None,
+                    default_space_id: 0,
+                    ctxdma_flags: 0,
+                    ctxdma_offset: 0,
+                    ctxdma_limit: 0,
+                    is_notifier: false,
+                })
+                .unwrap();
+        };
+        insert_class_entry(&mut node, dev, src_client, Kind::Device);
+        insert_class_entry(&mut node, sub, dev, Kind::Subdevice);
+        assert!(node.server.resource_meta(src_client, dev).is_none());
+        assert!(node.server.resource_meta(src_client, sub).is_none());
+
+        let src_caller = Caller {
+            owner: src_owner,
+            pid: 50,
+            admin: false,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let dst_caller = Caller {
+            owner: dst_owner,
+            pid: 51,
+            admin: false,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let share = |target: u32, mask: u32, share_type: u16, action: u16, handle: u32| {
+            let mut top = [0u8; 24];
+            set_word(&mut top, 0, src_client);
+            set_word(&mut top, 4, handle);
+            set_word(&mut top, 8, target);
+            set_word(&mut top, 12, mask);
+            set_word(
+                &mut top,
+                16,
+                u32::from(share_type) | (u32::from(action) << 16),
+            );
+            top
+        };
+
+        // Unknown handle still returns OBJECT_NOT_FOUND.
+        assert_eq!(
+            node.share_object(&src_caller, &share(dst_client, 1, 3, 4, 0x0080_9999)),
+            status::OBJECT_NOT_FOUND
+        );
+        // Failed SHARE must roll back any temporary mirrors created for the request.
+        assert_eq!(
+            node.share_object(&src_caller, &share(dst_client, 1, 1, 8, sub)),
+            status::INVALID_ARGUMENT
+        );
+        assert!(node.server.resource_meta(src_client, dev).is_none());
+        assert!(node.server.resource_meta(src_client, sub).is_none());
+
+        // Device recorded only in `classes` is mirrored on share and allows COMPOSE CLIENT.
+        assert_eq!(
+            node.share_object(&src_caller, &share(dst_client, 1, 3, 4, dev)),
+            status::OK
+        );
+        assert!(node.server.resource_meta(src_client, dev).is_some());
+
+        // Failed SHARE on `sub` rolls back only `sub` and preserves pre-existing `dev`.
+        assert_eq!(
+            node.share_object(&src_caller, &share(dst_client, 1, 1, 8, sub)),
+            status::INVALID_ARGUMENT
+        );
+        assert!(node.server.resource_meta(src_client, dev).is_some());
+        assert!(node.server.resource_meta(src_client, sub).is_none());
+
+        // Live GSP dup handle (`Kind::BinaryApi`, `instance == 0`) is shareable via CLIENT COMPOSE.
+        let gsp_dup = 0x5c00_0050u32;
+        insert_class_entry(&mut node, gsp_dup, dev, Kind::BinaryApi);
+        assert_eq!(
+            node.share_object(&src_caller, &share(dst_client, 1, 3, 4, gsp_dup)),
+            status::OK
+        );
+        assert!(node.server.resource_meta(src_client, gsp_dup).is_some());
+
+        let dup = |src_handle: u32| {
+            let mut top = [0u8; 28];
+            set_word(&mut top, 0, dst_client);
+            set_word(&mut top, 4, dst_client);
+            set_word(&mut top, 12, src_client);
+            set_word(&mut top, 16, src_handle);
+            top
+        };
+        assert!(node.gsp_forward_allowed(&dst_caller, 0x34, &dup(dev)));
+        // Unmirrored child subdevice in `classes` inherits the shared Device's policy.
+        assert!(node.gsp_forward_allowed(&dst_caller, 0x34, &dup(sub)));
+        assert!(node.gsp_forward_allowed(&dst_caller, 0x34, &dup(gsp_dup)));
+
+        // GSP session retirement clears policy-only Server mirrors along with `classes`, so reusing
+        // the same handle for a fresh object under the surviving client cannot inherit stale policy.
+        node.retire_gsp_gpu(gpu_id);
+        assert!(node.server.resource_meta(src_client, dev).is_none());
+        assert!(node.server.resource_meta(src_client, gsp_dup).is_none());
+        insert_class_entry(&mut node, dev, src_client, Kind::Device);
+        insert_class_entry(&mut node, sub, dev, Kind::Subdevice);
+        insert_class_entry(&mut node, gsp_dup, dev, Kind::BinaryApi);
+        assert!(!node.gsp_forward_allowed(&dst_caller, 0x34, &dup(dev)));
+        assert!(!node.gsp_forward_allowed(&dst_caller, 0x34, &dup(sub)));
+        assert!(!node.gsp_forward_allowed(&dst_caller, 0x34, &dup(gsp_dup)));
+
+        // Host-backed UserPages registered under a shared GSP device must keep its Server records
+        // across `retire_gsp_gpu` so later `close_full` runs `Bound::destruct` and releases pages.
+        assert_eq!(
+            node.share_object(&src_caller, &share(dst_client, 1, 3, 4, dev)),
+            status::OK
+        );
+        let user_pages = 0x7000_0050u32;
+        assert_eq!(
+            node.register_external_user_pages(
+                src_client,
+                dev,
+                user_pages,
+                gpu_id,
+                0xdead_0050,
+                0x1000,
+            ),
+            status::OK
+        );
+        node.retire_gsp_gpu(gpu_id);
+        assert!(node.server.resource_meta(src_client, dev).is_some());
+        assert!(node.server.resource_meta(src_client, user_pages).is_some());
+        assert!(node.classes.memory.find(src_client, user_pages).is_some());
+
+        // Reusing the promoted `dev` handle in a fresh GSP session before `close_full` must not
+        // inherit the retired predecessor's explicit share grant.
+        insert_class_entry(&mut node, dev, src_client, Kind::Device);
+        assert!(!node.gsp_forward_allowed(&dst_caller, 0x34, &dup(dev)));
+
+        let mut os = TrackOs::default();
+        let mut eng = NoEngine;
+        assert_eq!(node.close_full(&mut os, &mut eng, src_owner), 1);
+        assert!(node.classes.memory.find(src_client, user_pages).is_none());
+        assert_eq!(&os.unlocked[..os.unlocked_len], &[0xdead_0050]);
     }
 }
