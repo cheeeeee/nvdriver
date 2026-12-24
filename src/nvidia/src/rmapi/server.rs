@@ -1088,6 +1088,30 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         right: u32,
         same_device: bool,
     ) -> bool {
+        let src_handle = src_slot
+            .and_then(|slot| self.resources[slot].as_ref())
+            .map_or(0, |r| r.handle);
+        self.may_share_from_handle(
+            caller,
+            src_client,
+            dst_client,
+            src_slot,
+            src_handle,
+            right,
+            same_device,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn may_share_from_handle(
+        &self,
+        caller: &Caller,
+        src_client: u32,
+        dst_client: Option<u32>,
+        src_slot: Option<usize>,
+        src_handle: u32,
+        right: u32,
+        same_device: bool,
+    ) -> bool {
         let src_pid = self.client_pid(src_client).unwrap_or(0);
         let same_process = caller.pid != 0 && src_pid == caller.pid;
         // RS_SHARE_TYPE_CLIENT matches the client the object goes to (`resShareCallback_IMPL`); 0 names none
@@ -1099,11 +1123,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let dup = right == client::ACCESS_DUP_OBJECT;
         let source = self.share_source(src_slot);
         let suspended = self.is_client_share_suspended(src_client)
-            || src_slot.is_some_and(|slot| {
-                self.resources[slot]
-                    .as_ref()
-                    .is_some_and(|r| self.is_share_chain_suspended(src_client, r.handle))
-            });
+            || (src_handle != 0 && self.is_share_chain_suspended(src_client, src_handle));
         // otherwise only the object's active list decides (`_rsAccessGetSharedRights`): one list, so a plain share on
         // the object replaces what its client shares, and a COMPOSE on it keeps the client's REQUIRE policies it copied
         self.client_owned_by(src_client, caller)
@@ -1314,11 +1334,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }) {
             return false;
         }
-        self.may_share_from(
+        self.may_share_from_handle(
             caller,
             src_client,
             Some(dst_client),
             src_slot,
+            src_handle,
             client::ACCESS_DUP_OBJECT,
             same_device,
         )
@@ -1671,10 +1692,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.suspend_client_share_policies_inner(client, false);
     }
 
-    /// Removes `(client, handle)` from the ambiguous-free suspension list (or inline
-    /// overflow slots) once free or reallocation confirms the object. Never clears
-    /// root-client `share_suspended`.
-    pub fn clear_share_suspended(&mut self, client: u32, handle: u32) {
+    fn clear_share_suspended_entry(&mut self, client: u32, handle: u32) {
         let mut i = 0;
         while i < self.suspended_handles.len() {
             let (c, h) = self.suspended_handles[i];
@@ -1697,6 +1715,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 }
             }
         }
+    }
+
+    /// Removes `(client, handle)` from the ambiguous-free suspension list (or inline
+    /// overflow slots) once free or reallocation confirms the object. Never clears
+    /// root-client `share_suspended`.
+    pub fn clear_share_suspended(&mut self, client: u32, handle: u32) {
+        self.clear_share_suspended_entry(client, handle);
         self.retry_pending_policy_resets(client);
     }
 
@@ -2230,6 +2255,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             self.remove_share_policies(slot, |_| true);
         }
         self.res_index.remove(res.client, res.handle, slot);
+        self.clear_share_suspended_entry(res.client, res.handle);
         self.dec_parent_children(res.client, res.parent);
         if res.parent != 0 && res.parent != res.client {
             let pending = self

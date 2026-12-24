@@ -3761,3 +3761,73 @@ fn ambiguous_gsp_free_suspends_share_policies_and_confirmed_realloc_resets_clean
     assert!(server.free_client_by_handle(root, &mut objects));
     assert!(!server.is_client_share_suspended(root));
 }
+
+#[test]
+fn suspension_blocks_unmirrored_handles_and_subtree_free_clears_descendants() {
+    let (mut server, mut objects, owner, root, b, _c, stranger) = share_fixture();
+    let admin = Caller {
+        admin: true,
+        ..stranger
+    };
+    let pid_owner = Caller {
+        owner: 11,
+        pid: 42,
+        ..CALLER
+    };
+    let pid_root = subdevice_tree(&mut server, &mut objects, &pid_owner);
+    let same_proc = Caller {
+        owner: 12,
+        pid: 42,
+        ..CALLER
+    };
+    // Inherited ALL grant on source client.
+    assert_eq!(
+        server.share_resource(&owner, root, root, 0, 1, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+
+    // An unmirrored (class-only) handle suspended by an ambiguous free must be denied
+    // to non-owner cross-process callers even though src_slot is None, while owner,
+    // admin, and same-process exceptions stay intact.
+    let legacy_only = 0x5c00_1234u32;
+    assert!(server.reserve_share_suspended(2));
+    server.suspend_share_policy_subtree(root, legacy_only);
+    server.suspend_share_policy_subtree(pid_root, legacy_only);
+    assert!(!server.may_dup_from(&stranger, b, root, legacy_only));
+    assert!(server.may_dup_from(&owner, root, root, legacy_only));
+    assert!(server.may_dup_from(&admin, b, root, legacy_only));
+    assert!(server.may_dup_from(&same_proc, b, pid_root, legacy_only));
+    server.clear_share_suspended(root, legacy_only);
+    assert!(server.may_dup_from(&stranger, b, root, legacy_only));
+
+    // A confirmed parent free clears suspension records for native descendants removed
+    // with it, while keeping suspension on handles outside the freed subtree.
+    let size = resources::parameter_size(0x2, true).unwrap() as usize;
+    let mut params = std::vec![0u8; size];
+    assert_eq!(
+        alloc_as(
+            &mut server,
+            &mut objects,
+            &owner,
+            (root, 0x101, 0x200, 0x2),
+            &mut params
+        )
+        .0,
+        status::OK
+    );
+    let sibling = 0x5c00_5678u32;
+    assert!(server.reserve_share_suspended(2));
+    server.suspend_share_policy_subtree(root, 0x200);
+    server.suspend_share_policy_subtree(root, sibling);
+    assert!(!server.may_dup_from(&stranger, b, root, 0x200));
+    assert!(!server.may_dup_from(&stranger, b, root, sibling));
+    assert!(server.free_object(root, 0x101, &mut objects));
+    assert!(!server.is_share_suspended(root, 0x200));
+    assert!(server.is_share_suspended(root, sibling));
+    // Reusing 0x200 after the parent free does not inherit the stale suspension.
+    let mut reused_h = 0x200u32;
+    server
+        .import_resource(&owner, root, 0x100, &mut reused_h, 0x2, 0x2, false)
+        .unwrap();
+    assert!(server.may_dup_from(&stranger, b, root, 0x200));
+}
