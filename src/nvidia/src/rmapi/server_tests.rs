@@ -3934,4 +3934,47 @@ fn unmirrored_child_under_suspended_ancestor_and_compose_preserves_require() {
     );
     assert!(server.may_dup_from(&stranger, b, root, 0x101));
     assert!(!server.may_dup_from(&stranger, c, root, 0x101));
+
+    // After a parent change clears the prior list, COMPOSE is refused rather than broadening
+    // access over an empty list; an explicit non-COMPOSE replacement succeeds.
+    server.reset_confirmed_share_policy(root, root, 0x101);
+    assert_eq!(
+        server.share_resource(
+            &owner,
+            root,
+            0x101,
+            0,
+            1,
+            crate::rmapi::client::SHARE_ACTION_COMPOSE as u16,
+            ACCESS_DUP_OBJECT
+        ),
+        status::INSUFFICIENT_RESOURCES
+    );
+    // For a diverged slot (Server parent 0x100, confirmed firmware parent `new_parent`),
+    // is_share_chain_suspended_with follows the confirmed parent and detects suspension on it.
+    let new_parent = 0x0080_0066u32;
+    let fw_child = 0x2080_0066u32;
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree(root, new_parent);
+    assert!(
+        server.is_share_chain_suspended_with(root, fw_child, |cl, h| {
+            if cl == root && h == fw_child {
+                Some(0x101)
+            } else if cl == root && h == 0x101 {
+                Some(new_parent)
+            } else {
+                None
+            }
+        })
+    );
+    // And if firmware parent is unknown for the diverged slot, stay fail-closed.
+    assert!(
+        server.is_share_chain_suspended_with(root, fw_child, |cl, h| {
+            (cl == root && h == fw_child).then_some(0x101)
+        })
+    );
+    assert_eq!(
+        server.share_resource(&owner, root, 0x101, b, 3, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
 }

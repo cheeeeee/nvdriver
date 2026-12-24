@@ -2943,7 +2943,7 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
         } else {
             (0, None)
         };
-        classes.insert_entry(nv_rs_core::rmapi::gpu::Entry {
+        let inserted = classes.insert_entry(nv_rs_core::rmapi::gpu::Entry {
             client,
             handle: object,
             parent,
@@ -2965,8 +2965,28 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
             ctxdma_limit: 0,
             ctxdma_memory_id: 0,
             is_notifier: false,
-        })?;
+        });
+        if let Err(err) = inserted {
+            if node.server.is_share_chain_suspended_with(
+                client,
+                parent,
+                |c, h| node.classes.find(c, h).map(|e| e.parent),
+            ) {
+                node.server.suspend_share_policy_subtree(client, object);
+            }
+            return Err(err);
+        }
         Ok(true)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn has_gsp_class_entry_room(client: u32, object: u32) -> bool {
+    unsafe {
+        let Some(node) = RMAPI_NODE_PTR.as_ref() else {
+            return true;
+        };
+        node.classes.find(client, object).is_some() || node.classes.has_entry_room()
     }
 }
 

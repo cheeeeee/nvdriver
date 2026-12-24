@@ -4316,7 +4316,9 @@ pub fn forward_escape(
                     .unwrap_or_else(|e| e)
             } else {
                 #[cfg(not(nv_rs_edu_guest))]
-                if !ws.legacy_objects.has_slot_for(client, object) {
+                if !ws.legacy_objects.has_slot_for(client, object)
+                    || !unsafe { crate::rmapi_node::has_gsp_class_entry_room(client, object) }
+                {
                     let st = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;
                     idx::put_u32(top, status_off, st.0);
                     return Some(st);
@@ -4530,6 +4532,9 @@ pub fn forward_escape(
             if !ws
                 .legacy_objects
                 .has_slot_for(payload.client, payload.object)
+                || !unsafe {
+                    crate::rmapi_node::has_gsp_class_entry_room(payload.client, payload.object)
+                }
             {
                 let st = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;
                 idx::put_u32(top, 24, st.0);

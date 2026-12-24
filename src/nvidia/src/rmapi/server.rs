@@ -391,6 +391,10 @@ struct Resource {
     /// A confirmed GSP-RM reallocation moved this handle to a different parent than `self.parent`;
     /// keep automatic parent-policy inheritance disabled for the remainder of this retained slot.
     policy_parent_diverged: bool,
+    /// Copying inherited `REQUIRE` entries failed on suspend (or a parent change cleared the
+    /// prior list), so `COMPOSE` is refused until an explicit replacement share succeeds or a
+    /// same-parent reallocation resets the slot.
+    policy_list_incomplete: bool,
     /// Number of live direct child resources (`parent == self.handle`), used to skip
     /// scanning the resource slab in `update_pending` for leaf objects.
     child_count: u32,
@@ -417,6 +421,7 @@ impl Resource {
             share_modified: false,
             pending_policy_reset: false,
             policy_parent_diverged: false,
+            policy_list_incomplete: false,
             child_count: 0,
         }
     }
@@ -1536,6 +1541,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             share_modified: false,
             pending_policy_reset: false,
             policy_parent_diverged: false,
+            policy_list_incomplete: false,
             child_count: 0,
         };
         self.insert_resource_at(slot, dup);
@@ -1669,7 +1675,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.is_share_chain_suspended_with(client, handle, |_, _| None)
     }
 
-    fn is_share_chain_suspended_with(
+    pub fn is_share_chain_suspended_with(
         &self,
         client: u32,
         handle: u32,
@@ -1686,10 +1692,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             if self.is_share_suspended(client, cur) {
                 return true;
             }
-            let parent = self
-                .resource_slot(client, cur)
-                .and_then(|slot| self.resources[slot].as_ref().map(|r| r.parent))
-                .or_else(|| parent_of(client, cur));
+            let server_parent = self.resource_slot(client, cur).and_then(|slot| {
+                self.resources[slot]
+                    .as_ref()
+                    .map(|r| (r.parent, r.policy_parent_diverged))
+            });
+            let parent = match server_parent {
+                Some((_, true)) => match parent_of(client, cur) {
+                    Some(p) => Some(p),
+                    None => return true,
+                },
+                Some((p, false)) => Some(p),
+                None => parent_of(client, cur),
+            };
             let Some(parent) = parent else {
                 break;
             };
@@ -1810,6 +1825,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     req_len += 1;
                 }
             });
+            let mut copy_failed = false;
             if req_len > 0 {
                 if self.share_policies.reserve_extra(req_len) {
                     match active {
@@ -1849,11 +1865,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                             }
                         }
                     }
-                } else if let Some(cs) = self.client_slot(client) {
-                    if let Some(entry) = self.clients[cs].as_mut() {
-                        entry.share_overflow_suspended = true;
-                    }
+                } else {
+                    copy_failed = true;
                 }
+            }
+            if let Some(res) = self.resources[slot].as_mut() {
+                res.policy_list_incomplete |= copy_failed;
             }
         }
         if let Some(res) = self.resources[slot].as_mut() {
@@ -1989,6 +2006,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 res.share_modified = true;
                 res.pending_policy_reset = false;
                 res.policy_parent_diverged = true;
+                res.policy_list_incomplete = true;
             }
             return;
         }
@@ -2015,6 +2033,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if let Some(res) = self.resources[slot].as_mut() {
             res.share_modified = false;
             res.pending_policy_reset = false;
+            res.policy_list_incomplete = false;
         }
     }
 
@@ -2043,6 +2062,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.remove_share_policies(slot, |_| true);
         if let Some(res) = self.resources[slot].as_mut() {
             res.share_modified = false;
+            res.policy_list_incomplete = false;
         }
     }
 
@@ -2118,7 +2138,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     fn share_on_resource(&mut self, client: u32, slot: usize, policy: &SharePolicy) -> NvStatus {
         let revoke = policy.action & client::SHARE_ACTION_REVOKE != 0;
         let compose = policy.action & client::SHARE_ACTION_COMPOSE != 0;
-        let modified = self.resources[slot].is_some_and(|r| r.share_modified);
+        let (modified, incomplete) = self.resources[slot].as_ref().map_or((false, false), |r| {
+            (r.share_modified, r.policy_list_incomplete)
+        });
+        if compose && incomplete {
+            return status::INSUFFICIENT_RESOURCES;
+        }
         // the list the policy applies to: none for a plain share (it starts the list over), else the resource's own
         // once modified, or the active list its first change copies
         let base = compose.then(|| {
@@ -2164,6 +2189,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         if let Some(res) = self.resources[slot].as_mut() {
             res.pending_policy_reset = false;
+            if !compose {
+                res.policy_list_incomplete = false;
+            }
         }
         if !compose {
             self.remove_share_policies(slot, |_| true);
@@ -3990,6 +4018,7 @@ mod dependant_order_tests {
                 share_modified: false,
                 pending_policy_reset: false,
                 policy_parent_diverged: false,
+                policy_list_incomplete: false,
                 child_count: 0,
             };
             if i % 17 == 0 {
