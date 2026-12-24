@@ -1884,17 +1884,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let type_action = word(top, 16);
         let share_type = (type_action & 0xffff) as u16;
         let action = ((type_action >> 16) & 0xff) as u16;
-        if handle != 0
-            && handle != client
-            && self.server.resource_meta(client, handle).is_none()
-            && let Some(entry) = self.classes.find(client, handle)
-        {
-            let st = Server::<1, 1>::validate_share_args(target, share_type, action);
-            if st != status::OK {
-                return st;
-            }
-            if entry.kind == Kind::BinaryApi && entry.instance == 0 && matches!(share_type, 5 | 6) {
-                return status::NOT_SUPPORTED;
+        if handle != 0 && handle != client {
+            let has_server = self.server.resource_meta(client, handle).is_some();
+            let class_entry = self.classes.find(client, handle);
+            if has_server || class_entry.is_some() {
+                let st = Server::<1, 1>::validate_share_args(target, share_type, action);
+                if st != status::OK {
+                    return st;
+                }
+                if class_entry.is_some_and(|e| e.kind == Kind::BinaryApi && e.instance == 0)
+                    && matches!(share_type, 5 | 6)
+                {
+                    return status::NOT_SUPPORTED;
+                }
+                if Server::<1, 1>::needs_client_target(share_type, action)
+                    && !self.server.client_exists(target)
+                {
+                    return status::INVALID_OBJECT_HANDLE;
+                }
             }
         }
         let (imported, imported_len) = match self.mirror_classes_chain(caller, client, handle) {
@@ -6513,12 +6520,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             gpu_access: u32::MAX,
             pinned: false,
         };
-        let st = self.ensure_server_device(&caller, client, device);
+        let st = self.ensure_server_device_mode(&caller, client, device, false);
         if st != status::OK {
             return st;
         }
         let mut h = handle;
-        if let Err(st) = self.server.import_resource(
+        if let Err(st) = self.server.import_resource_deferred_promote(
             &caller,
             client,
             device,
@@ -6578,6 +6585,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             self.server.remove_resource(client, h);
             return status::INSUFFICIENT_RESOURCES;
         }
+        self.server.clear_policy_only(client, device);
         status::OK
     }
 
@@ -11265,7 +11273,8 @@ mod version_negotiation_tests {
             false
         ));
 
-        // Class-only object with unknown class (0) refuses GPU-scoped share types.
+        // Class-only object with unknown class (0) refuses GPU-scoped share types both
+        // before and after an ALL share creates a policy mirror (preserving the ALL policy).
         let unknown_cls = 0x5c00_0078u32;
         insert_test_class_entry(
             &mut node,
@@ -11287,6 +11296,26 @@ mod version_negotiation_tests {
             );
             assert_eq!(node.share_object(&src_caller, &req), status::NOT_SUPPORTED);
         }
+        let unknown_all = share_req(src_client, unknown_cls, 0, client::ACCESS_DUP_OBJECT, 1, 0);
+        assert_eq!(node.share_object(&src_caller, &unknown_all), status::OK);
+        for gpu_type in [5u16, 6u16] {
+            let req = share_req(
+                src_client,
+                unknown_cls,
+                0,
+                client::ACCESS_DUP_OBJECT,
+                gpu_type,
+                0,
+            );
+            assert_eq!(node.share_object(&src_caller, &req), status::NOT_SUPPORTED);
+        }
+        assert!(node.may_dup_source_device(
+            &other_caller,
+            Some(other_client),
+            src_client,
+            unknown_cls,
+            false
+        ));
 
         // Failed native dup_object under a policy-only destination device leaves it policy-only.
         let mut src_mem_h = 0x0080_007au32;
@@ -11499,6 +11528,18 @@ mod version_negotiation_tests {
         assert_eq!(
             node.share_object(&src_caller, &zero_client),
             status::INVALID_ARGUMENT
+        );
+        let missing_client = share_req(
+            src_client,
+            dev,
+            0xc1d0_9999,
+            client::ACCESS_DUP_OBJECT,
+            3,
+            0,
+        );
+        assert_eq!(
+            node.share_object(&src_caller, &missing_client),
+            status::INVALID_OBJECT_HANDLE
         );
     }
 }

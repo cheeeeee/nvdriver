@@ -1755,7 +1755,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
     }
 
-    fn needs_client_target(share_type: u16, action: u16) -> bool {
+    pub(crate) fn needs_client_target(share_type: u16, action: u16) -> bool {
         share_type == client::SHARE_TYPE_CLIENT
             && action & u16::from(client::SHARE_ACTION_REVOKE) == 0
     }
