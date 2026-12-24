@@ -1103,6 +1103,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             src_handle,
             right,
             same_device,
+            |_, _| None,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -1115,6 +1116,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         src_handle: u32,
         right: u32,
         same_device: bool,
+        parent_of: impl Fn(u32, u32) -> Option<u32>,
     ) -> bool {
         let src_pid = self.client_pid(src_client).unwrap_or(0);
         let same_process = caller.pid != 0 && src_pid == caller.pid;
@@ -1127,7 +1129,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let dup = right == client::ACCESS_DUP_OBJECT;
         let source = self.share_source(src_slot);
         let suspended = self.is_client_share_suspended(src_client)
-            || (src_handle != 0 && self.is_share_chain_suspended(src_client, src_handle));
+            || (src_handle != 0
+                && self.is_share_chain_suspended_with(src_client, src_handle, parent_of));
         // otherwise only the object's active list decides (`_rsAccessGetSharedRights`): one list, so a plain share on
         // the object replaces what its client shares, and a COMPOSE on it keeps the client's REQUIRE policies it copied
         self.client_owned_by(src_client, caller)
@@ -1328,6 +1331,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         src_handle: u32,
         same_device: bool,
     ) -> bool {
+        self.may_dup_from_device_with_parent(
+            caller,
+            dst_client,
+            src_client,
+            src_handle,
+            same_device,
+            |_, _| None,
+        )
+    }
+    /// [`Self::may_dup_from_device`] resolving ancestor links via `parent_of` when a handle has
+    /// no `Server` mirror (e.g. a class-only GSP-RM child allocated under a suspended parent).
+    pub fn may_dup_from_device_with_parent(
+        &self,
+        caller: &Caller,
+        dst_client: u32,
+        src_client: u32,
+        src_handle: u32,
+        same_device: bool,
+        parent_of: impl Fn(u32, u32) -> Option<u32>,
+    ) -> bool {
         let src_slot = self
             .resource_slot(src_client, src_handle)
             .filter(|slot| self.resources[*slot].is_some());
@@ -1346,6 +1369,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             src_handle,
             client::ACCESS_DUP_OBJECT,
             same_device,
+            parent_of,
         )
     }
     /// Parent and class of a live object; the client's root object has parent 0.
@@ -1642,6 +1666,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
 
     fn is_share_chain_suspended(&self, client: u32, handle: u32) -> bool {
+        self.is_share_chain_suspended_with(client, handle, |_, _| None)
+    }
+
+    fn is_share_chain_suspended_with(
+        &self,
+        client: u32,
+        handle: u32,
+        parent_of: impl Fn(u32, u32) -> Option<u32>,
+    ) -> bool {
         if self.is_client_share_suspended(client) {
             return true;
         }
@@ -1653,10 +1686,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             if self.is_share_suspended(client, cur) {
                 return true;
             }
-            let Some(slot) = self.resource_slot(client, cur) else {
-                break;
-            };
-            let Some(parent) = self.resources[slot].as_ref().map(|r| r.parent) else {
+            let parent = self
+                .resource_slot(client, cur)
+                .and_then(|slot| self.resources[slot].as_ref().map(|r| r.parent))
+                .or_else(|| parent_of(client, cur));
+            let Some(parent) = parent else {
                 break;
             };
             if parent == cur {
@@ -1743,6 +1777,96 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
     }
 
+    /// Suspends the share list of a single resource while preserving `REQUIRE` entries as
+    /// retired (unsatisfiable) so a later `COMPOSE` grant cannot drop existing restrictions.
+    /// When the resource was still inheriting (`!share_modified`), copies `REQUIRE` entries
+    /// from its active list first; falls back to client-wide overflow suspension on OOM.
+    #[inline(never)]
+    fn suspend_resource_policies(&mut self, client: u32, slot: usize) {
+        let Some(was_modified) = self.resources[slot].as_ref().map(|r| r.share_modified) else {
+            return;
+        };
+        if was_modified {
+            for idx in 0..self.share_policies.len() {
+                let action_and_mask = self.share_policies[idx]
+                    .as_ref()
+                    .filter(|e| e.slot == slot)
+                    .map(|e| (e.policy.action, e.policy.access_mask));
+                if let Some((action, mask)) = action_and_mask {
+                    if action & client::SHARE_ACTION_REQUIRE != 0 {
+                        if let Some(entry) = self.share_policies[idx].as_mut() {
+                            entry.policy.retired = mask;
+                        }
+                    } else {
+                        self.share_policies.clear_slot(idx);
+                    }
+                }
+            }
+        } else {
+            let active = self.active_share_list(Some(slot));
+            let mut req_len = 0usize;
+            self.for_each_share_policy(client, active, |p| {
+                if p.action & client::SHARE_ACTION_REQUIRE != 0 {
+                    req_len += 1;
+                }
+            });
+            if req_len > 0 {
+                if self.share_policies.reserve_extra(req_len) {
+                    match active {
+                        ActiveShareList::Resource(src_slot) => {
+                            let old_len = self.share_policies.len();
+                            for idx in 0..old_len {
+                                let req = self.share_policies[idx]
+                                    .as_ref()
+                                    .filter(|e| {
+                                        e.slot == src_slot
+                                            && e.policy.action & client::SHARE_ACTION_REQUIRE != 0
+                                    })
+                                    .map(|e| e.policy);
+                                if let Some(mut retired) = req {
+                                    retired.retired = retired.access_mask;
+                                    let _ = self.share_policies.insert(SharePolicyEntry {
+                                        slot,
+                                        policy: retired,
+                                    });
+                                }
+                            }
+                        }
+                        ActiveShareList::Client => {
+                            if let Some(cs) = self.client_slot(client) {
+                                if let Some(entry) = self.clients[cs].as_ref() {
+                                    for p in entry.share.active() {
+                                        if p.action & client::SHARE_ACTION_REQUIRE != 0 {
+                                            let mut retired = p;
+                                            retired.retired = p.access_mask;
+                                            let _ = self.share_policies.insert(SharePolicyEntry {
+                                                slot,
+                                                policy: retired,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(cs) = self.client_slot(client) {
+                    if let Some(entry) = self.clients[cs].as_mut() {
+                        entry.share_overflow_suspended = true;
+                    }
+                }
+            }
+        }
+        if let Some(res) = self.resources[slot].as_mut() {
+            res.share_modified = true;
+            res.pending_policy_reset = false;
+        }
+    }
+
+    fn has_live_share_policies(&self, slot: usize) -> bool {
+        self.resource_share_policies(slot)
+            .any(|p| p.action & client::SHARE_ACTION_REQUIRE == 0 || p.retired != p.access_mask)
+    }
+
     /// Suspends share authorization for `(client, handle)` and any descendant resources
     /// after an ambiguous GSP object free so stale grants and inherited `0xd04` policies
     /// cannot authorize sharing until confirmed free or reallocation.
@@ -1751,26 +1875,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.resource_slot(client, handle) else {
             return;
         };
-        let Some((root_modified, child_count)) = self.resources[slot]
-            .as_ref()
-            .map(|r| (r.share_modified, r.child_count))
-        else {
+        let Some(child_count) = self.resources[slot].as_ref().map(|r| r.child_count) else {
             return;
         };
-        if let Some(res) = self.resources[slot].as_mut() {
-            res.share_modified = true;
-            res.pending_policy_reset = false;
-        }
-        if root_modified {
-            self.remove_share_policies(slot, |_| true);
-        }
+        self.suspend_resource_policies(client, slot);
         if child_count == 0 {
             return;
         }
         for idx in 0..self.resources.len() {
-            let Some((r_client, r_handle, r_parent, was_modified)) = self.resources[idx]
+            let Some((r_client, r_handle, r_parent)) = self.resources[idx]
                 .as_ref()
-                .map(|r| (r.client, r.handle, r.parent, r.share_modified))
+                .map(|r| (r.client, r.handle, r.parent))
             else {
                 continue;
             };
@@ -1799,13 +1914,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 cur = next;
             }
             if is_descendant {
-                if let Some(entry) = self.resources[idx].as_mut() {
-                    entry.share_modified = true;
-                    entry.pending_policy_reset = false;
-                }
-                if was_modified {
-                    self.remove_share_policies(idx, |_| true);
-                }
+                self.suspend_resource_policies(client, idx);
             }
         }
     }
@@ -1817,6 +1926,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
 
     fn suspend_client_share_policies_inner(&mut self, client: u32, root_free: bool) {
+        // Suspend resources before retiring client ShareList grants so unmodified resources
+        // still copy any inherited REQUIRE restrictions as retired entries.
+        for idx in 0..self.resources.len() {
+            if self.resources[idx]
+                .as_ref()
+                .is_some_and(|r| r.client == client)
+            {
+                self.suspend_resource_policies(client, idx);
+            }
+        }
         if let Some(slot) = self.client_slot(client) {
             if let Some(entry) = self.clients[slot].as_mut() {
                 entry.share.suspend_all();
@@ -1825,22 +1944,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 } else {
                     entry.share_overflow_suspended = true;
                 }
-            }
-        }
-        for idx in 0..self.resources.len() {
-            let Some(was_modified) = self.resources[idx]
-                .as_ref()
-                .filter(|r| r.client == client)
-                .map(|r| r.share_modified)
-            else {
-                continue;
-            };
-            if let Some(entry) = self.resources[idx].as_mut() {
-                entry.share_modified = true;
-                entry.pending_policy_reset = false;
-            }
-            if was_modified {
-                self.remove_share_policies(idx, |_| true);
             }
         }
     }
@@ -1853,6 +1956,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// under `res.parent`. When retained children or a suspended ancestor remain, records
     /// `pending_policy_reset` so freeing the last child or clearing the ancestor retries the reset.
     pub fn reset_confirmed_share_policy(&mut self, client: u32, parent: u32, handle: u32) {
+        self.reset_confirmed_share_policy_with(client, parent, handle, |_, _| None);
+    }
+
+    pub fn reset_confirmed_share_policy_with(
+        &mut self,
+        client: u32,
+        parent: u32,
+        handle: u32,
+        parent_of: impl Fn(u32, u32) -> Option<u32>,
+    ) {
         let Some(slot) = self.resource_slot(client, handle) else {
             return;
         };
@@ -1879,8 +1992,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             return;
         }
-        let has_explicit_shares = self.resource_share_policies(slot).next().is_some();
-        if self.is_share_chain_suspended(client, handle) {
+        let has_explicit_shares = self.has_live_share_policies(slot);
+        if self.is_share_chain_suspended_with(client, handle, parent_of) {
             if let Some(res) = self.resources[slot].as_mut() {
                 res.pending_policy_reset = share_modified && !has_explicit_shares;
             }
@@ -1898,6 +2011,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             return;
         }
+        self.remove_share_policies(slot, |_| true);
         if let Some(res) = self.resources[slot].as_mut() {
             res.share_modified = false;
             res.pending_policy_reset = false;
@@ -1923,9 +2037,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !share_modified || child_count != 0 {
             return;
         }
-        if self.resource_share_policies(slot).next().is_some() {
+        if self.has_live_share_policies(slot) {
             return;
         }
+        self.remove_share_policies(slot, |_| true);
         if let Some(res) = self.resources[slot].as_mut() {
             res.share_modified = false;
         }

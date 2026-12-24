@@ -593,8 +593,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     let (dst, parent) = (word(top, 0), word(top, 4));
                     let (src, object) = (word(top, 12), word(top, 16));
                     let same_device = self.dup_same_device(dst, parent, src, object);
-                    self.server
-                        .may_dup_from_device(caller, dst, src, object, same_device)
+                    self.server.may_dup_from_device_with_parent(
+                        caller,
+                        dst,
+                        src,
+                        object,
+                        same_device,
+                        |c, h| self.classes.find(c, h).map(|e| e.parent),
+                    )
                 }
             }
             _ => true,

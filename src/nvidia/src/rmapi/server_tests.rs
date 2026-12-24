@@ -3852,3 +3852,86 @@ fn suspension_blocks_unmirrored_handles_and_subtree_free_clears_descendants() {
     server.reset_confirmed_share_policy(root, 0x100, 0x200);
     assert!(!server.may_dup_from(&stranger, b, root, 0x200));
 }
+
+#[test]
+fn unmirrored_child_under_suspended_ancestor_and_compose_preserves_require() {
+    let (mut server, _objects, owner, root, b, c, stranger) = share_fixture();
+    // Client-wide ALL grant gated by REQUIRE client `b`.
+    assert_eq!(
+        server.share_resource(&owner, root, root, 0, 1, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    assert_eq!(
+        server.share_resource(
+            &owner,
+            root,
+            root,
+            b,
+            3,
+            (crate::rmapi::client::SHARE_ACTION_COMPOSE
+                | crate::rmapi::client::SHARE_ACTION_REQUIRE) as u16,
+            ACCESS_DUP_OBJECT
+        ),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, b, root, 0x101));
+    assert!(!server.may_dup_from(&stranger, c, root, 0x101));
+
+    // Unmirrored child under a suspended parent stays denied via parent_of callback.
+    let parent_h = 0x0080_0055u32;
+    let child_h = 0x2080_0055u32;
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree(root, parent_h);
+    assert!(!server.may_dup_from_device_with_parent(
+        &stranger,
+        b,
+        root,
+        child_h,
+        false,
+        |cl, h| (cl == root && h == child_h).then_some(parent_h),
+    ));
+    assert!(
+        server.may_dup_from_device_with_parent(&owner, root, root, child_h, false, |cl, h| (cl
+            == root
+            && h == child_h)
+            .then_some(parent_h),)
+    );
+
+    // Suspending an unmodified resource (0x101) copies inherited REQUIRE as retired, so a
+    // COMPOSE ALL grant during suspension cannot admit `c` (or `b` until REQUIRE is re-stated)
+    // once suspension clears.
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree(root, 0x101);
+    assert_eq!(
+        server.share_resource(
+            &owner,
+            root,
+            0x101,
+            0,
+            1,
+            crate::rmapi::client::SHARE_ACTION_COMPOSE as u16,
+            ACCESS_DUP_OBJECT
+        ),
+        status::OK
+    );
+    server.clear_share_suspended(root, 0x101);
+    server.reset_confirmed_share_policy(root, 0x100, 0x101);
+    assert!(!server.may_dup_from(&stranger, c, root, 0x101));
+    assert!(!server.may_dup_from(&stranger, b, root, 0x101));
+    // Re-stating REQUIRE for `b` lifts the retirement while still excluding `c`.
+    assert_eq!(
+        server.share_resource(
+            &owner,
+            root,
+            0x101,
+            b,
+            3,
+            (crate::rmapi::client::SHARE_ACTION_COMPOSE
+                | crate::rmapi::client::SHARE_ACTION_REQUIRE) as u16,
+            ACCESS_DUP_OBJECT
+        ),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, b, root, 0x101));
+    assert!(!server.may_dup_from(&stranger, c, root, 0x101));
+}

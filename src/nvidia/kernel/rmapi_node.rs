@@ -3036,8 +3036,12 @@ pub(crate) unsafe fn on_gsp_object_alloc_confirmed(client: u32, parent: u32, obj
             let node = &mut *ptr;
             node.classes.set_entry_parent(client, object, parent);
             node.server.clear_share_suspended(client, object);
-            node.server
-                .reset_confirmed_share_policy(client, parent, object);
+            node.server.reset_confirmed_share_policy_with(
+                client,
+                parent,
+                object,
+                |c, h| node.classes.find(c, h).map(|e| e.parent),
+            );
         }
     }
 }
