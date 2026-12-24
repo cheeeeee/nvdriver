@@ -3200,6 +3200,18 @@ fn share_resource_validates_policy_args_before_object_lookup() {
         status::INVALID_ARGUMENT
     );
     assert_eq!(
+        server.share_resource(
+            &owner,
+            root,
+            missing,
+            0,
+            crate::rmapi::client::SHARE_TYPE_MAX,
+            0,
+            ACCESS_DUP_OBJECT
+        ),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(
         server.share_resource(&owner, root, missing, 0, 99, 0, ACCESS_DUP_OBJECT),
         status::INVALID_ARGUMENT
     );

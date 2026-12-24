@@ -1488,6 +1488,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
     }
 
+    fn needs_client_target(share_type: u16, action: u16) -> bool {
+        share_type == client::SHARE_TYPE_CLIENT
+            && action & u16::from(client::SHARE_ACTION_REVOKE) == 0
+    }
+
     /// Validates `NV_ESC_RM_SHARE` policy arguments (`action`, `share_type`, and zero
     /// non-revoke `RS_SHARE_TYPE_CLIENT` target) without inspecting handle existence or
     /// mutating server state.
@@ -1500,8 +1505,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if share_type >= client::SHARE_TYPE_MAX {
             return status::INVALID_ARGUMENT;
         }
-        let revoke = action & u16::from(client::SHARE_ACTION_REVOKE) != 0;
-        if share_type == client::SHARE_TYPE_CLIENT && !revoke && target == 0 {
+        if Self::needs_client_target(share_type, action) && target == 0 {
             return status::INVALID_ARGUMENT;
         }
         status::OK
@@ -1534,8 +1538,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 _ => return status::OBJECT_NOT_FOUND,
             }
         };
-        let revoke = action & u16::from(client::SHARE_ACTION_REVOKE) != 0;
-        if share_type == client::SHARE_TYPE_CLIENT && !revoke && !self.client_exists(target) {
+        if Self::needs_client_target(share_type, action) && !self.client_exists(target) {
             return status::INVALID_OBJECT_HANDLE;
         }
         let policy = SharePolicy {
