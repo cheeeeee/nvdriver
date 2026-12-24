@@ -11458,7 +11458,8 @@ int nv_rs_rmapi_quiesce_runtime_bar1(u32 gpu_id)
  * lost latch after BAR0 verification, but does not publish an old runtime. */
 static int nv_rs_rmapi_runtime_userd_ready_until(u32 gpu_id, bool verified_pm_resume,
                                                  bool has_deadline, unsigned long deadline,
-                                                 bool check_pm_gen, u64 expected_pm_gen)
+                                                 bool check_pm_gen, u64 expected_pm_gen,
+                                                 bool check_runtime_seq, u64 expected_runtime_seq)
 {
     unsigned long flags;
     int i;
@@ -11483,6 +11484,8 @@ static int nv_rs_rmapi_runtime_userd_ready_until(u32 gpu_id, bool verified_pm_re
             continue;
         if (check_pm_gen && node->pm_bar1_gen != expected_pm_gen)
             continue;
+        if (check_runtime_seq && node->runtime_bar1_seq != expected_runtime_seq)
+            continue;
         if (verified_pm_resume) {
             node->dyn_bar1_pm_lost = false;
             node->dyn_bar1_runtime_quiescing = false;
@@ -11506,7 +11509,8 @@ static int nv_rs_rmapi_runtime_userd_ready_until(u32 gpu_id, bool verified_pm_re
 
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume)
 {
-    (void)nv_rs_rmapi_runtime_userd_ready_until(gpu_id, verified_pm_resume, false, 0, false, 0);
+    (void)nv_rs_rmapi_runtime_userd_ready_until(gpu_id, verified_pm_resume, false, 0,
+                                                false, 0, false, 0);
 }
 
 /* Returns the init-namespace TGID (stable across PID namespaces) for TSG nice tracking. */
@@ -13561,7 +13565,9 @@ static bool nv_rs_dyn_bar1_register_wc(const struct nv_rs_io_scatter *sc)
  * altering `dyn_bar1_static_end` or revoking raw BAR1 exports. */
 static int nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(u32 gpu_id, bool has_deadline,
                                                      unsigned long deadline,
-                                                     bool check_pm_gen, u64 expected_pm_gen)
+                                                     bool check_pm_gen, u64 expected_pm_gen,
+                                                     bool check_runtime_seq,
+                                                     u64 expected_runtime_seq)
 {
     unsigned long flags;
     int i;
@@ -13584,6 +13590,7 @@ static int nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(u32 gpu_id, bool has_deadli
 
         if (node->live && node->gpu_id == gpu_id &&
             (!check_pm_gen || node->pm_bar1_gen == expected_pm_gen) &&
+            (!check_runtime_seq || node->runtime_bar1_seq == expected_runtime_seq) &&
             node->dyn_bar1_runtime_quiescing &&
             !node->dyn_bar1_pm_lost && !node->pm_bar1_committed) {
             node->dyn_bar1_runtime_live = true;
@@ -13598,7 +13605,7 @@ static int nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(u32 gpu_id, bool has_deadli
 
 void nv_rs_rmapi_dyn_bar1_cancel_quiesce(u32 gpu_id)
 {
-    (void)nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(gpu_id, false, 0, false, 0);
+    (void)nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(gpu_id, false, 0, false, 0, false, 0);
 }
 
 static void nv_rs_dyn_bar1_free(struct kref *kref)
@@ -13893,6 +13900,7 @@ struct nv_rs_pm_bar1_rollback_slot {
     unsigned int generation;
     int node_slot;
     u64 expected_pm_gen;
+    u64 expected_runtime_seq;
     unsigned int pending_ops;
     bool queued;
 };
@@ -13924,6 +13932,12 @@ static bool nv_rs_rmapi_pm_bar1_gen_matches(u32 gpu_id, int node_slot, unsigned 
     return ok;
 }
 
+static int nv_rs_notify_modeset_bar1_op_until_gen_pm(u32 gpu_id, u32 op,
+                                                     bool has_deadline, unsigned long deadline,
+                                                     bool has_gen, int target_slot,
+                                                     unsigned int target_gen,
+                                                     bool check_pm_gen, u64 expected_pm_gen);
+
 static void nv_rs_pm_bar1_rollback_work_fn(struct work_struct *work)
 {
     struct nv_rs_pm_bar1_rollback_slot *s =
@@ -13932,13 +13946,14 @@ static void nv_rs_pm_bar1_rollback_work_fn(struct work_struct *work)
     u32 gpu_id;
     unsigned int generation, ops;
     int node_slot;
-    u64 expected_pm_gen;
+    u64 expected_pm_gen, expected_runtime_seq;
 
     spin_lock_irqsave(&nv_rs_bar1_lost_lock, flags);
     gpu_id = s->gpu_id;
     generation = s->generation;
     node_slot = s->node_slot;
     expected_pm_gen = s->expected_pm_gen;
+    expected_runtime_seq = s->expected_runtime_seq;
     ops = s->pending_ops;
     s->pending_ops = 0;
     s->queued = false;
@@ -13949,8 +13964,9 @@ static void nv_rs_pm_bar1_rollback_work_fn(struct work_struct *work)
         return;
 
     if (ops & NV_RS_PM_ROLLBACK_RESTORE_SUSPEND) {
-        if (nv_rs_notify_modeset_bar1_op_until(gpu_id, NV_RS_BAR1_OP_RESTORE_SUSPEND,
-                                               false, 0) != 0)
+        if (nv_rs_notify_modeset_bar1_op_until_gen_pm(gpu_id, NV_RS_BAR1_OP_RESTORE_SUSPEND,
+                                                      false, 0, true, node_slot, generation,
+                                                      true, expected_pm_gen) != 0)
             return;
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         {
@@ -13966,9 +13982,13 @@ static void nv_rs_pm_bar1_rollback_work_fn(struct work_struct *work)
     if (!nv_rs_rmapi_pm_bar1_gen_matches(gpu_id, node_slot, generation, expected_pm_gen))
         return;
     if (ops & NV_RS_PM_ROLLBACK_USERD_READY)
-        (void)nv_rs_rmapi_runtime_userd_ready_until(gpu_id, false, false, 0, true, expected_pm_gen);
+        (void)nv_rs_rmapi_runtime_userd_ready_until(gpu_id, false, false, 0,
+                                                    true, expected_pm_gen,
+                                                    true, expected_runtime_seq);
     if (ops & NV_RS_PM_ROLLBACK_CANCEL_QUIESCE)
-        (void)nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(gpu_id, false, 0, true, expected_pm_gen);
+        (void)nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(gpu_id, false, 0,
+                                                        true, expected_pm_gen,
+                                                        true, expected_runtime_seq);
 }
 
 static void nv_rs_bar1_lost_work_fn(struct work_struct *work)
@@ -14154,16 +14174,17 @@ void nv_rs_modeset_register_bar1_revoke(int (*fn)(u32 gpu_id, u32 op,
 }
 EXPORT_SYMBOL(nv_rs_modeset_register_bar1_revoke);
 
-static int nv_rs_notify_modeset_bar1_op_until_gen(u32 gpu_id, u32 op,
-                                                  bool has_deadline, unsigned long deadline,
-                                                  bool has_gen, int target_slot,
-                                                  unsigned int target_gen)
+static int nv_rs_notify_modeset_bar1_op_until_gen_pm(u32 gpu_id, u32 op,
+                                                     bool has_deadline, unsigned long deadline,
+                                                     bool has_gen, int target_slot,
+                                                     unsigned int target_gen,
+                                                     bool check_pm_gen, u64 expected_pm_gen)
 {
     int slot = has_gen ? target_slot : nv_rs_bar1_gpu_slot(gpu_id);
     int ret = 0;
 
     if (has_gen && (slot < 0 || slot >= NV_RS_RMAPI_MAX_GPUS))
-        return 0;
+        return check_pm_gen ? -ECANCELED : 0;
 
     if (slot >= 0) {
         if (has_deadline) {
@@ -14176,7 +14197,13 @@ static int nv_rs_notify_modeset_bar1_op_until_gen(u32 gpu_id, u32 op,
     }
     if (has_gen && !nv_rs_bar1_gen_live(slot, gpu_id, target_gen)) {
         mutex_unlock(&nv_rs_bar1_op_locks[slot]);
-        return 0;
+        return check_pm_gen ? -ECANCELED : 0;
+    }
+    if (check_pm_gen &&
+        !nv_rs_rmapi_pm_bar1_gen_matches(gpu_id, slot, target_gen, expected_pm_gen)) {
+        if (slot >= 0)
+            mutex_unlock(&nv_rs_bar1_op_locks[slot]);
+        return -ECANCELED;
     }
     if (has_deadline) {
         if (!time_after(deadline, jiffies) ||
@@ -14194,13 +14221,27 @@ static int nv_rs_notify_modeset_bar1_op_until_gen(u32 gpu_id, u32 op,
     } else {
         down_read(&nv_rs_modeset_bar1_revoke_rwsem);
     }
-    if (nv_rs_modeset_bar1_revoke_fn &&
-        (!has_gen || nv_rs_bar1_gen_live(slot, gpu_id, target_gen)))
+    if (check_pm_gen &&
+        !nv_rs_rmapi_pm_bar1_gen_matches(gpu_id, slot, target_gen, expected_pm_gen)) {
+        ret = -ECANCELED;
+    } else if (nv_rs_modeset_bar1_revoke_fn &&
+               (!has_gen || nv_rs_bar1_gen_live(slot, gpu_id, target_gen))) {
         ret = nv_rs_modeset_bar1_revoke_fn(gpu_id, op, has_deadline, deadline);
+    }
     up_read(&nv_rs_modeset_bar1_revoke_rwsem);
     if (slot >= 0)
         mutex_unlock(&nv_rs_bar1_op_locks[slot]);
     return ret;
+}
+
+static int nv_rs_notify_modeset_bar1_op_until_gen(u32 gpu_id, u32 op,
+                                                  bool has_deadline, unsigned long deadline,
+                                                  bool has_gen, int target_slot,
+                                                  unsigned int target_gen)
+{
+    return nv_rs_notify_modeset_bar1_op_until_gen_pm(gpu_id, op, has_deadline, deadline,
+                                                     has_gen, target_slot, target_gen,
+                                                     false, 0);
 }
 
 static int nv_rs_notify_modeset_bar1_op_until(u32 gpu_id, u32 op,
@@ -14522,7 +14563,8 @@ void nv_rs_rmapi_rollback_pm_bar1_bounded(u32 gpu_id, unsigned long deadline,
     unsigned long flags;
     unsigned int pending_ops = 0;
     unsigned int generation = 0;
-    int i, slot = -1;
+    u64 expected_runtime_seq = 0;
+    int i, slot = -1, restore_err;
 
     if (!gpu_id)
         return;
@@ -14539,6 +14581,7 @@ void nv_rs_rmapi_rollback_pm_bar1_bounded(u32 gpu_id, unsigned long deadline,
             }
             slot = i;
             generation = node->generation;
+            expected_runtime_seq = node->runtime_bar1_seq;
             break;
         }
     }
@@ -14546,8 +14589,12 @@ void nv_rs_rmapi_rollback_pm_bar1_bounded(u32 gpu_id, unsigned long deadline,
     if (slot < 0)
         return;
 
-    if (nv_rs_notify_modeset_bar1_op_until(gpu_id, NV_RS_BAR1_OP_RESTORE_SUSPEND,
-                                           true, deadline) == 0) {
+    restore_err = nv_rs_notify_modeset_bar1_op_until_gen_pm(gpu_id, NV_RS_BAR1_OP_RESTORE_SUSPEND,
+                                                            true, deadline, true, slot, generation,
+                                                            true, expected_pm_gen);
+    if (restore_err == -ECANCELED)
+        return;
+    if (restore_err == 0) {
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         if (nv_rs_rmapi_gpu_nodes[slot].live &&
             nv_rs_rmapi_gpu_nodes[slot].gpu_id == gpu_id &&
@@ -14557,10 +14604,12 @@ void nv_rs_rmapi_rollback_pm_bar1_bounded(u32 gpu_id, unsigned long deadline,
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
         if (restore_runtime) {
             if (nv_rs_rmapi_runtime_userd_ready_until(gpu_id, false, true, deadline,
-                                                      true, expected_pm_gen) != 0)
+                                                      true, expected_pm_gen,
+                                                      true, expected_runtime_seq) != 0)
                 pending_ops |= NV_RS_PM_ROLLBACK_USERD_READY;
             if (nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(gpu_id, true, deadline,
-                                                          true, expected_pm_gen) != 0)
+                                                          true, expected_pm_gen,
+                                                          true, expected_runtime_seq) != 0)
                 pending_ops |= NV_RS_PM_ROLLBACK_CANCEL_QUIESCE;
         }
     } else {
@@ -14586,10 +14635,12 @@ void nv_rs_rmapi_rollback_pm_bar1_bounded(u32 gpu_id, unsigned long deadline,
             s->gpu_id = gpu_id;
             s->generation = generation;
             s->node_slot = slot;
-            if (s->queued && s->expected_pm_gen == expected_pm_gen) {
+            if (s->queued && s->expected_pm_gen == expected_pm_gen &&
+                s->expected_runtime_seq == expected_runtime_seq) {
                 s->pending_ops |= pending_ops;
             } else {
                 s->expected_pm_gen = expected_pm_gen;
+                s->expected_runtime_seq = expected_runtime_seq;
                 s->pending_ops = pending_ops;
             }
             if (!s->queued) {
