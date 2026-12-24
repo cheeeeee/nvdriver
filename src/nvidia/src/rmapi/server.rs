@@ -388,6 +388,9 @@ struct Resource {
     /// A confirmed GSP-RM reallocation tried to reset `share_modified`, but retained children
     /// or a suspended ancestor kept it fail-closed until those clear.
     pending_policy_reset: bool,
+    /// A confirmed GSP-RM reallocation moved this handle to a different parent than `self.parent`;
+    /// keep automatic parent-policy inheritance disabled for the remainder of this retained slot.
+    policy_parent_diverged: bool,
     /// Number of live direct child resources (`parent == self.handle`), used to skip
     /// scanning the resource slab in `update_pending` for leaf objects.
     child_count: u32,
@@ -413,6 +416,7 @@ impl Resource {
             invalidated: false,
             share_modified: false,
             pending_policy_reset: false,
+            policy_parent_diverged: false,
             child_count: 0,
         }
     }
@@ -1507,6 +1511,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             invalidated: false,
             share_modified: false,
             pending_policy_reset: false,
+            policy_parent_diverged: false,
             child_count: 0,
         };
         self.insert_resource_at(slot, dup);
@@ -1842,27 +1847,35 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
 
     /// Resets `share_modified` back to inherited policy on a retained resource after GSP-RM
     /// confirms a replacement allocation at `(client, handle)` under `parent`. When `parent`
-    /// changed, removes any stale explicit policies and keeps `share_modified = true`
-    /// fail-closed so the replacement cannot inherit the old parent's grants. When retained
-    /// children or a suspended ancestor remain, records `pending_policy_reset` so freeing
-    /// the last child or clearing the ancestor retries the reset.
+    /// changed (or previously diverged from `res.parent`), removes any stale explicit policies,
+    /// marks `policy_parent_diverged`, and keeps `share_modified = true` fail-closed so the
+    /// replacement cannot inherit from a stale `Server` parent even across a later reuse back
+    /// under `res.parent`. When retained children or a suspended ancestor remain, records
+    /// `pending_policy_reset` so freeing the last child or clearing the ancestor retries the reset.
     pub fn reset_confirmed_share_policy(&mut self, client: u32, parent: u32, handle: u32) {
         let Some(slot) = self.resource_slot(client, handle) else {
             return;
         };
-        let Some((res_parent, share_modified, child_count)) = self.resources[slot]
-            .as_ref()
-            .map(|r| (r.parent, r.share_modified, r.child_count))
+        let Some((res_parent, share_modified, child_count, parent_diverged)) =
+            self.resources[slot].as_ref().map(|r| {
+                (
+                    r.parent,
+                    r.share_modified,
+                    r.child_count,
+                    r.policy_parent_diverged,
+                )
+            })
         else {
             return;
         };
-        if res_parent != parent {
+        if res_parent != parent || parent_diverged {
             if share_modified {
                 self.remove_share_policies(slot, |_| true);
             }
             if let Some(res) = self.resources[slot].as_mut() {
                 res.share_modified = true;
                 res.pending_policy_reset = false;
+                res.policy_parent_diverged = true;
             }
             return;
         }
@@ -3861,6 +3874,7 @@ mod dependant_order_tests {
                 invalidated: i % 13 == 0,
                 share_modified: false,
                 pending_policy_reset: false,
+                policy_parent_diverged: false,
                 child_count: 0,
             };
             if i % 17 == 0 {

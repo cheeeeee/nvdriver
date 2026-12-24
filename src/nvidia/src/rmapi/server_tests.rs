@@ -3839,6 +3839,16 @@ fn suspension_blocks_unmirrored_handles_and_subtree_free_clears_descendants() {
         .import_resource(&owner, root, 0x100, &mut temp_h, 0x2, 0x2, false)
         .unwrap();
     server.remove_resource(root, temp_h);
+    assert!(server.object(root, temp_h).is_none());
     assert!(server.is_share_suspended(root, temp_h));
     assert!(!server.may_dup_from(&stranger, b, root, temp_h));
+
+    // Once firmware confirms a parent change on a retained slot (0x100 -> root), even a later
+    // confirmed reuse back under the recorded parent (0x100) stays fail-closed rather than
+    // inheriting policy from the stale Server parent link.
+    assert!(server.may_dup_from(&stranger, b, root, 0x200));
+    server.reset_confirmed_share_policy(root, root, 0x200);
+    assert!(!server.may_dup_from(&stranger, b, root, 0x200));
+    server.reset_confirmed_share_policy(root, 0x100, 0x200);
+    assert!(!server.may_dup_from(&stranger, b, root, 0x200));
 }
