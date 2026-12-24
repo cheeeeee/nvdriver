@@ -11754,10 +11754,28 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn remove_gpu(&mut self, gpu_id: u32) {
         self.remove_gpu_except(gpu_id, |_| false);
     }
+    /// Visits every `GpuClasses` entry belonging to `gpu_id`.
+    pub fn for_each_entry_on_gpu(&self, gpu_id: u32, mut f: impl FnMut(&Entry)) {
+        if gpu_id == 0 {
+            return;
+        }
+        for entry in self.entries.iter().flatten() {
+            if entry.gpu_id == gpu_id {
+                f(entry);
+            }
+        }
+    }
     pub fn remove_gpu_except(
         &mut self,
         gpu_id: u32,
         mut should_skip_client: impl FnMut(u32) -> bool,
+    ) {
+        self.remove_gpu_except_handles(gpu_id, |c, _| should_skip_client(c));
+    }
+    pub fn remove_gpu_except_handles(
+        &mut self,
+        gpu_id: u32,
+        mut should_skip: impl FnMut(u32, u32) -> bool,
     ) {
         if gpu_id == 0 {
             return;
@@ -11765,7 +11783,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.events.clear_host_trigger_marks(gpu_id);
         for idx in 0..self.entries.len() {
             if let Some(entry) = self.entries[idx] {
-                if entry.gpu_id == gpu_id && !should_skip_client(entry.client) {
+                if entry.gpu_id == gpu_id && !should_skip(entry.client, entry.handle) {
                     let _ = self.entries.clear_slot(idx);
                     self.unindex_entry(idx, &entry);
                     let (c, h) = (entry.client, entry.handle);
