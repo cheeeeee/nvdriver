@@ -3830,4 +3830,15 @@ fn suspension_blocks_unmirrored_handles_and_subtree_free_clears_descendants() {
         .import_resource(&owner, root, 0x100, &mut reused_h, 0x2, 0x2, false)
         .unwrap();
     assert!(server.may_dup_from(&stranger, b, root, 0x200));
+
+    // Local rollback via `remove_resource` must preserve an existing suspension record.
+    let mut temp_h = 0x300u32;
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree(root, temp_h);
+    server
+        .import_resource(&owner, root, 0x100, &mut temp_h, 0x2, 0x2, false)
+        .unwrap();
+    server.remove_resource(root, temp_h);
+    assert!(server.is_share_suspended(root, temp_h));
+    assert!(!server.may_dup_from(&stranger, b, root, temp_h));
 }

@@ -1588,7 +1588,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// table insertion fails after [`Self::dup_resource`]).
     pub fn remove_resource(&mut self, client: u32, handle: u32) {
         if let Some(slot) = self.resource_slot(client, handle) {
-            let _ = self.remove_resource_at(slot);
+            let _ = self.remove_resource_at(slot, false);
         }
     }
 
@@ -2249,13 +2249,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.inc_parent_children(res.client, res.parent);
     }
 
-    fn remove_resource_at(&mut self, slot: usize) -> Option<Resource> {
+    fn remove_resource_at(&mut self, slot: usize, clear_suspension: bool) -> Option<Resource> {
         let res = self.resources.clear_slot(slot)?;
         if res.share_modified {
             self.remove_share_policies(slot, |_| true);
         }
         self.res_index.remove(res.client, res.handle, slot);
-        self.clear_share_suspended_entry(res.client, res.handle);
+        if clear_suspension {
+            self.clear_share_suspended_entry(res.client, res.handle);
+        }
         self.dec_parent_children(res.client, res.parent);
         if res.parent != 0 && res.parent != res.client {
             let pending = self
@@ -3198,7 +3200,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             let real_free = self.is_freed(slot, target);
             let nested = objects.nested_free(&object);
             if real_free {
-                let _ = self.remove_resource_at(slot);
+                let _ = self.remove_resource_at(slot, true);
             } else if let Some(entry) = self.resources[slot].as_mut() {
                 entry.invalidated = true;
             }
@@ -3210,7 +3212,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     // destroy and remove it right here so it is gone on later frees.
                     let in_list = self.order.as_slice()[position + 1..].contains(&nested_slot);
                     if in_list {
-                        if let Some(nested_res) = self.remove_resource_at(nested_slot) {
+                        if let Some(nested_res) = self.remove_resource_at(nested_slot, true) {
                             objects.destruct(&nested_res.object());
                         }
                     } else if target.is_some()
@@ -3308,7 +3310,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 if !self.unlisted_leaf(slot, client, unlisted_only) {
                     break;
                 }
-                let Some(resource) = self.remove_resource_at(slot) else {
+                let Some(resource) = self.remove_resource_at(slot, true) else {
                     break;
                 };
                 objects.destruct(&resource.object());
@@ -3336,7 +3338,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             let Some(slot) = leaf.or(any) else {
                 return;
             };
-            if let Some(resource) = self.remove_resource_at(slot) {
+            if let Some(resource) = self.remove_resource_at(slot, true) {
                 objects.destruct(&resource.object());
             }
         }
