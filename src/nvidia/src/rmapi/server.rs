@@ -2816,7 +2816,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// Inserts a lightweight mirror `Resource` for an object that GSP-RM already allocated
     /// (e.g. R620 channel groups `0xa06c`, context shares `0x9067`, and GPFIFO channels
     /// `0xc36f..=0xcb6f` whose R620 alloc-param sizes differ from R580's table) without
-    /// re-running R580 parameter-size validation or modifying user params.
+    /// re-running R580 parameter-size validation or modifying user params. Leaves policy-only
+    /// ancestors unpromoted so callers can call [`Self::clear_policy_only`] after any companion
+    /// class-table insertion succeeds.
     pub fn insert_gsp_mirror(
         &mut self,
         caller: &Caller,
@@ -2868,7 +2870,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 descriptor.internal_class,
                 descriptor.free_priority != 0,
             ),
-            true,
+            false,
         );
         status::OK
     }

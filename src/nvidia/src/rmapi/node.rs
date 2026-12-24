@@ -1652,6 +1652,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let _ = self.server.free(caller, client, handle, &mut bound);
             return entry_st;
         }
+        self.server.clear_policy_only(client, parent);
         self.record_client_object_gpus(client, handle);
         status::OK
     }
@@ -11458,6 +11459,57 @@ mod version_negotiation_tests {
         assert!(node.classes.find(src_client, dev_imp).is_none());
         assert!(node.server.is_policy_mirror(src_client, dev_ret));
         assert!(node.classes.find(src_client, dev_ret).is_some());
+
+        // Failed mirror_gsp_placeholder leaves a policy-only parent unpromoted; success promotes it.
+        let dev_mf = 0x0080_007du32;
+        let sub_mf = 0x2080_007du32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            dev_mf,
+            src_client,
+            Kind::Device,
+            gpu_id,
+            0,
+        );
+        assert_eq!(
+            node.share_object(
+                &src_caller,
+                &share_req(
+                    src_client,
+                    dev_mf,
+                    dst_client,
+                    client::ACCESS_DUP_OBJECT,
+                    client::SHARE_TYPE_CLIENT,
+                    0,
+                ),
+            ),
+            status::OK
+        );
+        assert!(node.server.is_policy_mirror(src_client, dev_mf));
+        node.classes.fail_entry_insert = true;
+        let fail_st = node.mirror_gsp_placeholder(
+            &src_caller,
+            src_client,
+            dev_mf,
+            sub_mf,
+            crate::rmapi::gpu::CLASS_SUBDEVICE,
+        );
+        node.classes.fail_entry_insert = false;
+        assert_ne!(fail_st, status::OK);
+        assert!(node.server.is_policy_mirror(src_client, dev_mf));
+        assert!(node.server.object(src_client, sub_mf).is_none());
+        assert_eq!(
+            node.mirror_gsp_placeholder(
+                &src_caller,
+                src_client,
+                dev_mf,
+                sub_mf,
+                crate::rmapi::gpu::CLASS_SUBDEVICE,
+            ),
+            status::OK
+        );
+        assert!(!node.server.is_policy_mirror(src_client, dev_mf));
     }
 
     #[test]
