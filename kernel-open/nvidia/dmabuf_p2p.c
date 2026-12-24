@@ -2386,13 +2386,13 @@ static void nv_rs_dmabuf_aer_zap_work_fn(struct work_struct *work)
         container_of(work, struct nv_rs_dmabuf_aer_zap_work, work);
     unsigned long flags;
 
-    nv_rs_dmabuf_zap_cpu_mappings(zw->priv);
-    if (READ_ONCE(zw->mark_aer_zap))
-        WRITE_ONCE(zw->priv->aer_zap_done, true);
     spin_lock_irqsave(&nv_rs_dmabuf_block_lock, flags);
     if (zw->priv && zw->priv->pending_zap == zw)
         zw->priv->pending_zap = NULL;
     spin_unlock_irqrestore(&nv_rs_dmabuf_block_lock, flags);
+    nv_rs_dmabuf_zap_cpu_mappings(zw->priv);
+    if (READ_ONCE(zw->mark_aer_zap))
+        WRITE_ONCE(zw->priv->aer_zap_done, true);
     complete(&zw->done);
     dma_buf_put(zw->dmabuf);
     kref_put(&zw->ref, nv_rs_dmabuf_aer_zap_free);

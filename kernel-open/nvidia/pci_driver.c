@@ -727,20 +727,19 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     lost = !diagnostic_locked || nv_rs_gpu_pm_verify_alive(gpu) != 0;
     if (!lost) {
         unsigned long pm_deadline = jiffies + 10 * HZ;
-        u64 pm_gen;
+        u64 pm_gen, rmapi_pm_gen;
         int native_err = 0;
 
         pm_gen = nv_rs_dmabuf_block_pdev_pm(pdev);
+        rmapi_pm_gen = nv_rs_rmapi_pm_bar1_begin(gpu_id);
         error = nv_rs_rmapi_revoke_runtime_userd_bounded(gpu_id, false, pm_deadline);
         if (!error)
             native_err = nv_rs_dmabuf_quiesce_pdev_bounded(pdev, pm_deadline, false);
         if (error || native_err) {
             nv_rs_dmabuf_restore_pdev_bounded(pdev, pm_deadline, pm_gen);
-            if (nv_rs_gpu_owner_runtime_active(owner)) {
-                nv_rs_rmapi_runtime_userd_ready(gpu_id, false);
-                nv_rs_rmapi_dyn_bar1_cancel_quiesce(gpu_id);
-            }
-            nv_rs_rmapi_restore_bar1_suspend(gpu_id);
+            nv_rs_rmapi_rollback_pm_bar1_bounded(gpu_id, pm_deadline,
+                                                 nv_rs_gpu_owner_runtime_active(owner),
+                                                 rmapi_pm_gen);
             nv_rs_gpu_pm_suspend_rollback(gpu);
             nv_rs_modeset_notify_resume(gpu_id);
             if (diagnostic_locked)
@@ -1454,20 +1453,19 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
             error = nv_rs_pm_suspend_lost(pdev, owner, gpu_id, true);
         } else {
             unsigned long pm_deadline = jiffies + 10 * HZ;
-            u64 pm_gen;
+            u64 pm_gen, rmapi_pm_gen;
             int native_err = 0;
 
             pm_gen = nv_rs_dmabuf_block_pdev_pm(pdev);
+            rmapi_pm_gen = nv_rs_rmapi_pm_bar1_begin(gpu_id);
             error = nv_rs_rmapi_revoke_runtime_userd_bounded(gpu_id, false, pm_deadline);
             if (!error)
                 native_err = nv_rs_dmabuf_quiesce_pdev_bounded(pdev, pm_deadline, false);
             if (error || native_err) {
                 nv_rs_dmabuf_restore_pdev_bounded(pdev, pm_deadline, pm_gen);
-                if (nv_rs_gpu_owner_runtime_active(owner)) {
-                    nv_rs_rmapi_runtime_userd_ready(gpu_id, false);
-                    nv_rs_rmapi_dyn_bar1_cancel_quiesce(gpu_id);
-                }
-                nv_rs_rmapi_restore_bar1_suspend(gpu_id);
+                nv_rs_rmapi_rollback_pm_bar1_bounded(gpu_id, pm_deadline,
+                                                     nv_rs_gpu_owner_runtime_active(owner),
+                                                     rmapi_pm_gen);
                 nv_rs_gpu_pm_runtime_resume_finish(gpu);
                 nv_rs_gpu_owner_unlock_diagnostic_open(owner);
                 return -EBUSY;

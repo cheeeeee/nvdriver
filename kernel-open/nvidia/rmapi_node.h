@@ -108,6 +108,9 @@ void nv_rs_rmapi_commit_pm_bar1_suspend(u32 gpu_id);
 int nv_rs_rmapi_commit_pm_bar1_suspend_bounded(u32 gpu_id, unsigned long deadline);
 u64 nv_rs_rmapi_commit_runtime_bar1(u32 gpu_id);
 void nv_rs_rmapi_restore_bar1_suspend(u32 gpu_id);
+u64 nv_rs_rmapi_pm_bar1_begin(u32 gpu_id);
+void nv_rs_rmapi_rollback_pm_bar1_bounded(u32 gpu_id, unsigned long deadline,
+                                          bool restore_runtime, u64 expected_pm_gen);
 void nv_rs_rmapi_restore_runtime_bar1(u32 gpu_id);
 u64 nv_rs_rmapi_runtime_bar1_seq(u32 gpu_id);
 void nv_rs_rmapi_restore_runtime_bar1_seq(u32 gpu_id, u64 expected_seq);
