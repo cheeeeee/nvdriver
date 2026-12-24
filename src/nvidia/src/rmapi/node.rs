@@ -642,7 +642,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Kind::Device => Some(0xe0ac20),
             Kind::Subdevice => Some(0x4b01b3),
             _ if entry.instance != 0 => Some(
-                crate::resources::lookup(entry.instance)
+                Server::<1, 1>::lookup_gsp_mirror_descriptor(entry.instance)
                     .map_or(entry.instance, |d| d.internal_class),
             ),
             _ => None,
@@ -11274,6 +11274,35 @@ mod version_negotiation_tests {
             dev_gpu_req,
             false
         ));
+
+        // Unmirrored GSP channel aliases (0xc76f, 0xcb6f) inherit the ancestor's
+        // RS_SHARE_TYPE_GPU REQUIRE policy as GpuResource (via 0xc56f), not raw class.
+        for (idx, alias_cls) in [0xc76fu32, 0xcb6fu32].into_iter().enumerate() {
+            let chan_h = 0xc76f_0078u32 + idx as u32;
+            insert_test_class_entry(
+                &mut node,
+                src_client,
+                chan_h,
+                dev_gpu_req,
+                Kind::BinaryApi,
+                gpu_id,
+                alias_cls,
+            );
+            assert!(!node.may_dup_source_device(
+                &other_caller,
+                Some(other_client),
+                src_client,
+                chan_h,
+                false
+            ));
+            assert!(node.may_dup_source_device(
+                &other_caller,
+                Some(other_client),
+                src_client,
+                chan_h,
+                true
+            ));
+        }
 
         // Class-only object with unknown class (0) refuses GPU-scoped share types both
         // before and after an ALL share creates a policy mirror (preserving the ALL policy).
