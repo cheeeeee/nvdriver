@@ -2393,7 +2393,7 @@ static void nv_rs_dmabuf_aer_zap_work_fn(struct work_struct *work)
     nv_rs_dmabuf_zap_cpu_mappings(zw->priv);
     if (READ_ONCE(zw->mark_aer_zap))
         WRITE_ONCE(zw->priv->aer_zap_done, true);
-    complete(&zw->done);
+    complete_all(&zw->done);
     dma_buf_put(zw->dmabuf);
     kref_put(&zw->ref, nv_rs_dmabuf_aer_zap_free);
 }
@@ -2560,7 +2560,7 @@ retry:
         spin_unlock_irqrestore(&nv_rs_dmabuf_block_lock, flags);
     }
 
-    complete(&iw->done);
+    complete_all(&iw->done);
     dma_buf_put(iw->dmabuf);
     kref_put(&iw->ref, nv_rs_dmabuf_inv_free);
 }

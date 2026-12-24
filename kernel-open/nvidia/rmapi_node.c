@@ -14538,18 +14538,22 @@ void nv_rs_rmapi_restore_bar1_suspend(u32 gpu_id)
     (void)nv_rs_notify_modeset_bar1_op(gpu_id, NV_RS_BAR1_OP_RESTORE_SUSPEND);
 }
 
-u64 nv_rs_rmapi_pm_bar1_begin(u32 gpu_id)
+u64 nv_rs_rmapi_pm_bar1_begin(u32 gpu_id, u64 *runtime_seq_out)
 {
     unsigned long flags;
     u64 gen = 0;
     int i;
 
+    if (runtime_seq_out)
+        *runtime_seq_out = 0;
     spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
     for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
 
         if (node->live && node->gpu_id == gpu_id) {
             gen = ++node->pm_bar1_gen;
+            if (runtime_seq_out)
+                *runtime_seq_out = node->runtime_bar1_seq;
             break;
         }
     }
@@ -14558,12 +14562,12 @@ u64 nv_rs_rmapi_pm_bar1_begin(u32 gpu_id)
 }
 
 void nv_rs_rmapi_rollback_pm_bar1_bounded(u32 gpu_id, unsigned long deadline,
-                                          bool restore_runtime, u64 expected_pm_gen)
+                                          bool restore_runtime, u64 expected_pm_gen,
+                                          u64 expected_runtime_seq)
 {
     unsigned long flags;
     unsigned int pending_ops = 0;
     unsigned int generation = 0;
-    u64 expected_runtime_seq = 0;
     int i, slot = -1, restore_err;
 
     if (!gpu_id)
@@ -14581,7 +14585,6 @@ void nv_rs_rmapi_rollback_pm_bar1_bounded(u32 gpu_id, unsigned long deadline,
             }
             slot = i;
             generation = node->generation;
-            expected_runtime_seq = node->runtime_bar1_seq;
             break;
         }
     }
