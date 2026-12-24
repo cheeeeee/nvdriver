@@ -9504,6 +9504,15 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let slot = self.entry_slot(client, handle)?;
         self.entries[slot]
     }
+    /// Updates the recorded parent of an existing `(client, handle)` entry when firmware
+    /// confirms a replacement allocation at the same handle under a different parent.
+    pub fn set_entry_parent(&mut self, client: u32, handle: u32, parent: u32) {
+        if let Some(slot) = self.entry_slot(client, handle) {
+            if let Some(entry) = self.entries[slot].as_mut() {
+                entry.parent = parent;
+            }
+        }
+    }
     fn find_device(&self, client: u32, handle: u32) -> Option<Entry> {
         if handle == 0 {
             return None;

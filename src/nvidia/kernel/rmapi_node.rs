@@ -3005,12 +3005,39 @@ pub(crate) unsafe fn on_gsp_object_free(client: u32, object: u32) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr).free_native_subtree(
+            let node = &mut *ptr;
+            node.free_native_subtree(
                 &mut KernelOs,
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                 client,
                 object,
             );
+            node.server.clear_share_suspended(client, object);
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn reserve_gsp_object_free_suspension(count: usize) -> bool {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return true;
+        }
+        (*ptr).server.reserve_share_suspended(count)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_gsp_object_alloc_confirmed(client: u32, parent: u32, object: u32) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            let node = &mut *ptr;
+            node.classes.set_entry_parent(client, object, parent);
+            node.server.clear_share_suspended(client, object);
+            node.server
+                .reset_confirmed_share_policy(client, parent, object);
         }
     }
 }
@@ -3020,9 +3047,9 @@ pub(crate) unsafe fn on_gsp_object_free_pending(client: u32, object: u32) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr)
-                .gpu_nice
-                .mark_object_free_pending(client, object);
+            let node = &mut *ptr;
+            node.gpu_nice.mark_object_free_pending(client, object);
+            node.server.suspend_share_policy_subtree(client, object);
         }
     }
 }
@@ -3032,7 +3059,9 @@ pub(crate) unsafe fn on_gsp_client_free_pending(client: u32) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr).gpu_nice.mark_client_free_pending(client);
+            let node = &mut *ptr;
+            node.gpu_nice.mark_client_free_pending(client);
+            node.server.suspend_client_share_policies(client);
         }
     }
 }

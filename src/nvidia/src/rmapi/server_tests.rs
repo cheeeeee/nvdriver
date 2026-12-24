@@ -3670,3 +3670,94 @@ fn privileged_status_follows_the_caller_and_the_client_class() {
         );
     }
 }
+
+#[test]
+fn ambiguous_gsp_free_suspends_share_policies_and_confirmed_realloc_resets_cleanly() {
+    let (mut server, mut objects, owner, root, b, c, stranger) = share_fixture();
+    // Client-wide grant plus explicit grant on 0x101.
+    assert_eq!(
+        server.share_resource(&owner, root, root, 0, 1, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, b, root, 0x100));
+    assert!(server.may_dup_from(&stranger, b, root, 0x101));
+
+    // Add a child under 0x101 so subtree suspension and retained-child reset are exercised.
+    let size = resources::parameter_size(0x2, true).unwrap() as usize;
+    let mut params = std::vec![0u8; size];
+    assert_eq!(
+        alloc_as(
+            &mut server,
+            &mut objects,
+            &owner,
+            (root, 0x101, 0x200, 0x2),
+            &mut params
+        )
+        .0,
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, b, root, 0x200));
+
+    // Ambiguous free of 0x101 suspends both 0x101 and its child 0x200 while leaving sibling
+    // 0x100 accessible to `b` and owner access intact.
+    assert!(server.reserve_share_suspended(2));
+    server.suspend_share_policy_subtree(root, 0x101);
+    assert!(!server.may_dup_from(&stranger, b, root, 0x101));
+    assert!(!server.may_dup_from(&stranger, b, root, 0x200));
+    assert!(server.may_dup_from(&owner, root, root, 0x101));
+    assert!(server.may_dup_from(&stranger, b, root, 0x100));
+
+    // Reallocating 0x101 under the same parent while child 0x200 remains sets
+    // pending_policy_reset and keeps 0x101 fail-closed until 0x200 is freed.
+    server.clear_share_suspended(root, 0x101);
+    server.reset_confirmed_share_policy(root, 0x100, 0x101);
+    assert!(!server.may_dup_from(&stranger, b, root, 0x101));
+    assert!(server.free_object(root, 0x200, &mut objects));
+    assert!(server.may_dup_from(&stranger, b, root, 0x101));
+
+    // Reallocating 0x101 while its ancestor 0x100 is suspended keeps 0x101 fail-closed
+    // until 0x100's suspension clears.
+    server.suspend_share_policy_subtree(root, 0x100);
+    server.reset_confirmed_share_policy(root, 0x100, 0x101);
+    assert!(!server.may_dup_from(&stranger, b, root, 0x101));
+    server.clear_share_suspended(root, 0x100);
+    // 0x100 still has retained child 0x101, so 0x100 stays fail-closed (pending_policy_reset),
+    // while 0x101 itself retries its reset and inherits 0x100's fail-closed list until 0x100
+    // has no retained children.
+    server.reset_confirmed_share_policy(root, root, 0x100);
+    assert!(!server.may_dup_from(&stranger, b, root, 0x100));
+    assert!(!server.may_dup_from(&stranger, b, root, 0x101));
+    // Re-adding an explicit grant on 0x100 after realloc clears pending_policy_reset and
+    // lets 0x101 inherit it (proving 0x101's own reset completed once 0x100 unsuspended).
+    assert_eq!(
+        server.share_resource(&owner, root, 0x100, b, 3, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, b, root, 0x100));
+    assert!(server.may_dup_from(&stranger, b, root, 0x101));
+
+    // Reallocating 0x101 under a different parent drops explicit shares and stays fail-closed.
+    assert_eq!(
+        server.share_resource(&owner, root, 0x101, c, 3, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, c, root, 0x101));
+    server.reset_confirmed_share_policy(root, root, 0x101);
+    assert!(!server.may_dup_from(&stranger, c, root, 0x101));
+    assert!(!server.may_dup_from(&stranger, b, root, 0x101));
+
+    // Ambiguous client free suspends client 0xd04 ShareList and all resources; clearing a
+    // single object handle must never lift root-client suspension.
+    assert_eq!(
+        server.share_resource(&owner, root, root, 0, 1, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    server.suspend_client_share_policies(root);
+    assert!(!server.may_dup_from(&stranger, b, root, 0x100));
+    server.clear_share_suspended(root, 0x100);
+    server.reset_confirmed_share_policy(root, root, 0x100);
+    assert!(!server.may_dup_from(&stranger, b, root, 0x100));
+    assert!(server.may_dup_from(&owner, root, root, 0x100));
+    assert!(server.free_client_by_handle(root, &mut objects));
+    assert!(!server.is_client_share_suspended(root));
+}

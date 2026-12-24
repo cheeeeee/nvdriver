@@ -302,6 +302,7 @@ pub struct Freed {
 }
 
 const MAX_CLIENT_GPUS: usize = 8;
+const MAX_OVERFLOW_SUSPENDED: usize = 8;
 
 #[derive(Clone, Copy)]
 struct Client {
@@ -321,6 +322,14 @@ struct Client {
     /// DMA mappings, or GSP sessions (survives remote FREE and GPU teardown).
     gpus: [u32; MAX_CLIENT_GPUS],
     gpus_overflow: bool,
+    /// Inline zero-allocation fallback for object suspensions when `suspended_handles`
+    /// cannot grow.
+    overflow_suspended: [u32; MAX_OVERFLOW_SUSPENDED],
+    /// Set when `overflow_suspended` also fills up (distinct from `share_suspended`).
+    share_overflow_suspended: bool,
+    /// Set after an ambiguous GSP client free so share access stays fail-closed until
+    /// confirmed client free/retirement.
+    share_suspended: bool,
 }
 
 impl Client {
@@ -376,6 +385,9 @@ struct Resource {
     /// `bSharePolicyListModified`: `NV_ESC_RM_SHARE` (`_nv000663rm`) changed the resource's own share list, whose
     /// policies are in [`Server::share_policies`]; until then its ancestors' or its client's list is used.
     share_modified: bool,
+    /// A confirmed GSP-RM reallocation tried to reset `share_modified`, but retained children
+    /// or a suspended ancestor kept it fail-closed until those clear.
+    pending_policy_reset: bool,
     /// Number of live direct child resources (`parent == self.handle`), used to skip
     /// scanning the resource slab in `update_pending` for leaf objects.
     child_count: u32,
@@ -400,6 +412,7 @@ impl Resource {
             high_priority,
             invalidated: false,
             share_modified: false,
+            pending_policy_reset: false,
             child_count: 0,
         }
     }
@@ -456,6 +469,8 @@ pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     /// naming them as notifier), so this is a list; each `destroy_listed` frees only what it added.
     /// Held with the same room as `order`: every entry names a distinct live resource.
     deferred_nested: DynVec<(u32, u32), A>,
+    /// Handles whose share policies are suspended after an ambiguous GSP-RM free.
+    suspended_handles: DynVec<(u32, u32), A>,
 }
 
 impl<const C: usize, const R: usize, A: RmAlloc> Default for Server<C, R, A> {
@@ -972,6 +987,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             links: DynVec::new(),
             free_roots: DynVec::new(),
             deferred_nested: DynVec::new(),
+            suspended_handles: DynVec::new(),
         }
     }
     pub fn client_count(&self) -> usize {
@@ -1082,14 +1098,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         // RS_ACCESS_FLAG_ALLOW_PRIVILEGED, rs_access_rights.c)
         let dup = right == client::ACCESS_DUP_OBJECT;
         let source = self.share_source(src_slot);
+        let suspended = self.is_client_share_suspended(src_client)
+            || src_slot.is_some_and(|slot| {
+                self.resources[slot]
+                    .as_ref()
+                    .is_some_and(|r| self.is_share_chain_suspended(src_client, r.handle))
+            });
         // otherwise only the object's active list decides (`_rsAccessGetSharedRights`): one list, so a plain share on
         // the object replaces what its client shares, and a COMPOSE on it keeps the client's REQUIRE policies it copied
         self.client_owned_by(src_client, caller)
             || (dup && (caller.admin || same_process))
-            || self.active_shared_rights(src_client, src_slot, |p| {
-                self.share_callback(source, src_client, dst, caller, same_device, p)
-            }) & right
-                != 0
+            || (!suspended
+                && self.active_shared_rights(src_client, src_slot, |p| {
+                    self.share_callback(source, src_client, dst, caller, same_device, p)
+                }) & right
+                    != 0)
     }
     /// The share callback the source object's class takes (`resShareCallback` of an RsResource): the
     /// RmClientResource of a client object, `gpuresShareCallback_IMPL` of a GpuResource, `rmresShareCallback_IMPL`
@@ -1462,6 +1485,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             high_priority: validated.high_priority,
             invalidated: false,
             share_modified: false,
+            pending_policy_reset: false,
             child_count: 0,
         };
         self.insert_resource_at(slot, dup);
@@ -1570,6 +1594,320 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         status::OK
     }
 
+    pub(crate) fn is_client_share_suspended(&self, client: u32) -> bool {
+        self.client_slot(client)
+            .and_then(|slot| self.clients[slot].as_ref())
+            .is_some_and(|entry| entry.share_suspended || entry.share_overflow_suspended)
+    }
+
+    pub(crate) fn is_share_suspended(&self, client: u32, handle: u32) -> bool {
+        if self
+            .suspended_handles
+            .as_slice()
+            .contains(&(client, handle))
+        {
+            return true;
+        }
+        handle != 0
+            && self
+                .client_slot(client)
+                .and_then(|slot| self.clients[slot].as_ref())
+                .is_some_and(|entry| entry.overflow_suspended.contains(&handle))
+    }
+
+    fn is_share_chain_suspended(&self, client: u32, handle: u32) -> bool {
+        if self.is_client_share_suspended(client) {
+            return true;
+        }
+        let mut cur = handle;
+        for _ in 0..MAX_RESOURCE_DEPTH {
+            if cur == 0 || cur == client {
+                break;
+            }
+            if self.is_share_suspended(client, cur) {
+                return true;
+            }
+            let Some(slot) = self.resource_slot(client, cur) else {
+                break;
+            };
+            let Some(parent) = self.resources[slot].as_ref().map(|r| r.parent) else {
+                break;
+            };
+            if parent == cur {
+                break;
+            }
+            cur = parent;
+        }
+        false
+    }
+
+    /// Reserves `additional` slots in `suspended_handles` before issuing a GSP object free
+    /// so an ambiguous response can record every suspended handle without falling back to
+    /// client-wide overflow suspension.
+    pub fn reserve_share_suspended(&mut self, additional: usize) -> bool {
+        let Some(needed) = self.suspended_handles.len().checked_add(additional) else {
+            return false;
+        };
+        self.suspended_handles.reserve_total(needed)
+    }
+
+    fn record_share_suspended(&mut self, client: u32, handle: u32) {
+        if client == 0 || handle == 0 || self.is_share_suspended(client, handle) {
+            return;
+        }
+        if self.suspended_handles.try_push((client, handle)) {
+            return;
+        }
+        if let Some(slot) = self.client_slot(client) {
+            if let Some(entry) = self.clients[slot].as_mut() {
+                if let Some(free) = entry.overflow_suspended.iter_mut().find(|h| **h == 0) {
+                    *free = handle;
+                    return;
+                }
+            }
+        }
+        // Fail-closed backstop if a caller bypassed `reserve_share_suspended` and all
+        // inline overflow slots are already occupied.
+        self.suspend_client_share_policies_inner(client, false);
+    }
+
+    /// Removes `(client, handle)` from the ambiguous-free suspension list (or inline
+    /// overflow slots) once free or reallocation confirms the object. Never clears
+    /// root-client `share_suspended`.
+    pub fn clear_share_suspended(&mut self, client: u32, handle: u32) {
+        let mut i = 0;
+        while i < self.suspended_handles.len() {
+            let (c, h) = self.suspended_handles[i];
+            if c == client && h == handle {
+                let last = self.suspended_handles.len() - 1;
+                self.suspended_handles.swap(i, last);
+                let _ = self.suspended_handles.pop();
+            } else {
+                i += 1;
+            }
+        }
+        if handle != 0 {
+            if let Some(slot) = self.client_slot(client) {
+                if let Some(entry) = self.clients[slot].as_mut() {
+                    for h in &mut entry.overflow_suspended {
+                        if *h == handle {
+                            *h = 0;
+                        }
+                    }
+                }
+            }
+        }
+        self.retry_pending_policy_resets(client);
+    }
+
+    fn clear_client_share_suspended(&mut self, client: u32) {
+        let mut i = 0;
+        while i < self.suspended_handles.len() {
+            if self.suspended_handles[i].0 == client {
+                let last = self.suspended_handles.len() - 1;
+                self.suspended_handles.swap(i, last);
+                let _ = self.suspended_handles.pop();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Suspends share authorization for `(client, handle)` and any descendant resources
+    /// after an ambiguous GSP object free so stale grants and inherited `0xd04` policies
+    /// cannot authorize sharing until confirmed free or reallocation.
+    pub fn suspend_share_policy_subtree(&mut self, client: u32, handle: u32) {
+        self.record_share_suspended(client, handle);
+        let Some(slot) = self.resource_slot(client, handle) else {
+            return;
+        };
+        let Some((root_modified, child_count)) = self.resources[slot]
+            .as_ref()
+            .map(|r| (r.share_modified, r.child_count))
+        else {
+            return;
+        };
+        if let Some(res) = self.resources[slot].as_mut() {
+            res.share_modified = true;
+            res.pending_policy_reset = false;
+        }
+        if root_modified {
+            self.remove_share_policies(slot, |_| true);
+        }
+        if child_count == 0 {
+            return;
+        }
+        for idx in 0..self.resources.len() {
+            let Some((r_client, r_handle, r_parent, was_modified)) = self.resources[idx]
+                .as_ref()
+                .map(|r| (r.client, r.handle, r.parent, r.share_modified))
+            else {
+                continue;
+            };
+            if r_client != client || r_handle == handle {
+                continue;
+            }
+            let mut cur = r_parent;
+            let mut is_descendant = false;
+            for _ in 0..MAX_RESOURCE_DEPTH {
+                if cur == handle {
+                    is_descendant = true;
+                    break;
+                }
+                if cur == 0 || cur == client {
+                    break;
+                }
+                let Some(pslot) = self.resource_slot(client, cur) else {
+                    break;
+                };
+                let Some(next) = self.resources[pslot].as_ref().map(|p| p.parent) else {
+                    break;
+                };
+                if next == cur {
+                    break;
+                }
+                cur = next;
+            }
+            if is_descendant {
+                if let Some(entry) = self.resources[idx].as_mut() {
+                    entry.share_modified = true;
+                    entry.pending_policy_reset = false;
+                }
+                if was_modified {
+                    self.remove_share_policies(idx, |_| true);
+                }
+            }
+        }
+    }
+
+    /// Suspends share authorization for all resources and the inherited `0xd04` `ShareList`
+    /// of `client` after an ambiguous GSP client free.
+    pub fn suspend_client_share_policies(&mut self, client: u32) {
+        self.suspend_client_share_policies_inner(client, true);
+    }
+
+    fn suspend_client_share_policies_inner(&mut self, client: u32, root_free: bool) {
+        if let Some(slot) = self.client_slot(client) {
+            if let Some(entry) = self.clients[slot].as_mut() {
+                entry.share.suspend_all();
+                if root_free {
+                    entry.share_suspended = true;
+                } else {
+                    entry.share_overflow_suspended = true;
+                }
+            }
+        }
+        for idx in 0..self.resources.len() {
+            let Some(was_modified) = self.resources[idx]
+                .as_ref()
+                .filter(|r| r.client == client)
+                .map(|r| r.share_modified)
+            else {
+                continue;
+            };
+            if let Some(entry) = self.resources[idx].as_mut() {
+                entry.share_modified = true;
+                entry.pending_policy_reset = false;
+            }
+            if was_modified {
+                self.remove_share_policies(idx, |_| true);
+            }
+        }
+    }
+
+    /// Resets `share_modified` back to inherited policy on a retained resource after GSP-RM
+    /// confirms a replacement allocation at `(client, handle)` under `parent`. When `parent`
+    /// changed, removes any stale explicit policies and keeps `share_modified = true`
+    /// fail-closed so the replacement cannot inherit the old parent's grants. When retained
+    /// children or a suspended ancestor remain, records `pending_policy_reset` so freeing
+    /// the last child or clearing the ancestor retries the reset.
+    pub fn reset_confirmed_share_policy(&mut self, client: u32, parent: u32, handle: u32) {
+        let Some(slot) = self.resource_slot(client, handle) else {
+            return;
+        };
+        let Some((res_parent, share_modified, child_count)) = self.resources[slot]
+            .as_ref()
+            .map(|r| (r.parent, r.share_modified, r.child_count))
+        else {
+            return;
+        };
+        if res_parent != parent {
+            if share_modified {
+                self.remove_share_policies(slot, |_| true);
+            }
+            if let Some(res) = self.resources[slot].as_mut() {
+                res.share_modified = true;
+                res.pending_policy_reset = false;
+            }
+            return;
+        }
+        let has_explicit_shares = self.resource_share_policies(slot).next().is_some();
+        if self.is_share_chain_suspended(client, handle) {
+            if let Some(res) = self.resources[slot].as_mut() {
+                res.pending_policy_reset = share_modified && !has_explicit_shares;
+            }
+            return;
+        }
+        if !share_modified || has_explicit_shares {
+            if let Some(res) = self.resources[slot].as_mut() {
+                res.pending_policy_reset = false;
+            }
+            return;
+        }
+        if child_count != 0 {
+            if let Some(res) = self.resources[slot].as_mut() {
+                res.pending_policy_reset = true;
+            }
+            return;
+        }
+        if let Some(res) = self.resources[slot].as_mut() {
+            res.share_modified = false;
+            res.pending_policy_reset = false;
+        }
+    }
+
+    fn finish_pending_policy_reset(&mut self, client: u32, handle: u32) {
+        let Some(slot) = self.resource_slot(client, handle) else {
+            return;
+        };
+        if self.is_share_chain_suspended(client, handle) {
+            return;
+        }
+        let Some((share_modified, child_count)) = self.resources[slot]
+            .as_ref()
+            .map(|r| (r.share_modified, r.child_count))
+        else {
+            return;
+        };
+        if let Some(res) = self.resources[slot].as_mut() {
+            res.pending_policy_reset = false;
+        }
+        if !share_modified || child_count != 0 {
+            return;
+        }
+        if self.resource_share_policies(slot).next().is_some() {
+            return;
+        }
+        if let Some(res) = self.resources[slot].as_mut() {
+            res.share_modified = false;
+        }
+    }
+
+    fn retry_pending_policy_resets(&mut self, client: u32) {
+        for idx in 0..self.resources.len() {
+            let Some(handle) = self.resources[idx]
+                .as_ref()
+                .filter(|r| r.client == client && r.pending_policy_reset && r.child_count == 0)
+                .map(|r| r.handle)
+            else {
+                continue;
+            };
+            if !self.is_share_chain_suspended(client, handle) {
+                self.finish_pending_policy_reset(client, handle);
+            }
+        }
+    }
+
     /// `NV_ESC_RM_SHARE` (`_nv000663rm`): updates the share policy of `(client, handle)`.
     pub fn share_resource(
         &mut self,
@@ -1670,6 +2008,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             if let Some(res) = self.resources[slot].as_mut() {
                 res.share_modified = true;
             }
+        }
+        if let Some(res) = self.resources[slot].as_mut() {
+            res.pending_policy_reset = false;
         }
         if !compose {
             self.remove_share_policies(slot, |_| true);
@@ -1890,6 +2231,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         self.res_index.remove(res.client, res.handle, slot);
         self.dec_parent_children(res.client, res.parent);
+        if res.parent != 0 && res.parent != res.client {
+            let pending = self
+                .resource_slot(res.client, res.parent)
+                .and_then(|pslot| self.resources[pslot].as_ref())
+                .is_some_and(|p| p.pending_policy_reset && p.child_count == 0);
+            if pending {
+                self.finish_pending_policy_reset(res.client, res.parent);
+            }
+        }
         Some(res)
     }
 
@@ -2119,6 +2469,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             share: ShareList::new(),
             gpus: [0; MAX_CLIENT_GPUS],
             gpus_overflow: false,
+            overflow_suspended: [0; MAX_OVERFLOW_SUSPENDED],
+            share_overflow_suspended: false,
+            share_suspended: false,
         });
         if params.len() >= 4 {
             params[..4].copy_from_slice(&handle.to_le_bytes());
@@ -2873,39 +3226,43 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
 
     fn free_client<O: Objects>(&mut self, client_slot: usize, objects: &mut O) {
-        let client = self.clients[client_slot].expect("client slot is live");
+        let client_handle = self.clients[client_slot]
+            .as_ref()
+            .expect("client slot is live")
+            .handle;
         // The list has room for every resource (`alloc_resource_slot`). What the walk's depth limit left out lies below
         // a listed resource, so it goes first, children first; the sweep after the list destroys anything left. A list
         // that holds every resource of the client (the usual case) leaves nothing for either: the listed free destroys
         // all of it, so neither searches the table.
-        self.build_free_order(client.handle, None, objects);
-        let complete = self.lists_every_resource_of(client.handle);
+        self.build_free_order(client_handle, None, objects);
+        let complete = self.lists_every_resource_of(client_handle);
         if !complete {
-            self.destroy_unlisted(client.handle, true, objects);
+            self.destroy_unlisted(client_handle, true, objects);
         }
         self.destroy_listed(None, objects);
         if !complete {
-            self.destroy_unlisted(client.handle, false, objects);
+            self.destroy_unlisted(client_handle, false, objects);
         }
         objects.destruct(&ObjectRef {
-            client: client.handle,
-            handle: client.handle,
+            client: client_handle,
+            handle: client_handle,
             parent: 0,
             class: ROOT_CLASS,
             internal_class: CLIENT_CLASS_ID,
         });
+        self.clear_client_share_suspended(client_handle);
         self.clients[client_slot] = None;
         // `clientFreeAccessBackRefs_IMPL` on every object's list and every client's ([`SharePolicy::forget_client`])
         for idx in 0..self.share_policies.len() {
             if self.share_policies[idx]
                 .as_mut()
-                .is_some_and(|e| e.policy.forget_client(client.handle))
+                .is_some_and(|e| e.policy.forget_client(client_handle))
             {
                 self.share_policies.clear_slot(idx);
             }
         }
         for other in self.clients.as_mut_slice().iter_mut().flatten() {
-            other.share.remove_client(client.handle);
+            other.share.remove_client(client_handle);
         }
     }
 
@@ -3475,6 +3832,7 @@ mod dependant_order_tests {
                 high_priority: false,
                 invalidated: i % 13 == 0,
                 share_modified: false,
+                pending_policy_reset: false,
                 child_count: 0,
             };
             if i % 17 == 0 {
