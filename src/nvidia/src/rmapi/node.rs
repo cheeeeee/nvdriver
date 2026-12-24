@@ -1831,7 +1831,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 Kind::Subdevice => (crate::rmapi::gpu::CLASS_SUBDEVICE, 0x4b01b3),
                 _ => {
                     let cls = entry.instance;
-                    let internal = crate::resources::lookup(cls).map_or(cls, |d| d.internal_class);
+                    let internal = Server::<1, 1>::lookup_gsp_mirror_descriptor(cls)
+                        .map_or(cls, |d| d.internal_class);
                     (cls, internal)
                 }
             };
@@ -1885,14 +1886,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let type_action = word(top, 16);
         let share_type = (type_action & 0xffff) as u16;
         let action = ((type_action >> 16) & 0xff) as u16;
+        let st = Server::<1, 1>::validate_share_args(target, share_type, action);
+        if st != status::OK {
+            return st;
+        }
         if handle != 0 && handle != client {
             let has_server = self.server.resource_meta(client, handle).is_some();
             let class_entry = self.classes.find(client, handle);
             if has_server || class_entry.is_some() {
-                let st = Server::<1, 1>::validate_share_args(target, share_type, action);
-                if st != status::OK {
-                    return st;
-                }
                 if class_entry.is_some_and(|e| e.kind == Kind::BinaryApi && e.instance == 0)
                     && matches!(share_type, 5 | 6)
                 {
@@ -11592,6 +11593,30 @@ mod version_negotiation_tests {
         assert_eq!(
             node.share_object(&src_caller, &missing_client),
             status::INVALID_OBJECT_HANDLE
+        );
+        let absent_bad_action = share_req(
+            src_client,
+            0xdead_beef,
+            0,
+            client::ACCESS_DUP_OBJECT,
+            1,
+            0x8,
+        );
+        assert_eq!(
+            node.share_object(&src_caller, &absent_bad_action),
+            status::INVALID_ARGUMENT
+        );
+        let absent_missing_client = share_req(
+            src_client,
+            0xdead_beef,
+            0xc1d0_9999,
+            client::ACCESS_DUP_OBJECT,
+            3,
+            0,
+        );
+        assert_eq!(
+            node.share_object(&src_caller, &absent_missing_client),
+            status::OBJECT_NOT_FOUND
         );
     }
 }

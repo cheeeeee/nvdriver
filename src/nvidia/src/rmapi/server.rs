@@ -2819,6 +2819,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// re-running R580 parameter-size validation or modifying user params. Leaves policy-only
     /// ancestors unpromoted so callers can call [`Self::clear_policy_only`] after any companion
     /// class-table insertion succeeds.
+    pub(crate) fn lookup_gsp_mirror_descriptor(class: u32) -> Option<&'static ResourceDescriptor> {
+        resources::lookup(class).or_else(|| {
+            matches!(class, 0xc76f | 0xcb6f)
+                .then(|| resources::lookup(0xc56f))
+                .flatten()
+        })
+    }
+
     pub fn insert_gsp_mirror(
         &mut self,
         caller: &Caller,
@@ -2827,11 +2835,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         handle: u32,
         class: u32,
     ) -> NvStatus {
-        let Some(descriptor) = resources::lookup(class).or_else(|| {
-            matches!(class, 0xc76f | 0xcb6f)
-                .then(|| resources::lookup(0xc56f))
-                .flatten()
-        }) else {
+        let Some(descriptor) = Self::lookup_gsp_mirror_descriptor(class) else {
             return status::INVALID_CLASS;
         };
         let Some(client_slot) = self.client_slot(root) else {
