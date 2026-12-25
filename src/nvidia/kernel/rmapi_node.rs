@@ -5600,6 +5600,8 @@ unsafe fn finish_node_after_engine_retirement(node: &mut Node, gpu_id: u32) {
         facts.pending_runtime_node_finalize = false;
         facts.video = None;
         facts.gp104_topology = None;
+        facts.gr_pes = None;
+        facts.maxwell_thermal_limits = None;
         clear_live_fan_slot(Some(facts), gpu_id);
     } else {
         clear_live_fan_slot(None, gpu_id);
@@ -8629,7 +8631,12 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     // A removed GPU gets no other try: below, or in `retire_removed_pci_engine`, its stop is confirmed.
                     && !nv_rs_pci_is_removed(pci)
                 {
+                    let translations_valid = !had_gsp_session
+                        && !(&*ptr::addr_of!(LIVE_ENGINES)).bar1_translations_torndown(gpu_id);
                     nv_rs_rmapi_node_unlock();
+                    if translations_valid {
+                        nv_rs_rmapi_restore_runtime_bar1_seq(gpu_id, restore_seq);
+                    }
                     nv_rs_rm_api_lock();
                     return Err(-5);
                 }
@@ -8654,21 +8661,12 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     node.classes.release_stopped_evictions(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
                 }
             }
-            let mut facts = node_ptr
-                .as_mut()
-                .and_then(|node| node.gpus.facts_mut(gpu_id));
-            if let Some(facts) = &mut facts {
-                facts.gv100_gr_static_info_loaded = false;
-                facts.video = None;
-                facts.gp104_topology = None;
-                facts.gr_pes = None;
-                facts.maxwell_thermal_limits = None;
-            }
-            clear_live_fan_slot(facts, gpu_id);
             let translations_valid = !had_gsp_session
                 && !(&*ptr::addr_of!(LIVE_ENGINES)).bar1_translations_torndown(gpu_id);
             if !node_ptr.is_null() {
                 finish_node_after_engine_retirement(&mut *node_ptr, gpu_id);
+            } else {
+                clear_live_fan_slot(None, gpu_id);
             }
             publish_retirement_pending_locked(&*ptr::addr_of!(LIVE_ENGINES));
             nv_rs_rmapi_node_unlock();

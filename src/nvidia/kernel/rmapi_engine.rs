@@ -29278,7 +29278,8 @@ mod tests {
         mock.with(|m| m.fail_reg_writes.push(FAULT_BUFFER_SIZE));
         assert!(!pool.deactivate_gpu(GPU_A));
         assert!(!pool.engines[0].active);
-        assert!(pool.engines[0].fault_ring.enabled);
+        assert!(!pool.engines[0].fault_ring.enabled);
+        assert!(pool.engines[0].fault_ring.off_unconfirmed());
         assert!(!pool.engines[0].fault_ring_cpu.is_null());
         assert_eq!(FAULT_POLL_STOP_COUNT.with(Cell::get), 0);
         assert_eq!(pool.retirement_pending_gpu_at(0), GPU_A);
@@ -29286,7 +29287,8 @@ mod tests {
 
         mock.with(|m| m.reg_writes.clear());
         assert!(!pool.retry_retained_recovery(GPU_A, mock.pci(), 11));
-        assert!(pool.engines[0].fault_ring.enabled);
+        assert!(!pool.engines[0].fault_ring.enabled);
+        assert!(pool.engines[0].fault_ring.off_unconfirmed());
         assert!(!pool.engines[0].fault_ring_cpu.is_null());
         assert_eq!(pool.retirement_pending_gpu_at(0), GPU_A);
 

@@ -13882,10 +13882,11 @@ static int nv_rs_bar1_gpu_slot(u32 gpu_id)
 /* Async completion queue for permanent BAR1/USERD/KMS revocation when an AER
  * bounded revoke times out or the runtime worker fails to retire in time. */
 struct nv_rs_bar1_lost_slot {
-    struct work_struct work;
+    struct delayed_work work;
     u32 gpu_id;
     unsigned int generation;
     int node_slot;
+    unsigned int retry_ms;
     bool queued;
 };
 enum {
@@ -13994,33 +13995,59 @@ static void nv_rs_pm_bar1_rollback_work_fn(struct work_struct *work)
 static void nv_rs_bar1_lost_work_fn(struct work_struct *work)
 {
     struct nv_rs_bar1_lost_slot *s =
-        container_of(work, struct nv_rs_bar1_lost_slot, work);
-    unsigned long flags;
+        container_of(to_delayed_work(work), struct nv_rs_bar1_lost_slot, work);
+    unsigned long flags, lost_flags;
     u32 gpu_id;
     unsigned int generation;
     int node_slot;
+    int ret = 0;
     bool still_live = false;
 
     spin_lock_irqsave(&nv_rs_bar1_lost_lock, flags);
     gpu_id = s->gpu_id;
     generation = s->generation;
     node_slot = s->node_slot;
-    s->queued = false;
     spin_unlock_irqrestore(&nv_rs_bar1_lost_lock, flags);
 
-    if (!gpu_id || node_slot < 0 || node_slot >= NV_RS_RMAPI_MAX_GPUS)
-        return;
+    if (gpu_id && node_slot >= 0 && node_slot < NV_RS_RMAPI_MAX_GPUS) {
+        spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+        still_live = nv_rs_rmapi_gpu_nodes[node_slot].live &&
+                     nv_rs_rmapi_gpu_nodes[node_slot].gpu_id == gpu_id &&
+                     nv_rs_rmapi_gpu_nodes[node_slot].generation == generation;
+        spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+        if (still_live)
+            ret = nv_rs_rmapi_revoke_runtime_userd_op_gen(gpu_id, true,
+                                                          NV_RS_BAR1_OP_REVOKE_LOST,
+                                                          false, 0, true,
+                                                          node_slot, generation);
+    }
 
+    /* Lock order: nv_rs_rmapi_gpu_dev_lock -> nv_rs_bar1_lost_lock. Keep the
+     * slot queued across retries until revocation succeeds, the generation
+     * retires, or module exit begins; immediately re-run if retargeted. */
     spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
-    still_live = nv_rs_rmapi_gpu_nodes[node_slot].live &&
+    still_live = gpu_id && node_slot >= 0 && node_slot < NV_RS_RMAPI_MAX_GPUS &&
+                 nv_rs_rmapi_gpu_nodes[node_slot].live &&
                  nv_rs_rmapi_gpu_nodes[node_slot].gpu_id == gpu_id &&
                  nv_rs_rmapi_gpu_nodes[node_slot].generation == generation;
-    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
-    if (!still_live)
-        return;
+    spin_lock_irqsave(&nv_rs_bar1_lost_lock, lost_flags);
+    if (!nv_rs_bar1_lost_exiting && nv_rs_bar1_lost_wq &&
+        (s->gpu_id != gpu_id || s->generation != generation || s->node_slot != node_slot)) {
+        s->retry_ms = 0;
+        queue_delayed_work(nv_rs_bar1_lost_wq, &s->work, 0);
+    } else if (ret != 0 && still_live && !nv_rs_bar1_lost_exiting && nv_rs_bar1_lost_wq) {
+        unsigned int delay_ms = s->retry_ms ? min(s->retry_ms * 2U, 2000U) : 250U;
 
-    (void)nv_rs_rmapi_revoke_runtime_userd_op_gen(gpu_id, true, NV_RS_BAR1_OP_REVOKE_LOST,
-                                                  false, 0, true, node_slot, generation);
+        s->retry_ms = delay_ms;
+        pr_warn_ratelimited("nvidia_rs: deferred permanent BAR1 revoke incomplete for gpu_id=0x%08x (err=%d); retrying in %ums\n",
+                            gpu_id, ret, delay_ms);
+        queue_delayed_work(nv_rs_bar1_lost_wq, &s->work, msecs_to_jiffies(delay_ms));
+    } else {
+        s->retry_ms = 0;
+        s->queued = false;
+    }
+    spin_unlock_irqrestore(&nv_rs_bar1_lost_lock, lost_flags);
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }
 
 static int nv_rs_bar1_lost_init(void)
@@ -14038,10 +14065,11 @@ static int nv_rs_bar1_lost_init(void)
     spin_lock_irqsave(&nv_rs_bar1_lost_lock, flags);
     nv_rs_bar1_lost_exiting = false;
     for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
-        INIT_WORK(&nv_rs_bar1_lost_slots[i].work, nv_rs_bar1_lost_work_fn);
+        INIT_DELAYED_WORK(&nv_rs_bar1_lost_slots[i].work, nv_rs_bar1_lost_work_fn);
         nv_rs_bar1_lost_slots[i].gpu_id = 0;
         nv_rs_bar1_lost_slots[i].generation = 0;
         nv_rs_bar1_lost_slots[i].node_slot = i;
+        nv_rs_bar1_lost_slots[i].retry_ms = 0;
         nv_rs_bar1_lost_slots[i].queued = false;
         INIT_WORK(&nv_rs_pm_bar1_rollback_slots[i].work, nv_rs_pm_bar1_rollback_work_fn);
         nv_rs_pm_bar1_rollback_slots[i].gpu_id = 0;
@@ -14059,6 +14087,7 @@ static void nv_rs_bar1_lost_flush(void)
 {
     struct workqueue_struct *wq;
     unsigned long flags;
+    int i;
 
     spin_lock_irqsave(&nv_rs_bar1_lost_lock, flags);
     nv_rs_bar1_lost_exiting = true;
@@ -14066,8 +14095,11 @@ static void nv_rs_bar1_lost_flush(void)
     nv_rs_bar1_lost_wq = NULL;
     spin_unlock_irqrestore(&nv_rs_bar1_lost_lock, flags);
 
-    if (wq)
+    if (wq) {
+        for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++)
+            cancel_delayed_work_sync(&nv_rs_bar1_lost_slots[i].work);
         destroy_workqueue(wq);
+    }
 }
 
 void nv_rs_rmapi_schedule_revoke_lost(u32 gpu_id)
@@ -14106,12 +14138,15 @@ void nv_rs_rmapi_schedule_revoke_lost(u32 gpu_id)
                 s->gpu_id = gpu_id;
                 s->generation = generation;
                 s->node_slot = slot;
+                s->retry_ms = 0;
                 s->queued = true;
-                queue_work(nv_rs_bar1_lost_wq, &s->work);
+                queue_delayed_work(nv_rs_bar1_lost_wq, &s->work, 0);
             } else if (s->gpu_id != gpu_id || s->generation != generation) {
                 s->gpu_id = gpu_id;
                 s->generation = generation;
                 s->node_slot = slot;
+                s->retry_ms = 0;
+                mod_delayed_work(nv_rs_bar1_lost_wq, &s->work, 0);
             }
             queued = true;
         }
@@ -16119,9 +16154,23 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
     if (dropped_wb_ho)
         nv_rs_wb_ho_note_gpu_change(dropped_gsp_gpu, -1);
     if (minor >= 0) {
-        /* Join any queued async AER lost-GPU revoke for this generation before a
-         * replacement GPU can reuse the minor slot. */
-        flush_work(&nv_rs_bar1_lost_slots[minor].work);
+        /* Join or cancel any queued async AER lost-GPU revoke for this generation
+         * before a replacement GPU can reuse the minor slot. */
+        if (cancel_delayed_work_sync(&nv_rs_bar1_lost_slots[minor].work)) {
+            unsigned long lost_flags;
+
+            spin_lock_irqsave(&nv_rs_bar1_lost_lock, lost_flags);
+            if (nv_rs_bar1_lost_slots[minor].gpu_id == remove_gpu_id &&
+                nv_rs_bar1_lost_slots[minor].generation == generation) {
+                nv_rs_bar1_lost_slots[minor].retry_ms = 0;
+                nv_rs_bar1_lost_slots[minor].queued = false;
+            } else if (nv_rs_bar1_lost_slots[minor].queued &&
+                       !nv_rs_bar1_lost_exiting && nv_rs_bar1_lost_wq) {
+                queue_delayed_work(nv_rs_bar1_lost_wq,
+                                   &nv_rs_bar1_lost_slots[minor].work, 0);
+            }
+            spin_unlock_irqrestore(&nv_rs_bar1_lost_lock, lost_flags);
+        }
         flush_work(&nv_rs_pm_bar1_rollback_slots[minor].work);
         nv_rs_rmapi_revoke_gpu_userd(minor, generation);
         nv_rs_rmapi_revoke_gpu_plat_io(minor, generation);
