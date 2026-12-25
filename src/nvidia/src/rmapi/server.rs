@@ -2009,7 +2009,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.reset_confirmed_share_policy_with(client, parent, handle, |_, _| None);
     }
 
+    fn alloc_instance_id(&mut self) -> u64 {
+        let id = self.next_instance_id;
+        self.next_instance_id += 1;
+        id
+    }
+
     fn clear_resource_policy(&mut self, slot: usize) {
+        let explicit_policy = self.resources[slot]
+            .as_ref()
+            .is_some_and(|r| r.explicit_share_policy);
+        if explicit_policy {
+            // Preserve explicit REQUIRE/REVOKE restrictions while stripping any grants so
+            // grants issued during suspension cannot carry over to the replacement object.
+            self.remove_share_policies(slot, |p| p.action & client::SHARE_ACTION_REQUIRE == 0);
+            if let Some(res) = self.resources[slot].as_mut() {
+                res.pending_policy_reset = false;
+            }
+            return;
+        }
         self.remove_share_policies(slot, |_| true);
         if let Some(res) = self.resources[slot].as_mut() {
             res.share_modified = false;
@@ -2029,14 +2047,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.resource_slot(client, handle) else {
             return;
         };
-        let Some((res_parent, share_modified, child_count, parent_diverged, explicit_policy)) =
+        // Confirmed allocation replaces the firmware object occupying this handle, so advance
+        // `instance_id` even on same-parent reuse to invalidate stale UVM bridge references.
+        let new_id = self.alloc_instance_id();
+        if let Some(res) = self.resources[slot].as_mut() {
+            res.instance_id = new_id;
+        }
+        let Some((res_parent, share_modified, child_count, parent_diverged)) =
             self.resources[slot].as_ref().map(|r| {
                 (
                     r.parent,
                     r.share_modified,
                     r.child_count,
                     r.policy_parent_diverged,
-                    r.explicit_share_policy,
                 )
             })
         else {
@@ -2057,11 +2080,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         if self.is_share_chain_suspended_with(client, handle, parent_of) {
             if let Some(res) = self.resources[slot].as_mut() {
-                res.pending_policy_reset = share_modified && !explicit_policy;
+                res.pending_policy_reset = share_modified;
             }
             return;
         }
-        if !share_modified || explicit_policy {
+        if !share_modified {
             if let Some(res) = self.resources[slot].as_mut() {
                 res.pending_policy_reset = false;
             }
@@ -2088,16 +2111,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if self.is_share_chain_suspended_with(client, handle, parent_of) {
             return;
         }
-        let Some((share_modified, child_count, explicit_policy)) = self.resources[slot]
+        let Some((share_modified, child_count)) = self.resources[slot]
             .as_ref()
-            .map(|r| (r.share_modified, r.child_count, r.explicit_share_policy))
+            .map(|r| (r.share_modified, r.child_count))
         else {
             return;
         };
         if let Some(res) = self.resources[slot].as_mut() {
             res.pending_policy_reset = false;
         }
-        if !share_modified || child_count != 0 || explicit_policy {
+        if !share_modified || child_count != 0 {
             return;
         }
         self.clear_resource_policy(slot);
@@ -2236,16 +2259,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
         }
         let is_grant = !revoke && (policy.action & client::SHARE_ACTION_REQUIRE == 0);
-        // Only revocations/REQUIRE restrictions survive confirmed same-parent reallocation;
-        // a grant made during suspension must reset on reallocation so it cannot widen access
-        // on the replacement object.
+        // Track explicit REQUIRE/REVOKE restrictions separately from grants: composing a grant
+        // must not clear `explicit_share_policy`, and confirmed same-parent reuse strips grants
+        // while keeping recorded restrictions intact.
         if let Some(res) = self.resources[slot].as_mut() {
             res.pending_policy_reset = false;
             if !compose {
                 res.policy_list_incomplete = false;
                 res.explicit_share_policy = !is_grant;
-            } else if is_grant {
-                res.explicit_share_policy = false;
+            } else if !is_grant {
+                res.explicit_share_policy = true;
             }
         }
         if !compose {
@@ -2395,7 +2418,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.alloc_resource_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
-        let dup = Resource::new(
+        let mut dup = Resource::new(
             dst_client,
             handle,
             dst_parent,
@@ -2403,6 +2426,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             internal_class,
             high_priority,
         );
+        dup.child_count = self
+            .resources
+            .iter()
+            .flatten()
+            .filter(|r| r.client == dst_client && r.parent == handle)
+            .count() as u32;
         self.insert_resource_at(slot, dup);
         Ok(dup.object())
     }
@@ -2453,8 +2482,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
 
     fn insert_resource_at(&mut self, slot: usize, mut res: Resource) {
-        res.instance_id = self.next_instance_id;
-        self.next_instance_id += 1;
+        res.instance_id = self.alloc_instance_id();
         self.resources[slot] = Some(res);
         self.res_index.insert(res.client, res.handle, slot);
         self.inc_parent_children(res.client, res.parent);

@@ -4001,9 +4001,10 @@ fn unmirrored_child_under_suspended_ancestor_and_compose_preserves_require() {
     );
     assert!(server.may_dup_from(&stranger, b, root, 0x101));
     assert!(!server.may_dup_from(&stranger, c, root, 0x101));
-    // A confirmed same-parent reallocation still resets the resource back to `0x100`'s policy.
+    // A confirmed same-parent reallocation strips the grant made during suspension while keeping
+    // the explicit REQUIRE restriction intact (denying both `b` and `c` until re-granted).
     server.reset_confirmed_share_policy(root, 0x100, 0x101);
-    assert!(server.may_dup_from(&stranger, b, root, 0x101));
+    assert!(!server.may_dup_from(&stranger, b, root, 0x101));
     assert!(!server.may_dup_from(&stranger, c, root, 0x101));
 
     // After a parent change clears the prior list, COMPOSE is refused rather than broadening
@@ -4135,6 +4136,7 @@ fn unmirrored_child_under_suspended_ancestor_and_compose_preserves_require() {
         .unwrap();
     assert!(server.reserve_share_suspended(1));
     server.suspend_share_policy_subtree(root, grant_h);
+    let old_grant_id = server.resource_instance_id(root, grant_h).unwrap();
     assert_eq!(
         server.share_resource(&owner, root, grant_h, c, 3, 0, ACCESS_DUP_OBJECT),
         status::OK
@@ -4142,6 +4144,48 @@ fn unmirrored_child_under_suspended_ancestor_and_compose_preserves_require() {
     server.clear_share_suspended(root, grant_h);
     server.reset_confirmed_share_policy(root, 0x100, grant_h);
     assert!(!server.may_dup_from(&stranger, c, root, grant_h));
+    assert_ne!(
+        server.resource_instance_id(root, grant_h),
+        Some(old_grant_id)
+    );
+
+    // Plain REQUIRE followed by COMPOSE GRANT during suspension preserves the REQUIRE (and
+    // strips the transient grant) on confirmed same-parent reuse; COMPOSE REQUIRE on a suspended
+    // inherited-ALL handle also survives reuse.
+    let mut req_h = 0x304u32;
+    server
+        .import_resource(&owner, root, 0x100, &mut req_h, 0x2, 0x2, false)
+        .unwrap();
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree(root, req_h);
+    assert_eq!(
+        server.share_resource(
+            &owner,
+            root,
+            req_h,
+            b,
+            3,
+            crate::rmapi::client::SHARE_ACTION_REQUIRE as u16,
+            ACCESS_DUP_OBJECT
+        ),
+        status::OK
+    );
+    assert_eq!(
+        server.share_resource(
+            &owner,
+            root,
+            req_h,
+            0,
+            1,
+            crate::rmapi::client::SHARE_ACTION_COMPOSE as u16,
+            ACCESS_DUP_OBJECT
+        ),
+        status::OK
+    );
+    server.clear_share_suspended(root, req_h);
+    server.reset_confirmed_share_policy(root, 0x100, req_h);
+    assert!(!server.may_dup_from(&stranger, c, root, req_h));
+    assert!(!server.may_dup_from(&stranger, b, root, req_h));
 }
 
 #[test]
@@ -4441,4 +4485,34 @@ fn destroy_listed_precomputes_confirmed_subtree_and_preserves_outside_class_link
     assert_eq!(server.object(root, nd_child).unwrap().parent, nd_parent);
     assert!(server.free_object(root, nd_q, &mut tree));
     assert!(server.resource_meta(root, nd_child).is_none());
+
+    // Case 8: Retaining `ri_child` under class-only parent `ri_parent` and later importing
+    // `ri_parent` via `import_resource` initializes `ri_parent.child_count`, so
+    // `free_object(ri_parent)` cascades to `ri_child`.
+    let (mut ri_old, mut ri_child) = (0x112u32, 0x312u32);
+    let mut ri_parent = 0x113u32;
+    server
+        .import_resource(&owner, root, root, &mut ri_old, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, ri_old, &mut ri_child, 0x2, 0x2, false)
+        .unwrap();
+    tree.parents.extend([
+        (root, ri_old, root),
+        (root, ri_parent, root),
+        (root, ri_child, ri_parent),
+    ]);
+    tree.destroyed.clear();
+    server.reset_confirmed_share_policy_with(root, ri_parent, ri_child, |c, h| {
+        tree.class_parent(c, h)
+    });
+    assert!(server.free_object(root, ri_old, &mut tree));
+    assert!(server.resource_meta(root, ri_parent).is_none());
+    assert_eq!(server.object(root, ri_child).unwrap().parent, ri_parent);
+    server
+        .import_resource(&owner, root, root, &mut ri_parent, 0x80, 0xe0ac20, false)
+        .unwrap();
+    assert!(server.free_object(root, ri_parent, &mut tree));
+    assert!(server.resource_meta(root, ri_child).is_none());
+    assert!(tree.destroyed.contains(&ri_child));
 }
