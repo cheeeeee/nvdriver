@@ -1563,7 +1563,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.resource_slot(client, handle) else {
             return Err(status::OBJECT_NOT_FOUND);
         };
-        if self.resources[slot].is_none() {
+        let Some(res) = self.resources[slot] else {
+            return Err(status::OBJECT_NOT_FOUND);
+        };
+        if res.firmware_only_mirror {
             return Err(status::OBJECT_NOT_FOUND);
         }
         if !self.may_share_from(

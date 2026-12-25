@@ -781,9 +781,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         handle: u32,
         gpu_id: u32,
     ) -> NvStatus {
-        if self.server.is_firmware_only_mirror(client, handle) {
-            return status::OBJECT_NOT_FOUND;
-        }
         if let Err(st) = self.server.may_share(caller, client, handle) {
             return st;
         }
@@ -12147,6 +12144,10 @@ mod version_negotiation_tests {
         assert_eq!(
             node.uvm_bridge_may_use(&src_caller, src_client, sub, gpu_id),
             status::OBJECT_NOT_FOUND
+        );
+        assert_eq!(
+            node.server.may_share(&src_caller, src_client, sub),
+            Err(status::OBJECT_NOT_FOUND)
         );
     }
 
