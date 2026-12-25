@@ -4072,4 +4072,36 @@ fn unmirrored_child_under_suspended_ancestor_and_compose_preserves_require() {
         server.share_resource(&owner, root, 0x101, b, 3, 0, ACCESS_DUP_OBJECT),
         status::OK
     );
+
+    // An explicit revoke during suspension leaves 0 live entries on the resource list while
+    // marking `explicit_share_policy = true`, so a later confirmed same-parent reuse must NOT
+    // reset `share_modified` and restore the client-wide DUP grant.
+    let mut rev_h = 0x302u32;
+    server
+        .import_resource(&owner, root, 0x100, &mut rev_h, 0x2, 0x2, false)
+        .unwrap();
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree(root, rev_h);
+    assert_eq!(
+        server.share_resource(
+            &owner,
+            root,
+            rev_h,
+            b,
+            3,
+            crate::rmapi::client::SHARE_ACTION_REVOKE as u16,
+            ACCESS_DUP_OBJECT
+        ),
+        status::OK
+    );
+    server.clear_share_suspended(root, rev_h);
+    server.reset_confirmed_share_policy(root, 0x100, rev_h);
+    assert!(!server.may_dup_from(&stranger, b, root, rev_h));
+    // And a plain replace followed by suspend + same-parent reuse (no share during suspension)
+    // still resets back to inherited policy cleanly.
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree(root, rev_h);
+    server.clear_share_suspended(root, rev_h);
+    server.reset_confirmed_share_policy(root, 0x100, rev_h);
+    assert!(server.may_dup_from(&stranger, b, root, rev_h));
 }

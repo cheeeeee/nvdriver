@@ -400,6 +400,10 @@ struct Resource {
     /// prior list), so `COMPOSE` is refused until an explicit replacement share succeeds or a
     /// same-parent reallocation resets the slot.
     policy_list_incomplete: bool,
+    /// Set when `NV_ESC_RM_SHARE` explicitly modified this resource's share list (cleared on
+    /// suspension or confirmed parent change), distinguishing an intentionally empty list
+    /// (explicit revocation) from one emptied solely by suspension.
+    explicit_share_policy: bool,
     /// Number of live direct child resources (`parent == self.handle`), used to skip
     /// scanning the resource slab in `update_pending` for leaf objects.
     child_count: u32,
@@ -427,6 +431,7 @@ impl Resource {
             pending_policy_reset: false,
             policy_parent_diverged: false,
             policy_list_incomplete: false,
+            explicit_share_policy: false,
             child_count: 0,
         }
     }
@@ -1547,6 +1552,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             pending_policy_reset: false,
             policy_parent_diverged: false,
             policy_list_incomplete: false,
+            explicit_share_policy: false,
             child_count: 0,
         };
         self.insert_resource_at(slot, dup);
@@ -1758,11 +1764,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.suspend_client_share_policies_inner(client, false);
     }
 
-    fn clear_share_suspended_entry(&mut self, client: u32, handle: u32) {
+    fn remove_suspended_handles(&mut self, client: u32, handle: Option<u32>) {
         let mut i = 0;
         while i < self.suspended_handles.len() {
             let (c, h) = self.suspended_handles[i];
-            if c == client && h == handle {
+            if c == client && handle.is_none_or(|target| h == target) {
                 let last = self.suspended_handles.len() - 1;
                 self.suspended_handles.swap(i, last);
                 let _ = self.suspended_handles.pop();
@@ -1770,6 +1776,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 i += 1;
             }
         }
+    }
+
+    fn clear_share_suspended_entry(&mut self, client: u32, handle: u32) {
+        self.remove_suspended_handles(client, Some(handle));
         if handle != 0 {
             if let Some(slot) = self.client_slot(client) {
                 if let Some(entry) = self.clients[slot].as_mut() {
@@ -1801,16 +1811,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
 
     fn clear_client_share_suspended(&mut self, client: u32) {
-        let mut i = 0;
-        while i < self.suspended_handles.len() {
-            if self.suspended_handles[i].0 == client {
-                let last = self.suspended_handles.len() - 1;
-                self.suspended_handles.swap(i, last);
-                let _ = self.suspended_handles.pop();
-            } else {
-                i += 1;
-            }
-        }
+        self.remove_suspended_handles(client, None);
     }
 
     /// Suspends the share list of a single resource while preserving `REQUIRE` entries as
@@ -1895,12 +1896,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if let Some(res) = self.resources[slot].as_mut() {
             res.share_modified = true;
             res.pending_policy_reset = false;
+            res.explicit_share_policy = false;
         }
-    }
-
-    fn has_live_share_policies(&self, slot: usize) -> bool {
-        self.resource_share_policies(slot)
-            .any(|p| p.action & client::SHARE_ACTION_REQUIRE == 0 || p.retired != p.access_mask)
     }
 
     /// Suspends share authorization for `(client, handle)` and any descendant resources
@@ -2012,13 +2009,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.resource_slot(client, handle) else {
             return;
         };
-        let Some((res_parent, share_modified, child_count, parent_diverged)) =
+        let Some((res_parent, share_modified, child_count, parent_diverged, explicit_policy)) =
             self.resources[slot].as_ref().map(|r| {
                 (
                     r.parent,
                     r.share_modified,
                     r.child_count,
                     r.policy_parent_diverged,
+                    r.explicit_share_policy,
                 )
             })
         else {
@@ -2033,17 +2031,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 res.pending_policy_reset = false;
                 res.policy_parent_diverged = true;
                 res.policy_list_incomplete = true;
+                res.explicit_share_policy = false;
             }
             return;
         }
-        let has_explicit_shares = self.has_live_share_policies(slot);
         if self.is_share_chain_suspended_with(client, handle, parent_of) {
             if let Some(res) = self.resources[slot].as_mut() {
-                res.pending_policy_reset = share_modified && !has_explicit_shares;
+                res.pending_policy_reset = share_modified && !explicit_policy;
             }
             return;
         }
-        if !share_modified || has_explicit_shares {
+        if !share_modified || explicit_policy {
             if let Some(res) = self.resources[slot].as_mut() {
                 res.pending_policy_reset = false;
             }
@@ -2060,6 +2058,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             res.share_modified = false;
             res.pending_policy_reset = false;
             res.policy_list_incomplete = false;
+            res.explicit_share_policy = false;
         }
     }
 
@@ -2075,25 +2074,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if self.is_share_chain_suspended_with(client, handle, parent_of) {
             return;
         }
-        let Some((share_modified, child_count)) = self.resources[slot]
+        let Some((share_modified, child_count, explicit_policy)) = self.resources[slot]
             .as_ref()
-            .map(|r| (r.share_modified, r.child_count))
+            .map(|r| (r.share_modified, r.child_count, r.explicit_share_policy))
         else {
             return;
         };
         if let Some(res) = self.resources[slot].as_mut() {
             res.pending_policy_reset = false;
         }
-        if !share_modified || child_count != 0 {
-            return;
-        }
-        if self.has_live_share_policies(slot) {
+        if !share_modified || child_count != 0 || explicit_policy {
             return;
         }
         self.remove_share_policies(slot, |_| true);
         if let Some(res) = self.resources[slot].as_mut() {
             res.share_modified = false;
             res.policy_list_incomplete = false;
+            res.explicit_share_policy = false;
         }
     }
 
@@ -2231,6 +2228,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         if let Some(res) = self.resources[slot].as_mut() {
             res.pending_policy_reset = false;
+            res.explicit_share_policy = true;
             if !compose {
                 res.policy_list_incomplete = false;
             }
@@ -4074,6 +4072,7 @@ mod dependant_order_tests {
                 pending_policy_reset: false,
                 policy_parent_diverged: false,
                 policy_list_incomplete: false,
+                explicit_share_policy: false,
                 child_count: 0,
             };
             if i % 17 == 0 {

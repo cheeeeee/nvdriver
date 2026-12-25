@@ -14524,9 +14524,14 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                 // policy naming it speaks for modeset, not for the process on whose behalf modeset duplicates,
                 // so no destination client is passed and only the requester's own rights count.
                 if src_is_modeset
-                    || !(&*node)
-                        .server
-                        .may_dup_from(&user_caller, 0, h_client_src, h_object_src)
+                    || !(&*node).server.may_dup_from_device_with_parent(
+                        &user_caller,
+                        0,
+                        h_client_src,
+                        h_object_src,
+                        false,
+                        |c, h| (&*node).classes.find(c, h).map(|e| e.parent),
+                    )
                 {
                     nv_rs_core::le::idx::put_u32(
                         top,
