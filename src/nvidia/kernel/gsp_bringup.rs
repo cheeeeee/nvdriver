@@ -4548,6 +4548,8 @@ pub fn forward_escape(
                     .class_of(payload.client_src, payload.object_src)
                     .unwrap_or(0);
                 if dup_class == 0 {
+                    // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                    // `&mut Node` borrow (all call sites hold only shared `&*node` access).
                     dup_class = unsafe {
                         crate::rmapi_node::resolve_gsp_dup_class(
                             payload.client_src,

@@ -2903,8 +2903,14 @@ pub(crate) unsafe fn on_gsp_interleave_request(
     }
 }
 
+/// Resolves the external RM class of `(src_client, src_object)` from `Server` or `GpuClasses`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no `&mut Node` borrow is currently active.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn resolve_gsp_dup_class(src_client: u32, src_object: u32) -> u32 {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock` with no active `&mut Node` borrow, so
+    // `RMAPI_NODE_PTR` (when non-null) refers to a live `Node` valid for shared access.
     unsafe {
         let Some(node) = RMAPI_NODE_PTR.as_ref() else {
             return 0;
@@ -2912,11 +2918,9 @@ pub(crate) unsafe fn resolve_gsp_dup_class(src_client: u32, src_object: u32) -> 
         if let Some((class, _, _)) = node.server.resource_meta(src_client, src_object) {
             return class;
         }
-        node.classes.find(src_client, src_object).map_or(0, |e| match e.kind {
-            nv_rs_core::rmapi::gpu::Kind::Device => 0x0080,
-            nv_rs_core::rmapi::gpu::Kind::Subdevice => 0x2080,
-            _ => e.instance,
-        })
+        node.classes
+            .find(src_client, src_object)
+            .map_or(0, |e| nv_rs_core::rmapi::node::ControlNode::<1, 1>::resolve_class_entry(&e).0)
     }
 }
 

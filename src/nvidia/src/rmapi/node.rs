@@ -612,6 +612,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// Walks `GpuClasses` and `Server` ancestors so class-table-only children inherit
     /// share restrictions from an ancestor `Server` resource instead of falling back
     /// directly to the client's `0xd04` `ShareList`.
+    /// Maps a `GpuClasses` entry to `(external_class, internal_class)`, resolving GSP channel
+    /// aliases (`0xc76f`, `0xcb6f`) through [`Server::lookup_gsp_mirror_descriptor`]. Returns
+    /// `(0, 0)` for entries with neither a known `Kind` nor a non-zero `instance`.
+    pub fn resolve_class_entry(entry: &crate::rmapi::gpu::Entry) -> (u32, u32) {
+        match entry.kind {
+            Kind::Device => (0x0080, 0xe0ac20),
+            Kind::Subdevice => (crate::rmapi::gpu::CLASS_SUBDEVICE, 0x4b01b3),
+            _ if entry.instance != 0 => {
+                let cls = entry.instance;
+                let internal = Server::<1, 1>::lookup_gsp_mirror_descriptor(cls)
+                    .map_or(cls, |d| d.internal_class);
+                (cls, internal)
+            }
+            _ => (0, 0),
+        }
+    }
+
     pub fn may_dup_source_device(
         &self,
         caller: &Caller,
@@ -630,40 +647,43 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             );
         }
         let src_entry = self.classes.find(src_client, src_handle);
-        let src_class = src_entry.map(|entry| match entry.kind {
-            Kind::Device => 0x0080,
-            Kind::Subdevice => crate::rmapi::gpu::CLASS_SUBDEVICE,
-            _ => entry.instance,
-        });
+        let src_resolved = src_entry.as_ref().map(Self::resolve_class_entry);
+        let src_class = src_resolved.map(|(cls, _)| cls);
         if src_class.is_some_and(server::is_non_copyable_class) {
             return false;
         }
-        let src_internal_class = src_entry.and_then(|entry| match entry.kind {
-            Kind::Device => Some(0xe0ac20),
-            Kind::Subdevice => Some(0x4b01b3),
-            _ if entry.instance != 0 => Some(
-                Server::<1, 1>::lookup_gsp_mirror_descriptor(entry.instance)
-                    .map_or(entry.instance, |d| d.internal_class),
-            ),
-            _ => None,
-        });
+        let src_internal_class =
+            src_resolved.and_then(|(_, internal)| (internal != 0).then_some(internal));
         let mut policy_handle = src_handle;
-        let mut cur = src_handle;
-        for _ in 0..8 {
-            let next = if let Some(entry) = self.classes.find(src_client, cur) {
-                entry.parent
-            } else if let Some(obj) = self.server.object(src_client, cur) {
-                obj.parent
-            } else {
-                break;
-            };
-            if next == 0 || next == src_client || next == cur {
-                break;
+        if src_entry.is_some() {
+            let mut cur = src_handle;
+            let mut seen = [0u32; 8];
+            let mut resolved = false;
+            for depth in 0..seen.len() {
+                seen[depth] = cur;
+                let next = if let Some(entry) = self.classes.find(src_client, cur) {
+                    entry.parent
+                } else if let Some(obj) = self.server.object(src_client, cur) {
+                    obj.parent
+                } else {
+                    return false;
+                };
+                if next == 0 || next == src_client {
+                    resolved = true;
+                    break;
+                }
+                if seen[..=depth].contains(&next) {
+                    return false;
+                }
+                cur = next;
+                if self.server.resource_meta(src_client, cur).is_some() {
+                    policy_handle = cur;
+                    resolved = true;
+                    break;
+                }
             }
-            cur = next;
-            if self.server.resource_meta(src_client, cur).is_some() {
-                policy_handle = cur;
-                break;
+            if !resolved {
+                return false;
             }
         }
         self.server.may_dup_from_device_with_policy_ancestor(
@@ -1826,16 +1846,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     status::INVALID_OBJECT_PARENT
                 });
             };
-            let (class, internal_class) = match entry.kind {
-                Kind::Device => (0x0080, 0xe0ac20),
-                Kind::Subdevice => (crate::rmapi::gpu::CLASS_SUBDEVICE, 0x4b01b3),
-                _ => {
-                    let cls = entry.instance;
-                    let internal = Server::<1, 1>::lookup_gsp_mirror_descriptor(cls)
-                        .map_or(cls, |d| d.internal_class);
-                    (cls, internal)
-                }
-            };
+            let (class, internal_class) = Self::resolve_class_entry(&entry);
             let parent = if entry.parent == 0 {
                 client
             } else {
@@ -11540,6 +11551,110 @@ mod version_negotiation_tests {
             status::OK
         );
         assert!(!node.server.is_policy_mirror(src_client, dev_mf));
+
+        // Exhausted (>8 hops) or cyclic class-only ancestry fails closed instead of falling back
+        // to a permissive client share list.
+        assert_eq!(
+            node.share_object(
+                &src_caller,
+                &share_req(
+                    src_client,
+                    src_client,
+                    other_client,
+                    client::ACCESS_DUP_OBJECT,
+                    client::SHARE_TYPE_CLIENT,
+                    0,
+                ),
+            ),
+            status::OK
+        );
+        let deep_root = 0x0080_0080u32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            deep_root,
+            src_client,
+            Kind::Device,
+            gpu_id,
+            0,
+        );
+        assert_eq!(
+            node.share_object(
+                &src_caller,
+                &share_req(
+                    src_client,
+                    deep_root,
+                    dst_client,
+                    client::ACCESS_DUP_OBJECT,
+                    client::SHARE_TYPE_CLIENT,
+                    0,
+                ),
+            ),
+            status::OK
+        );
+        let mut parent_h = deep_root;
+        let mut hop8 = 0u32;
+        let mut hop9 = 0u32;
+        for step in 1..=9u32 {
+            let h = 0x0002_0080u32 + step;
+            insert_test_class_entry(
+                &mut node,
+                src_client,
+                h,
+                parent_h,
+                Kind::BinaryApi,
+                gpu_id,
+                0x2,
+            );
+            parent_h = h;
+            if step == 8 {
+                hop8 = h;
+            } else if step == 9 {
+                hop9 = h;
+            }
+        }
+        assert!(node.may_dup_source_device(&dst_caller, Some(dst_client), src_client, hop8, false));
+        assert!(!node.may_dup_source_device(
+            &other_caller,
+            Some(other_client),
+            src_client,
+            hop8,
+            false
+        ));
+        assert!(!node.may_dup_source_device(
+            &other_caller,
+            Some(other_client),
+            src_client,
+            hop9,
+            false
+        ));
+        let cyc_a = 0x0002_0091u32;
+        let cyc_b = 0x0002_0092u32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            cyc_a,
+            cyc_b,
+            Kind::BinaryApi,
+            gpu_id,
+            0x2,
+        );
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            cyc_b,
+            cyc_a,
+            Kind::BinaryApi,
+            gpu_id,
+            0x2,
+        );
+        assert!(!node.may_dup_source_device(
+            &other_caller,
+            Some(other_client),
+            src_client,
+            cyc_a,
+            false
+        ));
     }
 
     #[test]
