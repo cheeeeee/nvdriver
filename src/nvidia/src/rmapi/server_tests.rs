@@ -4615,6 +4615,22 @@ fn destroy_listed_precomputes_confirmed_subtree_and_preserves_outside_class_link
         }),
         status::OK
     );
+    // A subsequent COMPOSE REQUIRE on an unrelated right while still suspended must also keep
+    // `pending_policy_reset`, so unsuspension still strips the earlier ACCESS_DUP_OBJECT grant.
+    assert_eq!(
+        server.share_resource_with(
+            &owner,
+            root,
+            leaf11,
+            0,
+            1,
+            u16::from(crate::rmapi::client::SHARE_ACTION_COMPOSE)
+                | u16::from(crate::rmapi::client::SHARE_ACTION_REQUIRE),
+            ACCESS_DEBUG,
+            |c, h| tree.class_parent(c, h)
+        ),
+        status::OK
+    );
     assert!(!server
         .may_dup_from_device_with_parent(&_stranger, 0, root, leaf11, false, |c, h| tree
             .class_parent(c, h)));
@@ -4622,4 +4638,32 @@ fn destroy_listed_precomputes_confirmed_subtree_and_preserves_outside_class_link
     assert!(!server
         .may_dup_from_device_with_parent(&_stranger, 0, root, leaf11, false, |c, h| tree
             .class_parent(c, h)));
+
+    // Case 12: Confirmed ancestry `q12 -> u12 (class-only) -> h12` where `h12` has native parent
+    // `p12` outside `q12`. Freeing `q12` must discover and destroy `h12` across `u12`.
+    let (mut p12, mut q12, mut h12) = (0x119u32, 0x11au32, 0x319u32);
+    let u12 = 0x21au32;
+    for (h, p, cls) in [
+        (&mut p12, root, 0x80u32),
+        (&mut q12, root, 0x80),
+        (&mut h12, 0x119, 0x2),
+    ] {
+        let ic = if cls == 0x80 { 0xe0ac20 } else { cls };
+        server
+            .import_resource(&owner, root, p, h, cls, ic, false)
+            .unwrap();
+    }
+    tree.parents.extend([
+        (root, p12, root),
+        (root, q12, root),
+        (root, u12, q12),
+        (root, h12, u12),
+    ]);
+    server.reset_confirmed_share_policy_with(root, u12, h12, |c, h| tree.class_parent(c, h));
+    tree.destroyed.clear();
+    assert!(server.free_object(root, q12, &mut tree));
+    assert!(server.resource_meta(root, q12).is_none());
+    assert!(server.resource_meta(root, h12).is_none());
+    assert_eq!(tree.destroyed.iter().filter(|&&h| h == h12).count(), 1);
+    assert!(server.resource_meta(root, p12).is_some());
 }

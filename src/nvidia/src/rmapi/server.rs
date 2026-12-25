@@ -2302,9 +2302,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         // must not clear `explicit_share_policy`, and confirmed same-parent reuse strips grants
         // while keeping recorded restrictions intact.
         if let Some(res) = self.resources[slot].as_mut() {
-            // Preserve a pending replacement reset across transient grants issued while an
-            // ancestor is suspended so unsuspension still strips those grants.
-            if !(is_grant && suspended) {
+            // Preserve a pending replacement reset across every edit made while an ancestor
+            // is suspended (including COMPOSE REQUIRE/REVOKE) so unsuspension still strips
+            // grants added during suspension.
+            if !suspended {
                 res.pending_policy_reset = false;
             }
             if !compose {
@@ -3247,7 +3248,47 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// Appends to `order` the resources of `client` that `related` picks, in the order of the child map and of
     /// `depRefMap` (NVOC class id, then handle), in one pass over the table. At most `limit` (2 or more): with more of
     /// them it appends the first ones and returns the key to continue `after`.
+    fn first_server_confirmed_ancestor<O: Objects>(
+        resources: &Slab<Resource, R, A>,
+        resource: &Resource,
+        objects: &O,
+    ) -> Option<u32> {
+        if !resource.policy_parent_diverged {
+            return Some(resource.parent);
+        }
+        let client = resource.client;
+        let mut cur = objects.class_parent(client, resource.handle)?;
+        for _ in 0..=MAX_RESOURCE_DEPTH {
+            if cur == 0 || cur == client {
+                return None;
+            }
+            if resources
+                .iter()
+                .flatten()
+                .any(|r| r.client == client && r.handle == cur)
+            {
+                return Some(cur);
+            }
+            let next = objects.class_parent(client, cur)?;
+            if next == cur {
+                return None;
+            }
+            cur = next;
+        }
+        None
+    }
+
     fn next_related<F: Fn(&Resource) -> bool>(
+        &mut self,
+        client: u32,
+        after: Option<(u32, u32)>,
+        limit: usize,
+        related: &F,
+    ) -> Option<(u32, u32)> {
+        self.next_related_in(client, after, limit, &|_, resource| related(resource))
+    }
+
+    fn next_related_in<F: Fn(&Slab<Resource, R, A>, &Resource) -> bool>(
         &mut self,
         client: u32,
         after: Option<(u32, u32)>,
@@ -3265,7 +3306,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             if resource.client != client
                 || after.is_some_and(|after| key <= after)
                 || last.is_some_and(|last| key >= last)
-                || !related(resource)
+                || !related(resources, resource)
             {
                 continue;
             }
@@ -3303,6 +3344,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         after: Option<(u32, u32)>,
         depth: u8,
         objects: &O,
+        has_diverged: bool,
     ) -> Option<(u32, u32)> {
         let room = self.resources.len() + WALK_ROOM - self.order.len();
         let held = WALK_LEVEL_ROOM * usize::from(WALK_LEVELS - depth);
@@ -3320,19 +3362,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             };
             return self.next_related(object.client, after, limit, &dependant);
         }
-        let (client, parent) = match target {
-            WalkTarget::Client(client) => (client, client),
+        let (client, parent, no_native_children) = match target {
+            WalkTarget::Client(client) => (client, client, false),
             WalkTarget::Resource(slot) => {
                 let current = self.resources[slot as usize]?;
-                (current.client, current.handle)
+                (current.client, current.handle, current.child_count == 0)
             }
         };
-        let child = |resource: &Resource| {
+        // Fast path for trees with no diverged parent pointers: skip scanning ordinary leaves.
+        if !has_diverged && no_native_children {
+            return None;
+        }
+        let child = |resources: &Slab<Resource, R, A>, resource: &Resource| {
             resource.parent == parent
-                || Self::effective_resource_parent(resource, &|c, h| objects.class_parent(c, h))
-                    == Ok(parent)
+                || (has_diverged
+                    && resource.policy_parent_diverged
+                    && Self::first_server_confirmed_ancestor(resources, resource, objects)
+                        == Some(parent))
         };
-        self.next_related(client, after, limit, &child)
+        self.next_related_in(client, after, limit, &child)
     }
 
     /// `clientUpdatePendingFreeList(target, bMove = NV_TRUE)`: puts `target` at the front of the list, then recurses on
@@ -3342,7 +3390,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// `depth` is 0 for the client itself and 1 for a resource the walk starts with, so a path has room for
     /// [`MAX_WALK_DEPTH`] resources in both cases. This recurses on the kernel's stack, so it keeps no more than its
     /// place in the list; the passes over the table are in [`Self::collect_related`].
-    fn update_pending<O: Objects>(&mut self, target: WalkTarget, objects: &O, depth: u8) {
+    fn update_pending<O: Objects>(
+        &mut self,
+        target: WalkTarget,
+        objects: &O,
+        depth: u8,
+        has_diverged: bool,
+    ) {
         if depth >= WALK_LEVELS {
             return;
         }
@@ -3353,11 +3407,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let mut dependants = false;
         let mut after = None;
         loop {
-            after = self.collect_related(target, dependants, after, depth, objects);
+            after = self.collect_related(target, dependants, after, depth, objects, has_diverged);
             let mut index = start;
             while index < self.order.len() {
                 let related = WalkTarget::Resource(self.order[index] as u32);
-                self.update_pending(related, objects, depth + 1);
+                self.update_pending(related, objects, depth + 1, has_diverged);
                 index += 1;
             }
             while self.order.len() > start {
@@ -3393,9 +3447,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 return;
             }
         }
+        let has_diverged = self
+            .resources
+            .iter()
+            .flatten()
+            .any(|r| r.client == client && r.policy_parent_diverged);
         match target {
-            Some(slot) => self.update_pending(WalkTarget::Resource(slot as u32), objects, 1),
-            None => self.update_pending(WalkTarget::Client(client), objects, 0),
+            Some(slot) => {
+                self.update_pending(WalkTarget::Resource(slot as u32), objects, 1, has_diverged)
+            }
+            None => self.update_pending(WalkTarget::Client(client), objects, 0, has_diverged),
         }
         // The walk visits the list as it stood before each move; a moved entry lands in
         // front of the walk, so going on with the remembered successor is exact.
@@ -3407,7 +3468,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             entry = self.links[entry].next as usize;
             if self.resources[slot].is_some_and(|resource| resource.high_priority) {
-                self.update_pending(WalkTarget::Resource(slot as u32), objects, 1);
+                self.update_pending(WalkTarget::Resource(slot as u32), objects, 1, has_diverged);
             }
         }
         // Hand the list over as slots and leave no entry linked.
