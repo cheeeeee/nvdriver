@@ -2877,7 +2877,7 @@ static void nv_rs_dmabuf_restore_pm_gen(struct pci_dev *pdev, u64 expected_pm_ge
     size_t cap;
     unsigned long flags;
     u64 cursor_seq = 0;
-    bool more = true, match, other_blocked = false, saw_other_blocked = false, deferred = false;
+    bool more = true, match, other_blocked = false, deferred = false;
 
     if (!pdev || !expected_pm_gen)
         return;
@@ -2935,8 +2935,6 @@ static void nv_rs_dmabuf_restore_pm_gen(struct pci_dev *pdev, u64 expected_pm_ge
             }
             spin_lock_irqsave(&nv_rs_dmabuf_block_lock, flags);
             match = nv_rs_dmabuf_pm_gen_state_locked(pdev, expected_pm_gen, &other_blocked);
-            if (other_blocked)
-                saw_other_blocked = true;
             if (match && !other_blocked && !priv->revoked) {
                 WRITE_ONCE(priv->peer_suspended, false);
                 WRITE_ONCE(priv->suspended, false);
@@ -2965,11 +2963,11 @@ static void nv_rs_dmabuf_restore_pm_gen(struct pci_dev *pdev, u64 expected_pm_ge
     }
     if (batch != stack_batch)
         kvfree(batch);
-    if (deferred || (has_deadline && match && saw_other_blocked)) {
+    if (deferred || (has_deadline && match)) {
         nv_rs_dmabuf_queue_pm_restore(pdev, expected_pm_gen);
     } else if (match) {
         nv_rs_dmabuf_clear_pm_if_gen(pdev, expected_pm_gen);
-        if (saw_other_blocked && !nv_rs_dmabuf_pdev_blocked_self(pdev))
+        if (!nv_rs_dmabuf_pdev_blocked_self(pdev))
             nv_rs_dmabuf_restore_reason(pdev, 0);
     }
 }
