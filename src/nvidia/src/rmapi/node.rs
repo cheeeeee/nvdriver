@@ -660,9 +660,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// Validates every firmware-only mirror on `(client, handle)`'s `Server` parent chain
-    /// against `self.classes` in `(class, parent, entry_id)`. Returns `OBJECT_NOT_FOUND` when
-    /// `handle` itself is stale and `INVALID_OBJECT_PARENT` when an ancestor is stale or depth
-    /// is exhausted.
+    /// (including ancestors above native `Server` objects) against `self.classes` in
+    /// `(class, parent, entry_id)`. Returns `OBJECT_NOT_FOUND` when `handle` itself is stale
+    /// and `INVALID_OBJECT_PARENT` when an ancestor is stale or depth is exhausted.
     fn validate_firmware_only_mirror_chain(
         &self,
         client: u32,
@@ -671,7 +671,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut cur = handle;
         let mut seen = [0u32; 8];
         for depth in 0..seen.len() {
-            if cur == 0 || cur == client || !self.server.is_firmware_only_mirror(client, cur) {
+            if cur == 0 || cur == client {
                 return Ok(());
             }
             let mismatch_status = if depth == 0 {
@@ -683,26 +683,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return Err(mismatch_status);
             }
             seen[depth] = cur;
-            let (Some(obj), Some((entry, entry_id))) = (
-                self.server.object(client, cur),
-                self.classes.find_with_id(client, cur),
-            ) else {
-                return Err(mismatch_status);
+            let Some(obj) = self.server.object(client, cur) else {
+                return Ok(());
             };
-            let mirror_entry_id = self.server.resource_class_entry_id(client, cur);
-            if !Self::class_entry_matches_object(
-                &entry,
-                entry_id,
-                client,
-                obj.parent,
-                obj.class,
-                mirror_entry_id,
-            ) {
-                return Err(mismatch_status);
+            if self.server.is_firmware_only_mirror(client, cur) {
+                let Some((entry, entry_id)) = self.classes.find_with_id(client, cur) else {
+                    return Err(mismatch_status);
+                };
+                let mirror_entry_id = self.server.resource_class_entry_id(client, cur);
+                if !Self::class_entry_matches_object(
+                    &entry,
+                    entry_id,
+                    client,
+                    obj.parent,
+                    obj.class,
+                    mirror_entry_id,
+                ) {
+                    return Err(mismatch_status);
+                }
             }
             cur = obj.parent;
         }
-        if cur == 0 || cur == client || !self.server.is_firmware_only_mirror(client, cur) {
+        if cur == 0 || cur == client || self.server.object(client, cur).is_none() {
             Ok(())
         } else {
             Err(status::INVALID_OBJECT_PARENT)
@@ -728,6 +730,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let server_meta = self.server.resource_meta(src_client, src_handle);
         let has_server = server_meta.is_some();
         if has_server && !self.server.is_firmware_only_mirror(src_client, src_handle) {
+            if !self.firmware_only_mirror_chain_matches(src_client, src_handle) {
+                return false;
+            }
             return self.server.may_dup_from_device(
                 caller,
                 dst_client.unwrap_or(0),
@@ -6390,6 +6395,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         promote: bool,
     ) -> Result<bool, NvStatus> {
         if self.server.resource_meta(client, device).is_some() {
+            self.validate_firmware_only_mirror_chain(client, device)?;
             if promote {
                 self.server.clear_policy_only(client, device);
             }
@@ -6441,6 +6447,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// state through such a handle.
     fn ensure_server_host_target(&mut self, caller: &Caller, client: u32, object: u32) -> NvStatus {
         if self.server.resource_meta(client, object).is_some() {
+            if let Err(st) = self.validate_firmware_only_mirror_chain(client, object) {
+                return st;
+            }
             if matches!(
                 self.classes.find(client, object).map(|e| e.kind),
                 Some(Kind::Device | Kind::Subdevice)
@@ -7915,12 +7924,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     && !should_skip_client(entry.client, server.client_owner(entry.client))
                     && !server.is_firmware_only_mirror(entry.client, entry.handle)
                 {
-                    let mut requests = entry.watchdog;
-                    crate::rmapi::providers::kernel_rc::change_state(
-                        &mut gpu.props.watchdog,
-                        &mut requests,
-                        crate::rmapi::providers::kernel_rc::OP_CLIENT_DESTRUCTION,
-                    );
+                    crate::rmapi::gpu::release_subdevice_watchdog(gpu, entry.watchdog);
                 }
             });
         }
@@ -13272,6 +13276,210 @@ mod version_negotiation_tests {
                 .watchdog
                 .enable_requests,
             1
+        );
+    }
+
+    #[test]
+    fn stale_mirror_ancestor_blocks_native_child_promote_and_free_releases_watchdog() {
+        let mut node = ControlNode::<0, 0>::new();
+        let mut gpu = ga102_gpu();
+        gpu.facts = Some(crate::rmapi::gpu::GpuFacts::new(
+            0x1720_00a1,
+            0x2232_10de,
+            0,
+            0xa1,
+        ));
+        let gpu_id = gpu.card.gpu_id;
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let src_owner = 0x4540u64;
+        let dst_owner = 0x5540u64;
+        let src_client = 0xc1d0_0540u32;
+        let dst_client = 0xc1d0_0541u32;
+        let src_caller = Caller {
+            pid: 56,
+            ..caller_for(src_owner)
+        };
+        let dst_caller = Caller {
+            pid: 57,
+            ..caller_for(dst_owner)
+        };
+        alloc_root(&mut node, src_owner, src_client);
+        alloc_root(&mut node, dst_owner, dst_client);
+
+        let dev = 0x0080_0540u32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            dev,
+            src_client,
+            Kind::Device,
+            gpu_id,
+            0,
+        );
+        // Mirror `dev` as firmware-only and grant DUP to `dst_client`.
+        assert!(!node
+            .ensure_server_device_mode(&src_caller, src_client, dev, false)
+            .is_err());
+        let grant = share_req(
+            src_client,
+            dev,
+            dst_client,
+            client::ACCESS_DUP_OBJECT,
+            client::SHARE_TYPE_CLIENT,
+            0,
+        );
+        assert_eq!(node.share_object(&src_caller, &grant), status::OK);
+
+        // Attach a native (non-firmware-only) child under the mirrored `dev`.
+        let mut native_child = 0x0002_0540u32;
+        node.server
+            .import_resource(
+                &src_caller,
+                src_client,
+                dev,
+                &mut native_child,
+                0x2,
+                0x2,
+                false,
+            )
+            .unwrap();
+        assert!(node.may_dup_source_device(
+            &dst_caller,
+            Some(dst_client),
+            src_client,
+            native_child,
+            false
+        ));
+
+        // Replace `dev` in `self.classes`; native child dup, promote, and host-target lookup must all fail closed.
+        let _ = node.classes.remove_entry(src_client, dev);
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            dev,
+            src_client,
+            Kind::Device,
+            gpu_id,
+            0,
+        );
+        assert!(!node.may_dup_source_device(
+            &dst_caller,
+            Some(dst_client),
+            src_client,
+            native_child,
+            false
+        ));
+        assert_eq!(
+            node.ensure_server_device_mode(&src_caller, src_client, dev, true),
+            Err(status::OBJECT_NOT_FOUND)
+        );
+        assert_eq!(
+            node.ensure_server_host_target(&src_caller, src_client, dev),
+            status::OBJECT_NOT_FOUND
+        );
+        assert!(node.server.is_firmware_only_mirror(src_client, dev));
+
+        // Ordinary policy-mirror free of a subdevice releases its watchdog request.
+        let mut req = crate::rmapi::providers::kernel_rc::Requests::default();
+        {
+            let facts = node.gpus.facts_mut(gpu_id).unwrap();
+            assert_eq!(
+                crate::rmapi::providers::kernel_rc::change_state(
+                    &mut facts.props.watchdog,
+                    &mut req,
+                    crate::rmapi::providers::kernel_rc::OP_ENABLE,
+                ),
+                status::OK
+            );
+            assert_eq!(facts.props.watchdog.enable_requests, 1);
+        }
+        let dev2 = 0x0080_0541u32;
+        let sub_wd = 0x2080_0541u32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            dev2,
+            src_client,
+            Kind::Device,
+            gpu_id,
+            0,
+        );
+        node.classes
+            .insert_entry(crate::rmapi::gpu::Entry {
+                client: src_client,
+                handle: sub_wd,
+                parent: dev2,
+                kind: Kind::Subdevice,
+                gpu_id,
+                instance: 0,
+                cache_instance: None,
+                watchdog: req,
+                resource_locks: [0; 3],
+                va_mode: 0,
+                va_plain: false,
+                default_va_geometry: false,
+                dma_offset: 0,
+                dma_limit: 0,
+                default_pdb: None,
+                default_space_id: 0,
+                ctxdma_flags: 0,
+                ctxdma_offset: 0,
+                ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
+                is_notifier: false,
+            })
+            .unwrap();
+        let (_, sub_entry_id) = node.classes.find_with_id(src_client, sub_wd).unwrap();
+        let mut dev2_h = dev2;
+        let mut sub_h = sub_wd;
+        node.server
+            .import_policy_mirror(
+                &src_caller,
+                src_client,
+                src_client,
+                &mut dev2_h,
+                MIRRORED_DEVICE.0,
+                MIRRORED_DEVICE.1,
+                node.classes.find_with_id(src_client, dev2).unwrap().1,
+            )
+            .unwrap();
+        node.server
+            .import_policy_mirror(
+                &src_caller,
+                src_client,
+                dev2,
+                &mut sub_h,
+                MIRRORED_SUBDEVICE.0,
+                MIRRORED_SUBDEVICE.1,
+                sub_entry_id,
+            )
+            .unwrap();
+        let mut os = NoOs;
+        let mut engine = NoEngine;
+        let mut bound = Bound {
+            classes: &mut node.classes,
+            gpus: &mut node.gpus,
+            os: &mut os,
+            engine: &mut engine,
+            nested: &mut [],
+        };
+        assert_eq!(
+            node.server
+                .free(&src_caller, src_client, sub_wd, &mut bound)
+                .status,
+            status::OK
+        );
+        assert!(node.classes.find(src_client, sub_wd).is_none());
+        assert_eq!(
+            node.gpus
+                .facts(gpu_id)
+                .unwrap()
+                .props
+                .watchdog
+                .enable_requests,
+            0
         );
     }
 }

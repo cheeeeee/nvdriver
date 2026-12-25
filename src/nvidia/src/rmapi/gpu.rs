@@ -7956,6 +7956,14 @@ impl<'a> From<&'a VideoRegion> for (&'a VideoRegion, bool) {
     }
 }
 
+pub(crate) fn release_subdevice_watchdog(gpu: &mut GpuFacts, mut requests: kernel_rc::Requests) {
+    kernel_rc::change_state(
+        &mut gpu.props.watchdog,
+        &mut requests,
+        kernel_rc::OP_CLIENT_DESTRUCTION,
+    );
+}
+
 impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// Allocates video memory and zeroes every extent before anyone can map it: class 0x40
     /// and the modeset scanout fallback (which user space maps through a DRM GEM object).
@@ -15306,12 +15314,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         gpu.props.resource_locks[kind].saturating_sub(entry.resource_locks[kind]);
                 }
                 // subdeviceDestruct: its watchdog requests are released.
-                let mut requests = entry.watchdog;
-                kernel_rc::change_state(
-                    &mut gpu.props.watchdog,
-                    &mut requests,
-                    kernel_rc::OP_CLIENT_DESTRUCTION,
-                );
+                release_subdevice_watchdog(gpu, entry.watchdog);
             }
         }
     }
@@ -15503,7 +15506,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         if !self.matches_firmware_only_mirror(object, class_entry_id) {
             return;
         }
-        let _ = self.classes.remove_entry(object.client, object.handle);
+        if let Some(entry) = self.classes.remove_entry(object.client, object.handle) {
+            if entry.kind == Kind::Subdevice {
+                if let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) {
+                    release_subdevice_watchdog(gpu, entry.watchdog);
+                }
+            }
+        }
         if let Some(mem) = self.classes.memory.remove(object.client, object.handle) {
             self.classes.release_backing_if_unreferenced(
                 self.os,
