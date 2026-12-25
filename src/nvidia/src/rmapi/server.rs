@@ -1671,10 +1671,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 .is_some_and(|entry| entry.overflow_suspended.contains(&handle))
     }
 
-    fn is_share_chain_suspended(&self, client: u32, handle: u32) -> bool {
-        self.is_share_chain_suspended_with(client, handle, |_, _| None)
-    }
-
     pub fn is_share_chain_suspended_with(
         &self,
         client: u32,
@@ -1775,8 +1771,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// overflow slots) once free or reallocation confirms the object. Never clears
     /// root-client `share_suspended`.
     pub fn clear_share_suspended(&mut self, client: u32, handle: u32) {
+        self.clear_share_suspended_with(client, handle, |_, _| None);
+    }
+
+    pub fn clear_share_suspended_with(
+        &mut self,
+        client: u32,
+        handle: u32,
+        parent_of: impl Fn(u32, u32) -> Option<u32>,
+    ) {
         self.clear_share_suspended_entry(client, handle);
-        self.retry_pending_policy_resets(client);
+        self.retry_pending_policy_resets_with(client, &parent_of);
     }
 
     fn clear_client_share_suspended(&mut self, client: u32) {
@@ -1825,7 +1830,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     req_len += 1;
                 }
             });
-            let mut copy_failed = false;
+            let mut copy_failed = matches!(
+                active,
+                ActiveShareList::Resource(src_slot)
+                    if self.resources[src_slot].is_some_and(|r| r.policy_list_incomplete)
+            );
             if req_len > 0 {
                 if self.share_policies.reserve_extra(req_len) {
                     match active {
@@ -2038,10 +2047,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
 
     fn finish_pending_policy_reset(&mut self, client: u32, handle: u32) {
+        self.finish_pending_policy_reset_with(client, handle, &|_, _| None);
+    }
+
+    fn finish_pending_policy_reset_with(
+        &mut self,
+        client: u32,
+        handle: u32,
+        parent_of: &impl Fn(u32, u32) -> Option<u32>,
+    ) {
         let Some(slot) = self.resource_slot(client, handle) else {
             return;
         };
-        if self.is_share_chain_suspended(client, handle) {
+        if self.is_share_chain_suspended_with(client, handle, parent_of) {
             return;
         }
         let Some((share_modified, child_count)) = self.resources[slot]
@@ -2066,7 +2084,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
     }
 
-    fn retry_pending_policy_resets(&mut self, client: u32) {
+    fn retry_pending_policy_resets_with(
+        &mut self,
+        client: u32,
+        parent_of: &impl Fn(u32, u32) -> Option<u32>,
+    ) {
         for idx in 0..self.resources.len() {
             let Some(handle) = self.resources[idx]
                 .as_ref()
@@ -2075,8 +2097,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             else {
                 continue;
             };
-            if !self.is_share_chain_suspended(client, handle) {
-                self.finish_pending_policy_reset(client, handle);
+            if !self.is_share_chain_suspended_with(client, handle, parent_of) {
+                self.finish_pending_policy_reset_with(client, handle, parent_of);
             }
         }
     }
@@ -2141,9 +2163,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let (modified, incomplete) = self.resources[slot].as_ref().map_or((false, false), |r| {
             (r.share_modified, r.policy_list_incomplete)
         });
-        if compose && incomplete {
-            return status::INSUFFICIENT_RESOURCES;
-        }
         // the list the policy applies to: none for a plain share (it starts the list over), else the resource's own
         // once modified, or the active list its first change copies
         let base = compose.then(|| {
@@ -2153,6 +2172,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 self.active_share_list(Some(slot))
             }
         });
+        if compose
+            && (incomplete
+                || matches!(
+                    base,
+                    Some(ActiveShareList::Resource(src_slot))
+                        if self.resources[src_slot].is_some_and(|r| r.policy_list_incomplete)
+                ))
+        {
+            return status::INSUFFICIENT_RESOURCES;
+        }
         let mut len = 0;
         let mut keyed = false;
         if let Some(list) = base {

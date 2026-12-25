@@ -3950,6 +3950,42 @@ fn unmirrored_child_under_suspended_ancestor_and_compose_preserves_require() {
         ),
         status::INSUFFICIENT_RESOURCES
     );
+    // An unmodified child inheriting from incomplete 0x101 also refuses COMPOSE, and
+    // suspending that child propagates policy_list_incomplete to the child itself.
+    let mut child_h = 0x200u32;
+    server
+        .import_resource(&owner, root, 0x101, &mut child_h, 0x2, 0x2, false)
+        .unwrap();
+    assert_eq!(
+        server.share_resource(
+            &owner,
+            root,
+            child_h,
+            0,
+            1,
+            crate::rmapi::client::SHARE_ACTION_COMPOSE as u16,
+            ACCESS_DUP_OBJECT
+        ),
+        status::INSUFFICIENT_RESOURCES
+    );
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree(root, child_h);
+    assert_eq!(
+        server.share_resource(
+            &owner,
+            root,
+            child_h,
+            0,
+            1,
+            crate::rmapi::client::SHARE_ACTION_COMPOSE as u16,
+            ACCESS_DUP_OBJECT
+        ),
+        status::INSUFFICIENT_RESOURCES
+    );
+    assert_eq!(
+        server.share_resource(&owner, root, child_h, b, 3, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
     // For a diverged slot (Server parent 0x100, confirmed firmware parent `new_parent`),
     // is_share_chain_suspended_with follows the confirmed parent and detects suspension on it.
     let new_parent = 0x0080_0066u32;
