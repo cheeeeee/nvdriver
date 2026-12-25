@@ -4209,5 +4209,50 @@ fn destroy_listed_precomputes_confirmed_subtree_and_preserves_outside_class_link
     assert!(server.free_object(root, dev_old, &mut tree));
     assert!(!tree.destroyed.contains(&outside_h));
     assert_eq!(tree.class_parent(root, outside_h), Some(dev_ext));
+    assert!(server.resource_meta(root, outside_h).is_some());
     assert!(server.is_share_chain_suspended_with(root, outside_h, |c, h| tree.class_parent(c, h)));
+    // Subsequent confirmed free of `dev_ext` still finds the retained Server mirror and runs its
+    // destructor.
+    assert!(server.free_object(root, dev_ext, &mut tree));
+    assert!(tree.destroyed.contains(&outside_h));
+
+    // Case 3: Client policy grants ALL duplication rights while `surviving_h` (0x303) has
+    // obsolete native parent `old_p` (0x104) and confirmed parent `live_q` (0x105), unsuspended.
+    // Freeing `old_p` must preserve `surviving_h`'s fail-closed policy (and Server mirror), so a
+    // non-owner caller stays denied until `live_q` frees it and runs its destructor.
+    assert_eq!(
+        server.share_resource(&owner, root, root, 0, 1, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    let (mut old_p, mut live_q, mut surviving_h) = (0x104u32, 0x105u32, 0x303u32);
+    server
+        .import_resource(&owner, root, root, &mut old_p, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, root, &mut live_q, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, old_p, &mut surviving_h, 0x2, 0x2, false)
+        .unwrap();
+    tree.parents.push((root, old_p, root));
+    tree.parents.push((root, live_q, root));
+    tree.parents.push((root, surviving_h, live_q));
+    tree.destroyed.clear();
+    server.reset_confirmed_share_policy_with(root, live_q, surviving_h, |c, h| {
+        tree.class_parent(c, h)
+    });
+    assert_eq!(
+        server.may_share(&_stranger, root, surviving_h),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    assert!(server.free_object(root, old_p, &mut tree));
+    assert!(!tree.destroyed.contains(&surviving_h));
+    assert_eq!(tree.class_parent(root, surviving_h), Some(live_q));
+    assert!(server.resource_meta(root, surviving_h).is_some());
+    assert_eq!(
+        server.may_share(&_stranger, root, surviving_h),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    assert!(server.free_object(root, live_q, &mut tree));
+    assert!(tree.destroyed.contains(&surviving_h));
 }

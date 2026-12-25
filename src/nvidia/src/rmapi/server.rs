@@ -407,6 +407,9 @@ struct Resource {
     /// Scratch flag set by `destroy_listed` before teardown deletes any parent entries,
     /// recording whether this resource lies inside the confirmed freed subtree.
     pending_confirmed_subtree: bool,
+    /// Scratch flag set by `destroy_listed` before teardown mutates or detaches any parent
+    /// entries, recording whether this resource lies inside `target`'s native `Server` subtree.
+    pending_real_free: bool,
     /// Number of live direct child resources (`parent == self.handle`), used to skip
     /// scanning the resource slab in `update_pending` for leaf objects.
     child_count: u32,
@@ -436,6 +439,7 @@ impl Resource {
             policy_list_incomplete: false,
             explicit_share_policy: false,
             pending_confirmed_subtree: false,
+            pending_real_free: false,
             child_count: 0,
         }
     }
@@ -1558,6 +1562,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             policy_list_incomplete: false,
             explicit_share_policy: false,
             pending_confirmed_subtree: false,
+            pending_real_free: false,
             child_count: 0,
         };
         self.insert_resource_at(slot, dup);
@@ -3432,18 +3437,70 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         false
     }
 
+    /// Retains a resource whose obsolete native `Server` parent lies inside `target`'s subtree
+    /// while its confirmed firmware parent lies outside it, preserving its policy/divergence state
+    /// and `Server` mirror for later destruction. When its current `Server` parent is being freed
+    /// and removed (not itself retained), detaches it from that parent and points `parent` at its
+    /// confirmed firmware parent (or `0` if missing or cyclic inside `slot`'s `Server` subtree).
+    fn retain_outside_resource(
+        &mut self,
+        slot: usize,
+        parent_of: &impl Fn(u32, u32) -> Option<u32>,
+    ) {
+        let Some((client, handle, old_parent)) = self.resources[slot]
+            .as_ref()
+            .map(|res| (res.client, res.handle, res.parent))
+        else {
+            return;
+        };
+        let parent_retained = old_parent != 0
+            && old_parent != client
+            && self.resource_slot(client, old_parent).is_some_and(|pslot| {
+                self.resources[pslot]
+                    .as_ref()
+                    .is_some_and(|p| p.pending_real_free && !p.pending_confirmed_subtree)
+            });
+        if parent_retained {
+            return;
+        }
+        let candidate = parent_of(client, handle).unwrap_or(0);
+        let new_parent = if candidate == 0 || candidate == handle {
+            0
+        } else if candidate == client {
+            client
+        } else if let Some(cslot) = self.resource_slot(client, candidate) {
+            if self.is_in_subtree(cslot, slot) {
+                0
+            } else {
+                candidate
+            }
+        } else {
+            candidate
+        };
+        if new_parent == old_parent {
+            return;
+        }
+        self.dec_parent_children(client, old_parent);
+        if let Some(res) = self.resources[slot].as_mut() {
+            res.parent = new_parent;
+        }
+        self.inc_parent_children(client, new_parent);
+    }
+
     fn destroy_listed<O: Objects>(&mut self, target: Option<usize>, objects: &mut O) {
         let deferred_from = self.deferred_nested.len();
         let len = self.order.len();
-        // Precompute confirmed-subtree membership before teardown removes any Server or
-        // GpuClasses entries, so deleting a sibling (e.g. `Q` before `H`) cannot hide `H`'s
-        // confirmed path to `target`.
+        // Precompute native- and confirmed-subtree membership before teardown removes or detaches
+        // any Server or GpuClasses entries, so deleting a sibling (e.g. `Q` before `H`) or
+        // detaching a retained parent cannot hide membership for later slots in `self.order`.
         for position in 0..len {
             let slot = self.order[position];
             if self.resources[slot].is_some() {
+                let real_free = self.is_freed(slot, target);
                 let confirmed =
                     self.in_confirmed_subtree(slot, target, &|c, h| objects.class_parent(c, h));
                 if let Some(res) = self.resources[slot].as_mut() {
+                    res.pending_real_free = real_free;
                     res.pending_confirmed_subtree = confirmed;
                 }
             }
@@ -3454,25 +3511,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 continue;
             };
             let object = resource.object();
-            let real_free = self.is_freed(slot, target);
+            let real_free = resource.pending_real_free;
             let confirmed = resource.pending_confirmed_subtree;
-            let nested = if real_free && !confirmed {
-                None
-            } else {
-                objects.nested_free(&object)
-            };
+            if real_free && !confirmed {
+                // Keep the Server mirror (policy/divergence state and destructor obligation) and
+                // GpuClasses link intact for a handle whose confirmed firmware parent lies outside
+                // `target`'s subtree; only detach it from a removed native parent.
+                self.retain_outside_resource(slot, &|c, h| objects.class_parent(c, h));
+                continue;
+            }
+            let nested = objects.nested_free(&object);
             if real_free {
-                let _ =
-                    self.remove_resource_at(slot, confirmed, &|c, h| objects.class_parent(c, h));
+                let _ = self.remove_resource_at(slot, true, &|c, h| objects.class_parent(c, h));
             } else if let Some(entry) = self.resources[slot].as_mut() {
                 entry.invalidated = true;
             }
-            // Skip host destruction for a retained handle whose confirmed firmware parent
-            // lies outside `target`'s subtree so its GpuClasses entry (and any inherited
-            // suspension through that confirmed parent) stays intact.
-            if !(real_free && !confirmed) {
-                objects.destruct(&object);
-            }
+            objects.destruct(&object);
             if let Some(nested_handle) = nested {
                 if let Some(nested_slot) = self.resource_slot(object.client, nested_handle) {
                     // If the nested handle is already on our pending list after `position`
@@ -3480,10 +3534,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     // destroy and remove it right here so it is gone on later frees.
                     let in_list = self.order.as_slice()[position + 1..].contains(&nested_slot);
                     if in_list {
-                        let nested_real_free = self.is_freed(nested_slot, target);
-                        let nested_confirmed = self.resources[nested_slot]
-                            .is_some_and(|r| r.pending_confirmed_subtree);
-                        if let Some(nested_res) =
+                        let (nested_real_free, nested_confirmed) = self.resources[nested_slot]
+                            .map_or((false, false), |r| {
+                                (r.pending_real_free, r.pending_confirmed_subtree)
+                            });
+                        if nested_real_free && !nested_confirmed {
+                            self.retain_outside_resource(nested_slot, &|c, h| {
+                                objects.class_parent(c, h)
+                            });
+                        } else if let Some(nested_res) =
                             self.remove_resource_at(nested_slot, nested_confirmed, &|c, h| {
                                 objects.class_parent(c, h)
                             })
@@ -3491,9 +3550,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                             // Match the main loop: still destruct invalidated-dependant nested
                             // handles (`!nested_real_free`), and skip only retained handles
                             // outside `target`'s confirmed firmware subtree.
-                            if !(nested_real_free && !nested_confirmed) {
-                                objects.destruct(&nested_res.object());
-                            }
+                            objects.destruct(&nested_res.object());
                         }
                     } else if target.is_some()
                         // Against the whole list: an outer frame may have queued it already.
@@ -4149,6 +4206,7 @@ mod dependant_order_tests {
                 policy_list_incomplete: false,
                 explicit_share_policy: false,
                 pending_confirmed_subtree: false,
+                pending_real_free: false,
                 child_count: 0,
             };
             if i % 17 == 0 {
