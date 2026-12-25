@@ -4009,6 +4009,12 @@ fn unmirrored_child_under_suspended_ancestor_and_compose_preserves_require() {
             (cl == root && h == fw_child).then_some(0x101)
         })
     );
+    // Exhausting MAX_RESOURCE_DEPTH without terminating also fails closed.
+    assert!(
+        server.is_share_chain_suspended_with(root, 0x7000_0001, |cl, h| {
+            (cl == root).then_some(h.wrapping_add(1))
+        })
+    );
     assert_eq!(
         server.share_resource(&owner, root, 0x101, b, 3, 0, ACCESS_DUP_OBJECT),
         status::OK

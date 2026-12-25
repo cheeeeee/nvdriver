@@ -14926,6 +14926,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .any(|entry| entry.client == client && entry.state.depends_on(handle))
     }
 
+    fn class_parent(&self, client: u32, handle: u32) -> Option<u32> {
+        self.classes.find(client, handle).map(|e| e.parent)
+    }
     fn depends_on(&self, candidate: &ObjectRef, object: &ObjectRef) -> bool {
         let client = object.client;
         if candidate.client != client || candidate.handle == object.handle {

@@ -193,6 +193,11 @@ pub trait Objects {
     fn nested_free(&self, _object: &ObjectRef) -> Option<u32> {
         None
     }
+    /// Parent handle recorded in the class table for `handle` (used to finish pending
+    /// share-policy resets across diverged or unmirrored ancestors on native child removal).
+    fn class_parent(&self, _client: u32, _handle: u32) -> Option<u32> {
+        None
+    }
     /// A command of the client object that reads other objects of the client (0xd01).
     fn client_control(&mut self, _client: u32, _cmd: u32, _params: &mut [u8]) -> NvStatus {
         status::NOT_SUPPORTED
@@ -1623,7 +1628,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// table insertion fails after [`Self::dup_resource`]).
     pub fn remove_resource(&mut self, client: u32, handle: u32) {
         if let Some(slot) = self.resource_slot(client, handle) {
-            let _ = self.remove_resource_at(slot, false);
+            let _ = self.remove_resource_at(slot, false, &|_, _| None);
         }
     }
 
@@ -1681,9 +1686,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return true;
         }
         let mut cur = handle;
-        for _ in 0..MAX_RESOURCE_DEPTH {
+        for _ in 0..=MAX_RESOURCE_DEPTH {
             if cur == 0 || cur == client {
-                break;
+                return false;
             }
             if self.is_share_suspended(client, cur) {
                 return true;
@@ -1702,14 +1707,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 None => parent_of(client, cur),
             };
             let Some(parent) = parent else {
-                break;
+                return false;
             };
             if parent == cur {
-                break;
+                return false;
             }
             cur = parent;
         }
-        false
+        // Fail-closed if a mixed Server/class-table chain exceeds the depth bound.
+        true
     }
 
     /// Reserves `additional` slots in `suspended_handles` before issuing a GSP object free
@@ -2044,10 +2050,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             res.pending_policy_reset = false;
             res.policy_list_incomplete = false;
         }
-    }
-
-    fn finish_pending_policy_reset(&mut self, client: u32, handle: u32) {
-        self.finish_pending_policy_reset_with(client, handle, &|_, _| None);
     }
 
     fn finish_pending_policy_reset_with(
@@ -2434,7 +2436,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.inc_parent_children(res.client, res.parent);
     }
 
-    fn remove_resource_at(&mut self, slot: usize, clear_suspension: bool) -> Option<Resource> {
+    fn remove_resource_at(
+        &mut self,
+        slot: usize,
+        clear_suspension: bool,
+        parent_of: &impl Fn(u32, u32) -> Option<u32>,
+    ) -> Option<Resource> {
         let res = self.resources.clear_slot(slot)?;
         if res.share_modified {
             self.remove_share_policies(slot, |_| true);
@@ -2450,7 +2457,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 .and_then(|pslot| self.resources[pslot].as_ref())
                 .is_some_and(|p| p.pending_policy_reset && p.child_count == 0);
             if pending {
-                self.finish_pending_policy_reset(res.client, res.parent);
+                self.finish_pending_policy_reset_with(res.client, res.parent, parent_of);
             }
         }
         Some(res)
@@ -3385,7 +3392,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             let real_free = self.is_freed(slot, target);
             let nested = objects.nested_free(&object);
             if real_free {
-                let _ = self.remove_resource_at(slot, true);
+                let _ = self.remove_resource_at(slot, true, &|c, h| objects.class_parent(c, h));
             } else if let Some(entry) = self.resources[slot].as_mut() {
                 entry.invalidated = true;
             }
@@ -3397,7 +3404,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     // destroy and remove it right here so it is gone on later frees.
                     let in_list = self.order.as_slice()[position + 1..].contains(&nested_slot);
                     if in_list {
-                        if let Some(nested_res) = self.remove_resource_at(nested_slot, true) {
+                        if let Some(nested_res) =
+                            self.remove_resource_at(nested_slot, true, &|c, h| {
+                                objects.class_parent(c, h)
+                            })
+                        {
                             objects.destruct(&nested_res.object());
                         }
                     } else if target.is_some()
@@ -3495,7 +3506,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 if !self.unlisted_leaf(slot, client, unlisted_only) {
                     break;
                 }
-                let Some(resource) = self.remove_resource_at(slot, true) else {
+                let Some(resource) =
+                    self.remove_resource_at(slot, true, &|c, h| objects.class_parent(c, h))
+                else {
                     break;
                 };
                 objects.destruct(&resource.object());
@@ -3523,7 +3536,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             let Some(slot) = leaf.or(any) else {
                 return;
             };
-            if let Some(resource) = self.remove_resource_at(slot, true) {
+            if let Some(resource) =
+                self.remove_resource_at(slot, true, &|c, h| objects.class_parent(c, h))
+            {
                 objects.destruct(&resource.object());
             }
         }
