@@ -3480,6 +3480,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     // destroy and remove it right here so it is gone on later frees.
                     let in_list = self.order.as_slice()[position + 1..].contains(&nested_slot);
                     if in_list {
+                        let nested_real_free = self.is_freed(nested_slot, target);
                         let nested_confirmed = self.resources[nested_slot]
                             .is_some_and(|r| r.pending_confirmed_subtree);
                         if let Some(nested_res) =
@@ -3487,7 +3488,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                                 objects.class_parent(c, h)
                             })
                         {
-                            if nested_confirmed {
+                            // Match the main loop: still destruct invalidated-dependant nested
+                            // handles (`!nested_real_free`), and skip only retained handles
+                            // outside `target`'s confirmed firmware subtree.
+                            if !(nested_real_free && !nested_confirmed) {
                                 objects.destruct(&nested_res.object());
                             }
                         }
