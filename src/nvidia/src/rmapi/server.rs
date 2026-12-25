@@ -404,6 +404,9 @@ struct Resource {
     /// suspension or confirmed parent change), distinguishing an intentionally empty list
     /// (explicit revocation) from one emptied solely by suspension.
     explicit_share_policy: bool,
+    /// Scratch flag set by `destroy_listed` before teardown deletes any parent entries,
+    /// recording whether this resource lies inside the confirmed freed subtree.
+    pending_confirmed_subtree: bool,
     /// Number of live direct child resources (`parent == self.handle`), used to skip
     /// scanning the resource slab in `update_pending` for leaf objects.
     child_count: u32,
@@ -432,6 +435,7 @@ impl Resource {
             policy_parent_diverged: false,
             policy_list_incomplete: false,
             explicit_share_policy: false,
+            pending_confirmed_subtree: false,
             child_count: 0,
         }
     }
@@ -1553,6 +1557,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             policy_parent_diverged: false,
             policy_list_incomplete: false,
             explicit_share_policy: false,
+            pending_confirmed_subtree: false,
             child_count: 0,
         };
         self.insert_resource_at(slot, dup);
@@ -3430,6 +3435,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     fn destroy_listed<O: Objects>(&mut self, target: Option<usize>, objects: &mut O) {
         let deferred_from = self.deferred_nested.len();
         let len = self.order.len();
+        // Precompute confirmed-subtree membership before teardown removes any Server or
+        // GpuClasses entries, so deleting a sibling (e.g. `Q` before `H`) cannot hide `H`'s
+        // confirmed path to `target`.
+        for position in 0..len {
+            let slot = self.order[position];
+            if self.resources[slot].is_some() {
+                let confirmed =
+                    self.in_confirmed_subtree(slot, target, &|c, h| objects.class_parent(c, h));
+                if let Some(res) = self.resources[slot].as_mut() {
+                    res.pending_confirmed_subtree = confirmed;
+                }
+            }
+        }
         for position in 0..len {
             let slot = self.order[position];
             let Some(resource) = self.resources[slot] else {
@@ -3437,15 +3455,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             };
             let object = resource.object();
             let real_free = self.is_freed(slot, target);
-            let nested = objects.nested_free(&object);
+            let confirmed = resource.pending_confirmed_subtree;
+            let nested = if real_free && !confirmed {
+                None
+            } else {
+                objects.nested_free(&object)
+            };
             if real_free {
-                let clear =
-                    self.in_confirmed_subtree(slot, target, &|c, h| objects.class_parent(c, h));
-                let _ = self.remove_resource_at(slot, clear, &|c, h| objects.class_parent(c, h));
+                let _ =
+                    self.remove_resource_at(slot, confirmed, &|c, h| objects.class_parent(c, h));
             } else if let Some(entry) = self.resources[slot].as_mut() {
                 entry.invalidated = true;
             }
-            objects.destruct(&object);
+            // Skip host destruction for a retained handle whose confirmed firmware parent
+            // lies outside `target`'s subtree so its GpuClasses entry (and any inherited
+            // suspension through that confirmed parent) stays intact.
+            if !(real_free && !confirmed) {
+                objects.destruct(&object);
+            }
             if let Some(nested_handle) = nested {
                 if let Some(nested_slot) = self.resource_slot(object.client, nested_handle) {
                     // If the nested handle is already on our pending list after `position`
@@ -3453,16 +3480,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     // destroy and remove it right here so it is gone on later frees.
                     let in_list = self.order.as_slice()[position + 1..].contains(&nested_slot);
                     if in_list {
-                        let clear_nested =
-                            self.in_confirmed_subtree(nested_slot, target, &|c, h| {
-                                objects.class_parent(c, h)
-                            });
+                        let nested_confirmed = self.resources[nested_slot]
+                            .is_some_and(|r| r.pending_confirmed_subtree);
                         if let Some(nested_res) =
-                            self.remove_resource_at(nested_slot, clear_nested, &|c, h| {
+                            self.remove_resource_at(nested_slot, nested_confirmed, &|c, h| {
                                 objects.class_parent(c, h)
                             })
                         {
-                            objects.destruct(&nested_res.object());
+                            if nested_confirmed {
+                                objects.destruct(&nested_res.object());
+                            }
                         }
                     } else if target.is_some()
                         // Against the whole list: an outer frame may have queued it already.
@@ -4117,6 +4144,7 @@ mod dependant_order_tests {
                 policy_parent_diverged: false,
                 policy_list_incomplete: false,
                 explicit_share_policy: false,
+                pending_confirmed_subtree: false,
                 child_count: 0,
             };
             if i % 17 == 0 {

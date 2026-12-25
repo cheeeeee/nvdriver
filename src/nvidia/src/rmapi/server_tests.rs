@@ -4120,3 +4120,94 @@ fn unmirrored_child_under_suspended_ancestor_and_compose_preserves_require() {
     server.reset_confirmed_share_policy(root, 0x100, rev_h);
     assert!(server.may_dup_from(&stranger, b, root, rev_h));
 }
+
+#[test]
+fn destroy_listed_precomputes_confirmed_subtree_and_preserves_outside_class_links() {
+    struct ClassTree {
+        parents: Vec<(u32, u32, u32)>,
+        destroyed: Vec<u32>,
+    }
+    impl Objects for ClassTree {
+        fn construct(
+            &mut self,
+            _: &ObjectRef,
+            _: &'static ResourceDescriptor,
+            _: &mut [u8],
+            _: &Scope,
+        ) -> NvStatus {
+            status::OK
+        }
+        fn destruct(&mut self, object: &ObjectRef) {
+            self.destroyed.push(object.handle);
+            self.parents
+                .retain(|&(c, h, _)| !(c == object.client && h == object.handle));
+        }
+        fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn class_parent(&self, client: u32, handle: u32) -> Option<u32> {
+            self.parents
+                .iter()
+                .find(|&&(c, h, _)| c == client && h == handle)
+                .map(|&(_, _, p)| p)
+        }
+    }
+
+    let (mut server, _, owner, root, _b, _c, _stranger) = share_fixture();
+    // Case 1: `sib_q` (0x201) and `child_h` (0x202) share native parent `0x100`, while
+    // `child_h`'s confirmed parent is `sib_q` (inside `0x100`'s confirmed subtree).
+    // Free order visits `sib_q` before `child_h`; precomputation must still clear `child_h`.
+    let (mut sib_q, mut child_h) = (0x201u32, 0x202u32);
+    server
+        .import_resource(&owner, root, 0x100, &mut sib_q, 0x2, 0x2, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, 0x100, &mut child_h, 0x2, 0x2, false)
+        .unwrap();
+    let mut tree = ClassTree {
+        parents: std::vec![
+            (root, 0x100, root),
+            (root, sib_q, 0x100),
+            (root, child_h, sib_q),
+        ],
+        destroyed: Vec::new(),
+    };
+    server.reset_confirmed_share_policy_with(root, sib_q, child_h, |c, h| tree.class_parent(c, h));
+    assert!(server.reserve_share_suspended(2));
+    server.suspend_share_policy_subtree_with(root, sib_q, |c, h| tree.class_parent(c, h));
+    server.suspend_share_policy_subtree_with(root, child_h, |c, h| tree.class_parent(c, h));
+    assert!(server.free_object(root, 0x100, &mut tree));
+    assert!(!server.is_share_suspended(root, sib_q));
+    assert!(!server.is_share_suspended(root, child_h));
+    assert!(tree.destroyed.contains(&sib_q));
+    assert!(tree.destroyed.contains(&child_h));
+
+    // Case 2: `outside_h` (0x302) has obsolete native parent `dev_old` (0x102), but its
+    // confirmed parent is suspended `dev_ext` (0x103) and `outside_h` has NO direct
+    // suspension record. Freeing `dev_old` must skip `destruct(outside_h)` so its
+    // GpuClasses link to `dev_ext` stays intact and `is_share_chain_suspended_with` stays true.
+    let (mut dev_old, mut dev_ext, mut outside_h) = (0x102u32, 0x103u32, 0x302u32);
+    server
+        .import_resource(&owner, root, root, &mut dev_old, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, root, &mut dev_ext, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, dev_old, &mut outside_h, 0x2, 0x2, false)
+        .unwrap();
+    tree.parents.push((root, dev_old, root));
+    tree.parents.push((root, dev_ext, root));
+    tree.parents.push((root, outside_h, dev_ext));
+    tree.destroyed.clear();
+    server.reset_confirmed_share_policy_with(root, dev_ext, outside_h, |c, h| {
+        tree.class_parent(c, h)
+    });
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree_with(root, dev_ext, |c, h| tree.class_parent(c, h));
+    assert!(!server.is_share_suspended(root, outside_h));
+    assert!(server.free_object(root, dev_old, &mut tree));
+    assert!(!tree.destroyed.contains(&outside_h));
+    assert_eq!(tree.class_parent(root, outside_h), Some(dev_ext));
+    assert!(server.is_share_chain_suspended_with(root, outside_h, |c, h| tree.class_parent(c, h)));
+}
