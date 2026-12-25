@@ -175,7 +175,7 @@ pub trait Objects {
         params: &mut [u8],
     ) -> NvStatus;
     /// Removes a freed policy-only mirror's `GpuClasses` entry without invoking host
-    /// destructors, skipping entries whose class-table parent no longer matches `object`.
+    /// destructors, skipping entries whose class-table parent or class no longer matches `object`.
     fn drop_policy_mirror_class(&mut self, _object: &ObjectRef) {}
     /// Whether `candidate` has registered itself as a dependant of `object`
     /// (`refAddDependant`). Queried during `clientUpdatePendingFreeList` to enumerate

@@ -633,6 +633,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         cls == 0 || Server::<1, 1>::lookup_gsp_mirror_descriptor(cls).is_none()
     }
 
+    /// Canonical `(client, parent, class)` match between a `GpuClasses` entry and a `Server`
+    /// mirror object.
+    pub(crate) fn class_entry_matches_object(
+        entry: &crate::rmapi::gpu::Entry,
+        client: u32,
+        parent: u32,
+        class: u32,
+    ) -> bool {
+        let (expected_class, _) = Self::resolve_class_entry(entry);
+        let expected_parent = if entry.parent == 0 {
+            client
+        } else {
+            entry.parent
+        };
+        class == expected_class && parent == expected_parent
+    }
+
     /// Ensures every firmware-only mirror on `(client, handle)`'s `Server` parent chain still
     /// matches `self.classes` in `(class, parent)` so reparented or stale class entries never
     /// inherit an obsolete mirror's policy.
@@ -653,13 +670,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             ) else {
                 return false;
             };
-            let (expected_class, _) = Self::resolve_class_entry(&entry);
-            let expected_parent = if entry.parent == 0 {
-                client
-            } else {
-                entry.parent
-            };
-            if obj.class != expected_class || obj.parent != expected_parent {
+            if !Self::class_entry_matches_object(&entry, client, obj.parent, obj.class) {
                 return false;
             }
             cur = obj.parent;
@@ -733,6 +744,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
                 cur = next;
                 if self.server.resource_meta(src_client, cur).is_some() {
+                    if !self.firmware_only_mirror_chain_matches(src_client, cur) {
+                        return false;
+                    }
                     policy_handle = cur;
                     resolved = true;
                     break;
@@ -6354,6 +6368,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         Ok(false)
     }
 
+    fn rollback_created_device_mirror(&mut self, created_dev: bool, client: u32, device: u32) {
+        if created_dev {
+            let _ = self.server.remove_policy_mirror_leaf(client, device);
+        }
+    }
+
     fn ensure_server_device(&mut self, caller: &Caller, client: u32, device: u32) -> NvStatus {
         self.ensure_server_device_mode(caller, client, device, true)
             .map_or_else(|st| st, |_| status::OK)
@@ -6403,9 +6423,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             mirror.class,
             mirror.internal_class,
         ) {
-            if created_parent {
-                let _ = self.server.remove_policy_mirror_leaf(client, parent_dev);
-            }
+            self.rollback_created_device_mirror(created_parent, client, parent_dev);
             return st;
         }
         self.server.clear_policy_only(client, sub_h);
@@ -6621,9 +6639,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             internal_class,
             false,
         ) {
-            if created_dev {
-                let _ = self.server.remove_policy_mirror_leaf(client, device);
-            }
+            self.rollback_created_device_mirror(created_dev, client, device);
             return st;
         }
         if self
@@ -6642,9 +6658,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .is_err()
         {
             self.server.remove_resource(client, h);
-            if created_dev {
-                let _ = self.server.remove_policy_mirror_leaf(client, device);
-            }
+            self.rollback_created_device_mirror(created_dev, client, device);
             return status::INSUFFICIENT_RESOURCES;
         }
         if self
@@ -6676,9 +6690,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             let _ = self.classes.memory.remove(client, h);
             self.server.remove_resource(client, h);
-            if created_dev {
-                let _ = self.server.remove_policy_mirror_leaf(client, device);
-            }
+            self.rollback_created_device_mirror(created_dev, client, device);
             return status::INSUFFICIENT_RESOURCES;
         }
         self.server.clear_policy_only(client, device);
@@ -12216,6 +12228,7 @@ mod version_negotiation_tests {
         let dev_old = 0x0080_0270u32;
         let dev_new = 0x0080_0271u32;
         let sub = 0x2080_0270u32;
+        let child = 0x5c00_0270u32;
         insert_test_class_entry(
             &mut node,
             src_client,
@@ -12242,6 +12255,15 @@ mod version_negotiation_tests {
             Kind::Subdevice,
             gpu_id,
             0,
+        );
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            child,
+            sub,
+            Kind::BinaryApi,
+            gpu_id,
+            0x5c00,
         );
 
         let grant = share_req(
@@ -12260,9 +12282,17 @@ mod version_negotiation_tests {
         assert_eq!(imported[0], sub);
         assert!(node.server.is_firmware_only_mirror(src_client, sub));
         assert!(node.may_dup_source_device(&dst_caller, Some(dst_client), src_client, sub, false));
+        assert!(node.may_dup_source_device(
+            &dst_caller,
+            Some(dst_client),
+            src_client,
+            child,
+            false
+        ));
 
         // Reparent `sub` in GpuClasses under unshared `dev_new` while the stale firmware-only
-        // mirror still points at `dev_old` in Server.
+        // mirror still points at `dev_old` in Server. Both `sub` and its unmirrored class-only
+        // child must be refused.
         let _ = node.classes.remove_entry(src_client, sub);
         insert_test_class_entry(
             &mut node,
@@ -12274,6 +12304,13 @@ mod version_negotiation_tests {
             0,
         );
         assert!(!node.may_dup_source_device(&dst_caller, Some(dst_client), src_client, sub, false));
+        assert!(!node.may_dup_source_device(
+            &dst_caller,
+            Some(dst_client),
+            src_client,
+            child,
+            false
+        ));
 
         // A valid 8-mirror chain terminating at the client root is accepted; a 9th mirror is not.
         let mut parent = src_client;
@@ -12446,5 +12483,277 @@ mod version_negotiation_tests {
         );
         assert!(node.server.resource_meta(src_client, dev).is_none());
         assert!(node.server.resource_meta(src_client, child).is_none());
+    }
+
+    #[test]
+    fn share_object_rolls_back_mirrors_when_share_resource_fails() {
+        let mut node = ControlNode::<0, 0>::new();
+        let gpu = ga102_gpu();
+        let gpu_id = gpu.card.gpu_id;
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let src_owner = 0x4320u64;
+        let src_client = 0xc1d0_0320u32;
+        let src_caller = Caller {
+            pid: 32,
+            ..caller_for(src_owner)
+        };
+        alloc_root(&mut node, src_owner, src_client);
+
+        // Put 16 distinct SHARE_TYPE_CLIENT policies (MAX_SHARE_POLICIES) on a native parent
+        // device so a COMPOSE share on a class-only descendant chain passes mirror_classes_chain()
+        // and fails inside Server::share_resource().
+        let mut dev = 0x0080_0320u32;
+        node.server
+            .alloc_internal_resource(src_client, src_client, &mut dev, 0x0080)
+            .unwrap();
+        for i in 0..16u32 {
+            let target_owner = 0x4400u64 + u64::from(i);
+            let target_client = 0xc1d0_0400u32 + i;
+            alloc_root(&mut node, target_owner, target_client);
+            let action = if i == 0 {
+                0
+            } else {
+                client::SHARE_ACTION_COMPOSE
+            };
+            let fill = share_req(
+                src_client,
+                dev,
+                target_client,
+                client::ACCESS_DUP_OBJECT,
+                client::SHARE_TYPE_CLIENT,
+                action,
+            );
+            assert_eq!(node.share_object(&src_caller, &fill), status::OK);
+        }
+        let target_17_owner = 0x4410u64;
+        let target_17 = 0xc1d0_0410u32;
+        alloc_root(&mut node, target_17_owner, target_17);
+
+        let sub = 0x2080_0320u32;
+        let child = 0x5c00_0320u32;
+        insert_test_class_entry(&mut node, src_client, sub, dev, Kind::Subdevice, gpu_id, 0);
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            child,
+            sub,
+            Kind::BinaryApi,
+            gpu_id,
+            0x5c00,
+        );
+
+        let overflow = share_req(
+            src_client,
+            child,
+            target_17,
+            client::ACCESS_DUP_OBJECT,
+            client::SHARE_TYPE_CLIENT,
+            client::SHARE_ACTION_COMPOSE,
+        );
+        assert_eq!(
+            node.share_object(&src_caller, &overflow),
+            status::INSUFFICIENT_RESOURCES
+        );
+        assert!(node.server.resource_meta(src_client, dev).is_some());
+        assert!(node.server.resource_meta(src_client, sub).is_none());
+        assert!(node.server.resource_meta(src_client, child).is_none());
+    }
+
+    #[test]
+    fn drop_policy_mirror_class_checks_class_and_kind_on_same_parent_reuse() {
+        let mut node = ControlNode::<0, 0>::new();
+        let gpu = ga102_gpu();
+        let gpu_id = gpu.card.gpu_id;
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let src_owner = 0x4330u64;
+        let src_client = 0xc1d0_0330u32;
+        let src_caller = Caller {
+            pid: 33,
+            ..caller_for(src_owner)
+        };
+        alloc_root(&mut node, src_owner, src_client);
+
+        let dev = 0x0080_0330u32;
+        let h_dev_reused = 0x0080_0331u32;
+        let h_zero_reused = 0x5c00_0332u32;
+        let h_ctxdma_reused = 0x5c00_0333u32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            dev,
+            src_client,
+            Kind::Device,
+            gpu_id,
+            0,
+        );
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            h_dev_reused,
+            src_client,
+            Kind::Device,
+            gpu_id,
+            0,
+        );
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            h_zero_reused,
+            dev,
+            Kind::BinaryApi,
+            gpu_id,
+            0,
+        );
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            h_ctxdma_reused,
+            dev,
+            Kind::BinaryApi,
+            gpu_id,
+            0x5c00,
+        );
+
+        let _ = node
+            .mirror_classes_chain(&src_caller, src_client, h_dev_reused)
+            .unwrap();
+        let _ = node
+            .mirror_classes_chain(&src_caller, src_client, h_zero_reused)
+            .unwrap();
+        let _ = node
+            .mirror_classes_chain(&src_caller, src_client, h_ctxdma_reused)
+            .unwrap();
+
+        // Reuse all three handles under the exact same parents with different classes/kinds.
+        let _ = node.classes.remove_entry(src_client, h_dev_reused);
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            h_dev_reused,
+            src_client,
+            Kind::Memory,
+            gpu_id,
+            0,
+        );
+        node.classes
+            .memory
+            .insert(memory::Object {
+                client: src_client,
+                handle: h_dev_reused,
+                gpu: gpu_id,
+                size: 0x1000,
+                backing: Backing::System {
+                    pages: 0x1111,
+                    contiguous: false,
+                    cache: 0,
+                    gpu_cacheable: false,
+                    kernel_mapped: false,
+                    shared: false,
+                    pte_kind: 0,
+                    spilled: false,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            })
+            .unwrap();
+
+        let _ = node.classes.remove_entry(src_client, h_zero_reused);
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            h_zero_reused,
+            dev,
+            Kind::Memory,
+            gpu_id,
+            0,
+        );
+        node.classes
+            .memory
+            .insert(memory::Object {
+                client: src_client,
+                handle: h_zero_reused,
+                gpu: gpu_id,
+                size: 0x1000,
+                backing: Backing::System {
+                    pages: 0x2222,
+                    contiguous: false,
+                    cache: 0,
+                    gpu_cacheable: false,
+                    kernel_mapped: false,
+                    shared: false,
+                    pte_kind: 0,
+                    spilled: false,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            })
+            .unwrap();
+
+        let _ = node.classes.remove_entry(src_client, h_ctxdma_reused);
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            h_ctxdma_reused,
+            dev,
+            Kind::ContextDma,
+            gpu_id,
+            0x5c00,
+        );
+
+        let mut os = NoOs;
+        let mut engine = NoEngine;
+        let mut bound = Bound {
+            classes: &mut node.classes,
+            gpus: &mut node.gpus,
+            os: &mut os,
+            engine: &mut engine,
+            nested: &mut [],
+        };
+        assert_eq!(
+            node.server
+                .free(&src_caller, src_client, h_dev_reused, &mut bound)
+                .status,
+            status::OK
+        );
+        assert_eq!(
+            node.server
+                .free(&src_caller, src_client, h_zero_reused, &mut bound)
+                .status,
+            status::OK
+        );
+        assert_eq!(
+            node.server
+                .free(&src_caller, src_client, h_ctxdma_reused, &mut bound)
+                .status,
+            status::OK
+        );
+
+        // Replacement entries and their backing objects must survive stale mirror teardown.
+        assert_eq!(
+            node.classes.find(src_client, h_dev_reused).map(|e| e.kind),
+            Some(Kind::Memory)
+        );
+        assert!(node.classes.memory.find(src_client, h_dev_reused).is_some());
+        assert_eq!(
+            node.classes.find(src_client, h_zero_reused).map(|e| e.kind),
+            Some(Kind::Memory)
+        );
+        assert!(node
+            .classes
+            .memory
+            .find(src_client, h_zero_reused)
+            .is_some());
+        assert_eq!(
+            node.classes
+                .find(src_client, h_ctxdma_reused)
+                .map(|e| e.kind),
+            Some(Kind::ContextDma)
+        );
     }
 }

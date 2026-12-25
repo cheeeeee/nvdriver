@@ -15480,13 +15480,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
     }
 
     fn drop_policy_mirror_class(&mut self, object: &ObjectRef) {
-        let same_parent = self
+        let matches_mirror = self
             .classes
             .find(object.client, object.handle)
             .is_some_and(|e| {
-                e.parent == object.parent || (e.parent == 0 && object.parent == object.client)
+                crate::rmapi::node::ControlNode::<0, 0>::class_entry_matches_object(
+                    &e,
+                    object.client,
+                    object.parent,
+                    object.class,
+                ) && !matches!(e.kind, Kind::ContextDma | Kind::SemaphoreSurface)
+                    && (object.class != 0 || e.kind == Kind::BinaryApi)
             });
-        if !same_parent {
+        if !matches_mirror {
             return;
         }
         let _ = self.classes.remove_entry(object.client, object.handle);
