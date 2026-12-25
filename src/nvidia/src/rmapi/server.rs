@@ -2078,19 +2078,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             return;
         }
-        if self.is_share_chain_suspended_with(client, handle, parent_of) {
-            if let Some(res) = self.resources[slot].as_mut() {
-                res.pending_policy_reset = share_modified;
-            }
-            return;
-        }
         if !share_modified {
             if let Some(res) = self.resources[slot].as_mut() {
                 res.pending_policy_reset = false;
             }
             return;
         }
-        if child_count != 0 {
+        if self.is_share_chain_suspended_with(client, handle, parent_of) || child_count != 0 {
+            // Strip transient grants immediately even when the inheritance reset is deferred
+            // for suspension or live children, so a grant issued during suspension cannot
+            // authorize the replacement object once suspension clears.
+            self.remove_share_policies(slot, |p| p.action & client::SHARE_ACTION_REQUIRE == 0);
             if let Some(res) = self.resources[slot].as_mut() {
                 res.pending_policy_reset = true;
             }
@@ -3749,19 +3747,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// Frees `handle` of `client` and its subtree whoever asks: the adapter of the GPU the
     /// object is bound to is being shut down (public `RmShutdownAdapter`, which deletes the
     /// devices of every client on that GPU before it detaches it).
-    /// Frees every `Server` resource of `client` whose `parent` is `parent` (e.g. retained
-    /// children whose confirmed firmware parent is class-only and absent from `self.resources`).
-    /// Detaches any child whose confirmed firmware parent has since moved elsewhere.
+    /// Frees every `Server` resource of `client` whose native or confirmed firmware parent is
+    /// `parent` (e.g. retained children whose confirmed firmware parent is class-only and absent
+    /// from `self.resources`). Detaches any native child whose confirmed firmware parent moved
+    /// elsewhere instead of destroying it.
     pub fn free_direct_children<O: Objects>(&mut self, client: u32, parent: u32, objects: &mut O) {
         if parent == 0 || parent == client {
             return;
         }
         loop {
-            let Some(slot) = self
-                .resources
-                .iter()
-                .position(|entry| entry.is_some_and(|r| r.client == client && r.parent == parent))
-            else {
+            let Some(slot) = self.resources.iter().position(|entry| {
+                entry.is_some_and(|r| {
+                    r.client == client
+                        && (r.parent == parent
+                            || objects.class_parent(client, r.handle) == Some(parent))
+                })
+            }) else {
                 return;
             };
             let Some(child) = self.resources[slot].as_ref().map(|r| r.handle) else {

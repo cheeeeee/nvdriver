@@ -4186,6 +4186,27 @@ fn unmirrored_child_under_suspended_ancestor_and_compose_preserves_require() {
     server.reset_confirmed_share_policy(root, 0x100, req_h);
     assert!(!server.may_dup_from(&stranger, c, root, req_h));
     assert!(!server.may_dup_from(&stranger, b, root, req_h));
+
+    // A suspended parent with a live child strips grants issued during suspension immediately on
+    // confirmed same-parent reuse, so clearing suspension never exposes that grant even while the
+    // child keeps the inheritance reset deferred.
+    let (mut def_p, mut def_c) = (0x305u32, 0x405u32);
+    server
+        .import_resource(&owner, root, 0x100, &mut def_p, 0x2, 0x2, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, def_p, &mut def_c, 0x2, 0x2, false)
+        .unwrap();
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree(root, def_p);
+    assert_eq!(
+        server.share_resource(&owner, root, def_p, c, 3, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    server.reset_confirmed_share_policy(root, 0x100, def_p);
+    server.clear_share_suspended(root, def_p);
+    assert!(!server.may_dup_from(&stranger, c, root, def_p));
+    assert!(server.resource_meta(root, def_c).is_some());
 }
 
 #[test]
@@ -4515,4 +4536,28 @@ fn destroy_listed_precomputes_confirmed_subtree_and_preserves_outside_class_link
     assert!(server.free_object(root, ri_parent, &mut tree));
     assert!(server.resource_meta(root, ri_child).is_none());
     assert!(tree.destroyed.contains(&ri_child));
+
+    // Case 9: `mv9` retains native parent `old_p9` while its confirmed parent moved to class-only
+    // `cls_q9`. Freeing `cls_q9` before `old_p9` via `free_direct_children` still selects and
+    // destroys `mv9` using confirmed parentage.
+    let (mut old_p9, mut mv9) = (0x114u32, 0x314u32);
+    let cls_q9 = 0x115u32;
+    server
+        .import_resource(&owner, root, root, &mut old_p9, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, old_p9, &mut mv9, 0x2, 0x2, false)
+        .unwrap();
+    tree.parents.extend([
+        (root, old_p9, root),
+        (root, cls_q9, root),
+        (root, mv9, cls_q9),
+    ]);
+    tree.destroyed.clear();
+    server.reset_confirmed_share_policy_with(root, cls_q9, mv9, |c, h| tree.class_parent(c, h));
+    assert_eq!(server.object(root, mv9).unwrap().parent, old_p9);
+    server.free_direct_children(root, cls_q9, &mut tree);
+    assert!(server.resource_meta(root, mv9).is_none());
+    assert!(tree.destroyed.contains(&mv9));
+    assert!(server.resource_meta(root, old_p9).is_some());
 }
