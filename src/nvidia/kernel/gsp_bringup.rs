@@ -4324,6 +4324,12 @@ pub fn forward_escape(
                     // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
                     // `&mut Node` borrow.
                     || !unsafe { crate::rmapi_node::has_gsp_class_entry_room(client, object) }
+                    // Guarantee 1 suspension slot before firmware commits so a rare late
+                    // `insert_entry` failure under a suspended parent suspends only `(client, object)`
+                    // instead of triggering client-wide overflow suspension.
+                    // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                    // `&Node`/`&mut Node` borrow inside this path.
+                    || !unsafe { crate::rmapi_node::reserve_gsp_object_free_suspension(1) }
                 {
                     let st = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;
                     idx::put_u32(top, status_off, st.0);
@@ -4425,6 +4431,11 @@ pub fn forward_escape(
                     };
                     let _ = ws.legacy_objects.record(client, parent, object, class);
                     if class != 0x0080 {
+                        // A late `Err` leaves the suspended parent chain intact and has already
+                        // suspended `(client, object)` using the slot reserved above, so the
+                        // confirmed firmware status may still be returned to the caller.
+                        // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                        // `&Node`/`&mut Node` borrow inside this path.
                         let _ = unsafe {
                             crate::rmapi_node::on_gsp_legacy_object_alloc(
                                 session.gpu_id,
@@ -4545,6 +4556,12 @@ pub fn forward_escape(
                 || !unsafe {
                     crate::rmapi_node::has_gsp_class_entry_room(payload.client, payload.object)
                 }
+                // Guarantee 1 suspension slot before firmware commits so a rare late
+                // `insert_entry` failure under a suspended parent suspends only `(client, object)`
+                // instead of triggering client-wide overflow suspension.
+                // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                // `&Node`/`&mut Node` borrow inside this path.
+                || !unsafe { crate::rmapi_node::reserve_gsp_object_free_suspension(1) }
             {
                 let st = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;
                 idx::put_u32(top, 24, st.0);
@@ -4576,6 +4593,11 @@ pub fn forward_escape(
                 let _ = ws
                     .legacy_objects
                     .record(payload.client, payload.parent, payload.object, 0);
+                // A late `Err` leaves the suspended parent chain intact and has already
+                // suspended `(client, object)` using the slot reserved above, so the
+                // confirmed firmware status may still be returned to the caller.
+                // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                // `&Node`/`&mut Node` borrow inside this path.
                 let _ = unsafe {
                     crate::rmapi_node::on_gsp_legacy_object_alloc(
                         session.gpu_id,
