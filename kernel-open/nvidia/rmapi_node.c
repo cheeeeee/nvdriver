@@ -14560,8 +14560,10 @@ u64 nv_rs_rmapi_commit_runtime_bar1(u32 gpu_id)
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
 
         if (node->live && node->gpu_id == gpu_id) {
-            bool had_userd = node->userd_runtime_live;
-            bool had_dyn = node->dyn_bar1_runtime_live;
+            bool had_userd = (node->userd_runtime_live || node->userd_runtime_quiescing) &&
+                             !node->userd_pm_lost && !node->pm_bar1_committed;
+            bool had_dyn = (node->dyn_bar1_runtime_live || node->dyn_bar1_runtime_quiescing) &&
+                           !node->dyn_bar1_pm_lost && !node->pm_bar1_committed;
 
             node->userd_runtime_live = false;
             node->userd_runtime_quiescing = false;
