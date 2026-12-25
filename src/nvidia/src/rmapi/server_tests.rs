@@ -4255,4 +4255,88 @@ fn destroy_listed_precomputes_confirmed_subtree_and_preserves_outside_class_link
     );
     assert!(server.free_object(root, live_q, &mut tree));
     assert!(tree.destroyed.contains(&surviving_h));
+
+    // Case 4: Native chain `chain_p -> chain_h -> chain_c` where `chain_h` confirmed under `dst_q`
+    // and `chain_c` confirmed under `dst_r`. Freeing `chain_p` must reparent `chain_c` to `dst_r`
+    // rather than leaving it attached to retained `chain_h`, so `free_object(dst_r)` frees it.
+    let (mut chain_p, mut chain_h, mut chain_c, mut dst_q, mut dst_r) =
+        (0x106u32, 0x206u32, 0x306u32, 0x107u32, 0x108u32);
+    for (h, p, cls) in [
+        (&mut chain_p, root, 0x80u32),
+        (&mut dst_q, root, 0x80),
+        (&mut dst_r, root, 0x80),
+        (&mut chain_h, 0x106, 0x2),
+        (&mut chain_c, 0x206, 0x2),
+    ] {
+        let ic = if cls == 0x80 { 0xe0ac20 } else { cls };
+        server
+            .import_resource(&owner, root, p, h, cls, ic, false)
+            .unwrap();
+    }
+    tree.parents.extend([
+        (root, chain_p, root),
+        (root, dst_q, root),
+        (root, dst_r, root),
+        (root, chain_h, dst_q),
+        (root, chain_c, dst_r),
+    ]);
+    tree.destroyed.clear();
+    server.reset_confirmed_share_policy_with(root, dst_q, chain_h, |c, h| tree.class_parent(c, h));
+    server.reset_confirmed_share_policy_with(root, dst_r, chain_c, |c, h| tree.class_parent(c, h));
+    assert!(server.free_object(root, chain_p, &mut tree));
+    assert!(!tree.destroyed.contains(&chain_h));
+    assert!(!tree.destroyed.contains(&chain_c));
+    assert!(server.free_object(root, dst_r, &mut tree));
+    assert!(tree.destroyed.contains(&chain_c));
+    assert!(server.resource_meta(root, chain_c).is_none());
+    assert!(server.free_object(root, dst_q, &mut tree));
+    assert!(tree.destroyed.contains(&chain_h));
+
+    // Case 5: Retained child whose confirmed parent `class_only_p` has no Server mirror is freed
+    // when `free_direct_children` runs for `class_only_p`, while a child confirmed under `moved_r`
+    // is detached instead of destroyed.
+    let (mut old_dev, mut retained_child, mut moved_child, mut moved_r) =
+        (0x109u32, 0x309u32, 0x30au32, 0x10au32);
+    let class_only_p = 0x10bu32;
+    server
+        .import_resource(&owner, root, root, &mut old_dev, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, root, &mut moved_r, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, old_dev, &mut retained_child, 0x2, 0x2, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, old_dev, &mut moved_child, 0x2, 0x2, false)
+        .unwrap();
+    tree.parents.extend([
+        (root, old_dev, root),
+        (root, moved_r, root),
+        (root, class_only_p, root),
+        (root, retained_child, class_only_p),
+        (root, moved_child, class_only_p),
+    ]);
+    tree.destroyed.clear();
+    server.reset_confirmed_share_policy_with(root, class_only_p, retained_child, |c, h| {
+        tree.class_parent(c, h)
+    });
+    server.reset_confirmed_share_policy_with(root, class_only_p, moved_child, |c, h| {
+        tree.class_parent(c, h)
+    });
+    assert!(server.free_object(root, old_dev, &mut tree));
+    assert!(server.resource_meta(root, class_only_p).is_none());
+    assert!(server.resource_meta(root, retained_child).is_some());
+    assert!(server.resource_meta(root, moved_child).is_some());
+    // `moved_child` later moves under `moved_r` before `class_only_p` is confirmed freed.
+    tree.parents
+        .retain(|&(c, h, _)| !(c == root && h == moved_child));
+    tree.parents.push((root, moved_child, moved_r));
+    server.free_direct_children(root, class_only_p, &mut tree);
+    assert!(tree.destroyed.contains(&retained_child));
+    assert!(server.resource_meta(root, retained_child).is_none());
+    assert!(!tree.destroyed.contains(&moved_child));
+    assert!(server.resource_meta(root, moved_child).is_some());
+    assert!(server.free_object(root, moved_r, &mut tree));
+    assert!(tree.destroyed.contains(&moved_child));
 }

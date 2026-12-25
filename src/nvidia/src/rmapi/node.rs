@@ -6099,6 +6099,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let _ = self.server.free(&caller, client, object, &mut bound);
                 return;
             }
+        } else {
+            let mut bound = Bound {
+                classes: &mut self.classes,
+                gpus: &mut self.gpus,
+                os,
+                engine,
+                nested: &mut [],
+            };
+            self.server.free_direct_children(client, object, &mut bound);
         }
         let _ = self.classes.remove_entry(client, object);
         if let Some(mem) = self.classes.memory.remove(client, object) {

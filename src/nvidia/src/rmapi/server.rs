@@ -3453,8 +3453,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         else {
             return;
         };
+        let candidate = parent_of(client, handle).unwrap_or(0);
         let parent_retained = old_parent != 0
             && old_parent != client
+            && old_parent == candidate
             && self.resource_slot(client, old_parent).is_some_and(|pslot| {
                 self.resources[pslot]
                     .as_ref()
@@ -3463,7 +3465,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if parent_retained {
             return;
         }
-        let candidate = parent_of(client, handle).unwrap_or(0);
         let new_parent = if candidate == 0 || candidate == handle {
             0
         } else if candidate == client {
@@ -3698,6 +3699,37 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// Frees `handle` of `client` and its subtree whoever asks: the adapter of the GPU the
     /// object is bound to is being shut down (public `RmShutdownAdapter`, which deletes the
     /// devices of every client on that GPU before it detaches it).
+    /// Frees every `Server` resource of `client` whose `parent` is `parent` (e.g. retained
+    /// children whose confirmed firmware parent is class-only and absent from `self.resources`).
+    /// Detaches any child whose confirmed firmware parent has since moved elsewhere.
+    pub fn free_direct_children<O: Objects>(&mut self, client: u32, parent: u32, objects: &mut O) {
+        if parent == 0 || parent == client {
+            return;
+        }
+        loop {
+            let Some(slot) = self
+                .resources
+                .iter()
+                .position(|entry| entry.is_some_and(|r| r.client == client && r.parent == parent))
+            else {
+                return;
+            };
+            let Some(child) = self.resources[slot].as_ref().map(|r| r.handle) else {
+                return;
+            };
+            if objects
+                .class_parent(client, child)
+                .is_some_and(|cp| cp != parent)
+            {
+                self.retain_outside_resource(slot, &|c, h| objects.class_parent(c, h));
+                continue;
+            }
+            if !self.free_object(client, child, objects) {
+                return;
+            }
+        }
+    }
+
     pub fn free_object<O: Objects>(&mut self, client: u32, handle: u32, objects: &mut O) -> bool {
         let Some(slot) = self.resource_slot(client, handle) else {
             return false;
