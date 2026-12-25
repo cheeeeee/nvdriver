@@ -747,6 +747,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         handle: u32,
         gpu_id: u32,
     ) -> NvStatus {
+        if self.server.is_firmware_only_mirror(client, handle) {
+            return status::OBJECT_NOT_FOUND;
+        }
         if let Err(st) = self.server.may_share(caller, client, handle) {
             return st;
         }
@@ -1912,8 +1915,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let has_server = self.server.resource_meta(client, handle).is_some();
             let class_entry = self.classes.find(client, handle);
             if has_server || class_entry.is_some() {
-                if class_entry.is_some_and(|e| e.kind == Kind::BinaryApi && e.instance == 0)
-                    && matches!(share_type, 5 | 6)
+                if matches!(share_type, 5 | 6)
+                    && (!has_server || self.server.is_firmware_only_mirror(client, handle))
+                    && class_entry.is_some_and(|e| {
+                        let (cls, _) = Self::resolve_class_entry(&e);
+                        cls == 0 || Server::<1, 1>::lookup_gsp_mirror_descriptor(cls).is_none()
+                    })
                 {
                     return status::NOT_SUPPORTED;
                 }
@@ -6408,6 +6415,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     ) {
         self.gpu_nice.remove_object(client, object);
         if self.server.resource_meta(client, object).is_some() {
+            let was_policy_only = self.server.is_policy_mirror(client, object);
             if let Some(owner) = self.server.client_owner(client) {
                 let caller = Caller {
                     owner,
@@ -6424,7 +6432,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     nested: &mut [],
                 };
                 let _ = self.server.free(&caller, client, object, &mut bound);
-                return;
+                if !was_policy_only {
+                    return;
+                }
             }
         }
         let _ = self.classes.remove_entry(client, object);
@@ -11363,6 +11373,46 @@ mod version_negotiation_tests {
             unknown_cls,
             false
         ));
+        // A nonzero class absent from R580 descriptors also refuses GPU-scoped shares.
+        let unknown_nz = 0x5c00_0079u32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            unknown_nz,
+            dev_gpu_req,
+            Kind::BinaryApi,
+            gpu_id,
+            0x9999,
+        );
+        for gpu_type in [5u16, 6u16] {
+            let req = share_req(
+                src_client,
+                unknown_nz,
+                0,
+                client::ACCESS_DUP_OBJECT,
+                gpu_type,
+                0,
+            );
+            assert_eq!(node.share_object(&src_caller, &req), status::NOT_SUPPORTED);
+        }
+        let unknown_nz_all = share_req(src_client, unknown_nz, 0, client::ACCESS_DUP_OBJECT, 1, 0);
+        assert_eq!(node.share_object(&src_caller, &unknown_nz_all), status::OK);
+        for gpu_type in [5u16, 6u16] {
+            let req = share_req(
+                src_client,
+                unknown_nz,
+                0,
+                client::ACCESS_DUP_OBJECT,
+                gpu_type,
+                0,
+            );
+            assert_eq!(node.share_object(&src_caller, &req), status::NOT_SUPPORTED);
+        }
+        // UVM bridge refuses share-only firmware mirrors (no verified VA space/memory backing).
+        assert_eq!(
+            node.uvm_bridge_may_use(&src_caller, src_client, sub, gpu_id),
+            status::OBJECT_NOT_FOUND
+        );
 
         // Failed native dup_object under a policy-only destination device leaves it policy-only.
         let mut src_mem_h = 0x0080_007au32;

@@ -3188,13 +3188,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             };
             let object = resource.object();
             let real_free = self.is_freed(slot, target);
-            let nested = objects.nested_free(&object);
+            let nested = if resource.policy_only {
+                None
+            } else {
+                objects.nested_free(&object)
+            };
             if real_free {
                 let _ = self.remove_resource_at(slot);
             } else if let Some(entry) = self.resources[slot].as_mut() {
                 entry.invalidated = true;
             }
-            objects.destruct(&object);
+            if !resource.policy_only {
+                objects.destruct(&object);
+            }
             if let Some(nested_handle) = nested {
                 if let Some(nested_slot) = self.resource_slot(object.client, nested_handle) {
                     // If the nested handle is already on our pending list after `position`
