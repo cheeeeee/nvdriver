@@ -1216,6 +1216,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         )
     }
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dup_bypasses_share_policy(&self, caller: &Caller, src_client: u32) -> bool {
+        let src_pid = self.client_pid(src_client).unwrap_or(0);
+        let same_process = caller.pid != 0 && src_pid == caller.pid;
+        self.client_owned_by(src_client, caller) || caller.admin || same_process
+    }
+
     fn may_share_from_with_source(
         &self,
         caller: &Caller,
@@ -1226,8 +1232,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         right: u32,
         same_device: bool,
     ) -> bool {
-        let src_pid = self.client_pid(src_client).unwrap_or(0);
-        let same_process = caller.pid != 0 && src_pid == caller.pid;
         // RS_SHARE_TYPE_CLIENT matches the client the object goes to (`resShareCallback_IMPL`); 0 names none
         let dst = dst_client.filter(|dc| *dc != 0);
         // the owner has every right (`RS_ACCESS_FLAG_ALLOW_OWNER`); administrator and same-process duplication are
@@ -1238,12 +1242,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let source = source_override.unwrap_or_else(|| self.share_source(src_slot));
         // otherwise only the object's active list decides (`_rsAccessGetSharedRights`): one list, so a plain share on
         // the object replaces what its client shares, and a COMPOSE on it keeps the client's REQUIRE policies it copied
-        self.client_owned_by(src_client, caller)
-            || (dup && (caller.admin || same_process))
-            || self.active_shared_rights(src_client, src_slot, |p| {
-                self.share_callback(source, src_client, dst, caller, same_device, p)
-            }) & right
-                != 0
+        (if dup {
+            self.dup_bypasses_share_policy(caller, src_client)
+        } else {
+            self.client_owned_by(src_client, caller)
+        }) || (self.active_shared_rights(src_client, src_slot, |p| {
+            self.share_callback(source, src_client, dst, caller, same_device, p)
+        }) & right
+            != 0)
     }
     /// The share callback the source object's class takes (`resShareCallback` of an RsResource): the
     /// RmClientResource of a client object, `gpuresShareCallback_IMPL` of a GpuResource, `rmresShareCallback_IMPL`
@@ -2765,7 +2771,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 constructed
             };
         }
-        self.insert_resource_at(slot, resource, true);
+        let resource_parent = resource.parent;
+        let promote_resource = !resource.policy_only;
+        // Defer ancestor promotion until all granted internal children are installed so a
+        // failure in the loop below rolls back without leaving policy-only ancestors promoted.
+        self.insert_resource_at(slot, resource, false);
         for (handle, parent, class) in pending.iter().take(count) {
             // Room was held for every granted child; a class without a record (no constructor asks for one) or a
             // slot gone missing is not skipped: the new object and the children inserted so far are freed again,
@@ -2786,8 +2796,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     descriptor.internal_class,
                     descriptor.free_priority != 0,
                 ),
-                true,
+                false,
             );
+        }
+        if promote_resource {
+            self.clear_policy_only(request.root, resource_parent);
+        }
+        for (_, parent, _) in pending.iter().take(count) {
+            self.clear_policy_only(request.root, *parent);
         }
         status::OK
     }

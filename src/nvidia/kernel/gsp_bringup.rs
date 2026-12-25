@@ -4563,6 +4563,8 @@ pub fn forward_escape(
                     payload.object,
                     dup_class,
                 );
+                // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                // `&Node`/`&mut Node` borrow inside this path.
                 let _ = unsafe {
                     crate::rmapi_node::on_gsp_legacy_object_alloc(
                         session.gpu_id,

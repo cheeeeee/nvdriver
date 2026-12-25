@@ -654,6 +654,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         let src_internal_class =
             src_resolved.and_then(|(_, internal)| (internal != 0).then_some(internal));
+        if self.server.dup_bypasses_share_policy(caller, src_client) {
+            return true;
+        }
         let mut policy_handle = src_handle;
         if src_entry.is_some() {
             let mut cur = src_handle;
@@ -1819,6 +1822,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
+    fn rollback_policy_mirrors(&mut self, client: u32, imported: &[u32]) {
+        for &added in imported.iter().rev() {
+            self.server.remove_resource(client, added);
+        }
+    }
+
     fn mirror_classes_chain(
         &mut self,
         caller: &Caller,
@@ -1872,9 +1881,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 class,
                 internal_class,
             ) {
-                for &added in imported[..imported_len].iter().rev() {
-                    self.server.remove_resource(client, added);
-                }
+                self.rollback_policy_mirrors(client, &imported[..imported_len]);
                 return Err(st);
             }
             imported[imported_len] = h;
@@ -1931,9 +1938,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             access_mask,
         );
         if st != status::OK {
-            for &added in imported[..imported_len].iter().rev() {
-                self.server.remove_resource(client, added);
-            }
+            self.rollback_policy_mirrors(client, &imported[..imported_len]);
         }
         st
     }
@@ -10916,8 +10921,8 @@ mod version_negotiation_tests {
         assert!(find_os_record(&node, client_live, 88).is_some());
     }
 
-    fn insert_test_class_entry(
-        node: &mut ControlNode<0, 0>,
+    fn insert_test_class_entry<const C: usize, const R: usize>(
+        node: &mut ControlNode<C, R>,
         client: u32,
         handle: u32,
         parent: u32,
@@ -11655,6 +11660,14 @@ mod version_negotiation_tests {
             cyc_a,
             false
         ));
+        assert!(node.may_dup_source_device(&src_caller, Some(dst_client), src_client, hop9, false));
+        assert!(node.may_dup_source_device(
+            &src_caller,
+            Some(dst_client),
+            src_client,
+            cyc_a,
+            false
+        ));
     }
 
     #[test]
@@ -11762,5 +11775,25 @@ mod version_negotiation_tests {
             node.share_object(&src_caller, &absent_missing_client),
             status::OBJECT_NOT_FOUND
         );
+
+        // Fail mid-chain after importing `dev` so `rollback_policy_mirrors` unwinds it.
+        node.server.remove_resource(src_client, h2);
+        let child = 0x2080_0060u32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            child,
+            dev,
+            Kind::Subdevice,
+            gpu_id,
+            0,
+        );
+        let valid_all = share_req(src_client, child, 0, client::ACCESS_DUP_OBJECT, 1, 0);
+        assert_eq!(
+            node.share_object(&src_caller, &valid_all),
+            status::INSUFFICIENT_RESOURCES
+        );
+        assert!(node.server.resource_meta(src_client, dev).is_none());
+        assert!(node.server.resource_meta(src_client, child).is_none());
     }
 }
