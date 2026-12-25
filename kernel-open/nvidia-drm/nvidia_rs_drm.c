@@ -1109,17 +1109,45 @@ static bool nv_rs_fbdev_vmap_is_idle(struct nv_rs_gem_object *nv_gem)
 	return idle;
 }
 
-static void nv_rs_fbdev_unmap_bar1(struct nv_rs_gem_object *nv_gem)
+static int nv_rs_fbdev_unmap_bar1_until(struct nv_rs_gem_object *nv_gem,
+					bool permanent, bool has_deadline,
+					unsigned long deadline)
 {
 	void __iomem *io;
 
 	if (!nv_gem || !nv_gem->is_fbdev_client)
-		return;
+		return 0;
 	mutex_lock(&nv_gem->fbdev_vmap_lock);
 	nv_gem->fbdev_vmap_revoked = true;
 	mutex_unlock(&nv_gem->fbdev_vmap_lock);
 
-	wait_event(nv_rs_fbdev_vmap_wq, nv_rs_fbdev_vmap_is_idle(nv_gem));
+	if (has_deadline) {
+		long rem = (long)(deadline - jiffies);
+		bool idle = (rem <= 0) ? nv_rs_fbdev_vmap_is_idle(nv_gem)
+				       : wait_event_timeout(nv_rs_fbdev_vmap_wq,
+							    nv_rs_fbdev_vmap_is_idle(nv_gem),
+							    (unsigned long)rem) > 0;
+
+		if (!idle) {
+			if (!permanent) {
+				struct nv_rs_kms_memory *mem = nv_gem->kms_mem;
+
+				mutex_lock(&nv_gem->fbdev_vmap_lock);
+				if (mem) {
+					mutex_lock(&mem->bar1_lock);
+					if (!mem->bar1_revoked)
+						nv_gem->fbdev_vmap_revoked = false;
+					mutex_unlock(&mem->bar1_lock);
+				} else {
+					nv_gem->fbdev_vmap_revoked = false;
+				}
+				mutex_unlock(&nv_gem->fbdev_vmap_lock);
+			}
+			return -EBUSY;
+		}
+	} else {
+		wait_event(nv_rs_fbdev_vmap_wq, nv_rs_fbdev_vmap_is_idle(nv_gem));
+	}
 
 	mutex_lock(&nv_gem->fbdev_vmap_lock);
 	io = nv_gem->fbdev_bar1_io;
@@ -1127,16 +1155,61 @@ static void nv_rs_fbdev_unmap_bar1(struct nv_rs_gem_object *nv_gem)
 	mutex_unlock(&nv_gem->fbdev_vmap_lock);
 	if (io)
 		iounmap(io);
+	return 0;
 }
 
-static void nv_rs_fbdev_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev)
+static void nv_rs_fbdev_unmap_bar1(struct nv_rs_gem_object *nv_gem)
+{
+	(void)nv_rs_fbdev_unmap_bar1_until(nv_gem, true, false, 0);
+}
+
+static int nv_rs_fbdev_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev,
+				   unsigned long deadline, bool permanent)
 {
 	struct nv_rs_gem_object *nv_gem =
 		container_of(rev, struct nv_rs_gem_object, bar1_revoker);
 
-	nv_rs_gem_zap_mappings(&nv_gem->base);
+	if (!permanent)
+		return 0;
+	if (nv_rs_gem_zap_mappings_bounded(&nv_gem->base, deadline))
+		return -EBUSY;
 	nv_rs_gem_unmap_bar1_wc(nv_gem);
-	nv_rs_fbdev_unmap_bar1(nv_gem);
+	return nv_rs_fbdev_unmap_bar1_until(nv_gem, true, true, deadline);
+}
+
+static int nv_rs_fbdev_commit_bar1(struct nv_rs_kms_bar1_revoker *rev,
+				   bool permanent, bool has_deadline,
+				   unsigned long deadline)
+{
+	struct nv_rs_gem_object *nv_gem =
+		container_of(rev, struct nv_rs_gem_object, bar1_revoker);
+
+	if (has_deadline) {
+		if (nv_rs_gem_zap_mappings_bounded(&nv_gem->base, deadline))
+			return -EBUSY;
+	} else {
+		nv_rs_gem_zap_mappings(&nv_gem->base);
+	}
+	if (permanent)
+		nv_rs_gem_unmap_bar1_wc(nv_gem);
+	return nv_rs_fbdev_unmap_bar1_until(nv_gem, permanent, has_deadline,
+					    deadline);
+}
+
+static void nv_rs_fbdev_restore_bar1(struct nv_rs_kms_bar1_revoker *rev)
+{
+	struct nv_rs_gem_object *nv_gem =
+		container_of(rev, struct nv_rs_gem_object, bar1_revoker);
+	struct nv_rs_kms_memory *mem = nv_gem->kms_mem;
+
+	if (!nv_gem->is_fbdev_client || !mem)
+		return;
+	mutex_lock(&nv_gem->fbdev_vmap_lock);
+	mutex_lock(&mem->bar1_lock);
+	if (!mem->bar1_revoked)
+		nv_gem->fbdev_vmap_revoked = false;
+	mutex_unlock(&mem->bar1_lock);
+	mutex_unlock(&nv_gem->fbdev_vmap_lock);
 }
 
 static void nv_rs_gem_attach_bar1_revoker_fn(
@@ -2348,7 +2421,9 @@ static struct nv_rs_gem_object *nv_rs_gem_create_nvkms_ext(
 	}
 	nv_rs_gem_track(nv_gem);
 	if (is_fbdev_client)
-		nv_rs_gem_attach_bar1_revoker_fn(nv_gem, nv_rs_fbdev_revoke_bar1);
+		nv_rs_gem_attach_bar1_revoker_fn(nv_gem, nv_rs_fbdev_revoke_bar1,
+						 nv_rs_fbdev_commit_bar1,
+						 nv_rs_fbdev_restore_bar1);
 	else
 		nv_rs_gem_attach_bar1_revoker(nv_gem);
 	drm_dev_get(nv_dev->dev);
