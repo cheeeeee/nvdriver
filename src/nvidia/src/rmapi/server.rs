@@ -2455,6 +2455,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.inc_parent_children(res.client, res.parent);
     }
 
+    fn dec_parent_children_and_retry_reset(
+        &mut self,
+        client: u32,
+        parent: u32,
+        parent_of: &impl Fn(u32, u32) -> Option<u32>,
+    ) {
+        self.dec_parent_children(client, parent);
+        if parent != 0 && parent != client {
+            let pending = self
+                .resource_slot(client, parent)
+                .and_then(|pslot| self.resources[pslot].as_ref())
+                .is_some_and(|p| p.pending_policy_reset && p.child_count == 0);
+            if pending {
+                self.finish_pending_policy_reset_with(client, parent, parent_of);
+            }
+        }
+    }
+
     fn remove_resource_at(
         &mut self,
         slot: usize,
@@ -2469,16 +2487,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if clear_suspension {
             self.clear_share_suspended_entry(res.client, res.handle);
         }
-        self.dec_parent_children(res.client, res.parent);
-        if res.parent != 0 && res.parent != res.client {
-            let pending = self
-                .resource_slot(res.client, res.parent)
-                .and_then(|pslot| self.resources[pslot].as_ref())
-                .is_some_and(|p| p.pending_policy_reset && p.child_count == 0);
-            if pending {
-                self.finish_pending_policy_reset_with(res.client, res.parent, parent_of);
-            }
-        }
+        self.dec_parent_children_and_retry_reset(res.client, res.parent, parent_of);
         Some(res)
     }
 
@@ -3481,11 +3490,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if new_parent == old_parent {
             return;
         }
-        self.dec_parent_children(client, old_parent);
         if let Some(res) = self.resources[slot].as_mut() {
             res.parent = new_parent;
         }
         self.inc_parent_children(client, new_parent);
+        self.dec_parent_children_and_retry_reset(client, old_parent, parent_of);
     }
 
     fn destroy_listed<O: Objects>(&mut self, target: Option<usize>, objects: &mut O) {

@@ -4339,4 +4339,57 @@ fn destroy_listed_precomputes_confirmed_subtree_and_preserves_outside_class_link
     assert!(server.resource_meta(root, moved_child).is_some());
     assert!(server.free_object(root, moved_r, &mut tree));
     assert!(tree.destroyed.contains(&moved_child));
+
+    // Case 6: `d6 -> p6 -> h6 -> c6` where `p6` moves under `q6`, `c6` moves under `r6`, and `h6`
+    // stays under `p6` with a suspended-then-cleared policy whose same-parent reset is pending on
+    // `c6`. Detaching `c6` during `free_object(d6)` must finish `h6`'s pending reset so `h6`
+    // inherits `p6`'s explicit grant.
+    let (mut d6, mut q6, mut r6, mut p6, mut h6, mut c6) =
+        (0x10cu32, 0x10du32, 0x10eu32, 0x20cu32, 0x30cu32, 0x40cu32);
+    for (h, p, cls) in [
+        (&mut d6, root, 0x80u32),
+        (&mut q6, root, 0x80),
+        (&mut r6, root, 0x80),
+        (&mut p6, 0x10c, 0x2),
+        (&mut h6, 0x20c, 0x2),
+        (&mut c6, 0x30c, 0x2),
+    ] {
+        let ic = if cls == 0x80 { 0xe0ac20 } else { cls };
+        server
+            .import_resource(&owner, root, p, h, cls, ic, false)
+            .unwrap();
+    }
+    tree.parents.extend([
+        (root, d6, root),
+        (root, q6, root),
+        (root, r6, root),
+        (root, p6, q6),
+        (root, h6, p6),
+        (root, c6, r6),
+    ]);
+    assert_eq!(
+        server.share_resource(&owner, root, p6, 0, 1, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    server.reset_confirmed_share_policy_with(root, q6, p6, |c, h| tree.class_parent(c, h));
+    assert_eq!(
+        server.share_resource(&owner, root, p6, 0, 1, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree_with(root, h6, |c, h| tree.class_parent(c, h));
+    server.clear_share_suspended_with(root, h6, |c, h| tree.class_parent(c, h));
+    // Re-queue pending reset on `h6` while `c6` is still attached and `h6` is unsuspended.
+    server.reset_confirmed_share_policy_with(root, p6, h6, |c, h| tree.class_parent(c, h));
+    assert!(
+        !server.may_dup_from_device_with_parent(&_stranger, 0, root, h6, false, |c, h| tree
+            .class_parent(c, h))
+    );
+    assert!(server.free_object(root, d6, &mut tree));
+    assert!(
+        server.may_dup_from_device_with_parent(&_stranger, 0, root, h6, false, |c, h| tree
+            .class_parent(c, h))
+    );
+    assert!(server.free_object(root, r6, &mut tree));
+    assert!(server.free_object(root, q6, &mut tree));
 }
