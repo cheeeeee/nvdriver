@@ -174,6 +174,11 @@ pub trait Objects {
         method: &ControlMethod,
         params: &mut [u8],
     ) -> NvStatus;
+    /// Whether `(object.client, object.handle)` still refers to the same `GpuClasses` entry
+    /// captured for a firmware-only mirror (`class_entry_id`).
+    fn matches_firmware_only_mirror(&self, _object: &ObjectRef, _class_entry_id: u64) -> bool {
+        true
+    }
     /// Removes a freed policy-only mirror's `GpuClasses` entry without invoking host
     /// destructors, skipping entries whose class-table parent, class, or entry identity no
     /// longer matches `object` and `class_entry_id`.
@@ -3252,10 +3257,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
 
     fn finalize_removed_resource<O: Objects>(resource: &Resource, objects: &mut O) {
+        let object = resource.object();
         if resource.policy_only {
-            objects.drop_policy_mirror_class(&resource.object(), resource.class_entry_id);
-        } else {
-            objects.destruct(&resource.object());
+            objects.drop_policy_mirror_class(&object, resource.class_entry_id);
+        } else if !resource.firmware_only_mirror
+            || objects.matches_firmware_only_mirror(&object, resource.class_entry_id)
+        {
+            objects.destruct(&object);
         }
     }
 
@@ -3269,7 +3277,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             };
             let object = resource.object();
             let real_free = self.is_freed(slot, target);
-            let nested = if resource.policy_only {
+            let nested = if resource.policy_only || resource.firmware_only_mirror {
                 None
             } else {
                 objects.nested_free(&object)

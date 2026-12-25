@@ -15483,9 +15483,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .is_some()
     }
 
-    fn drop_policy_mirror_class(&mut self, object: &ObjectRef, class_entry_id: u64) {
-        let matches_mirror = self
-            .classes
+    fn matches_firmware_only_mirror(&self, object: &ObjectRef, class_entry_id: u64) -> bool {
+        self.classes
             .find_with_id(object.client, object.handle)
             .is_some_and(|(e, entry_id)| {
                 crate::rmapi::node::ControlNode::<0, 0>::class_entry_matches_object(
@@ -15497,8 +15496,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     class_entry_id,
                 ) && !matches!(e.kind, Kind::ContextDma | Kind::SemaphoreSurface)
                     && (object.class != 0 || e.kind == Kind::BinaryApi)
-            });
-        if !matches_mirror {
+            })
+    }
+
+    fn drop_policy_mirror_class(&mut self, object: &ObjectRef, class_entry_id: u64) {
+        if !self.matches_firmware_only_mirror(object, class_entry_id) {
             return;
         }
         let _ = self.classes.remove_entry(object.client, object.handle);

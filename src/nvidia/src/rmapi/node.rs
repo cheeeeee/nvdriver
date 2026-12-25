@@ -633,6 +633,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         cls == 0 || Server::<1, 1>::lookup_gsp_mirror_descriptor(cls).is_none()
     }
 
+    fn normalized_entry_parent(client: u32, entry: &crate::rmapi::gpu::Entry) -> u32 {
+        if entry.parent == 0 {
+            client
+        } else {
+            entry.parent
+        }
+    }
+
     /// Canonical `(client, parent, class, entry_id)` match between a `GpuClasses` entry and a
     /// `Server` mirror object.
     pub(crate) fn class_entry_matches_object(
@@ -644,11 +652,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         mirror_entry_id: u64,
     ) -> bool {
         let (expected_class, _) = Self::resolve_class_entry(entry);
-        let expected_parent = if entry.parent == 0 {
-            client
-        } else {
-            entry.parent
-        };
+        let expected_parent = Self::normalized_entry_parent(client, entry);
         class == expected_class
             && parent == expected_parent
             && mirror_entry_id != 0
@@ -1938,7 +1942,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut chain_len = 0usize;
         let mut cur = handle;
         loop {
-            if cur == 0 || cur == client || self.server.resource_meta(client, cur).is_some() {
+            if cur == 0 || cur == client {
+                break;
+            }
+            if self.server.resource_meta(client, cur).is_some() {
+                if !self.firmware_only_mirror_chain_matches(client, cur) {
+                    return Err(if chain_len == 0 {
+                        status::OBJECT_NOT_FOUND
+                    } else {
+                        status::INVALID_OBJECT_PARENT
+                    });
+                }
                 break;
             }
             if chain_len == chain.len() || chain[..chain_len].contains(&cur) {
@@ -1951,11 +1965,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     status::INVALID_OBJECT_PARENT
                 });
             };
-            let parent = if entry.parent == 0 {
-                client
-            } else {
-                entry.parent
-            };
+            let parent = Self::normalized_entry_parent(client, &entry);
             chain[chain_len] = cur;
             chain_len += 1;
             if parent == cur {
@@ -1972,11 +1982,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return Err(status::INVALID_OBJECT_PARENT);
             };
             let (class, internal_class) = Self::resolve_class_entry(&entry);
-            let parent = if entry.parent == 0 {
-                client
-            } else {
-                entry.parent
-            };
+            let parent = Self::normalized_entry_parent(client, &entry);
             let mut obj_h = h;
             if let Err(st) = self.server.import_policy_mirror(
                 caller,
@@ -6436,11 +6442,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::OBJECT_NOT_FOUND;
         };
         let parent_dev = mirror.parent;
-        let created_parent =
-            match self.ensure_server_device_mode(caller, client, parent_dev, false) {
-                Ok(created) => created,
-                Err(st) => return st,
-            };
+        let created_parent = match self.ensure_server_device_mode(caller, client, parent_dev, false)
+        {
+            Ok(created) => created,
+            Err(st) => return st,
+        };
         let mut sub_h = object;
         if let Err(st) = self.server.import_policy_mirror(
             caller,
@@ -12971,7 +12977,110 @@ mod version_negotiation_tests {
             false
         ));
 
+        // SHARE on a replaced handle or an unmirrored child beneath it must fail closed without
+        // mutating the stale mirror or leaving partial mirrors behind.
+        assert_eq!(
+            node.share_object(&src_caller, &grant),
+            status::OBJECT_NOT_FOUND
+        );
+        let child_grant = share_req(
+            src_client,
+            child,
+            dst_client,
+            client::ACCESS_DUP_OBJECT,
+            client::SHARE_TYPE_CLIENT,
+            0,
+        );
+        assert_eq!(
+            node.share_object(&src_caller, &child_grant),
+            status::INVALID_OBJECT_PARENT
+        );
+        assert!(node.server.resource_meta(src_client, child).is_none());
+
         // Freeing the stale Server mirror must not drop the replacement GpuClasses entry.
+        let mut os = NoOs;
+        let mut engine = NoEngine;
+        let mut bound = Bound {
+            classes: &mut node.classes,
+            gpus: &mut node.gpus,
+            os: &mut os,
+            engine: &mut engine,
+            nested: &mut [],
+        };
+        assert_eq!(
+            node.server
+                .free(&src_caller, src_client, sub, &mut bound)
+                .status,
+            status::OK
+        );
+        assert_eq!(
+            node.classes.find_with_id(src_client, sub).map(|(_, id)| id),
+            Some(new_id)
+        );
+    }
+
+    #[test]
+    fn promoted_firmware_only_mirror_free_after_reuse_preserves_replacement() {
+        let mut node = ControlNode::<0, 0>::new();
+        let gpu = ga102_gpu();
+        let gpu_id = gpu.card.gpu_id;
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let src_owner = 0x4520u64;
+        let dst_owner = 0x5520u64;
+        let src_client = 0xc1d0_0520u32;
+        let dst_client = 0xc1d0_0521u32;
+        let src_caller = Caller {
+            pid: 54,
+            ..caller_for(src_owner)
+        };
+        alloc_root(&mut node, src_owner, src_client);
+        alloc_root(&mut node, dst_owner, dst_client);
+
+        let dev = 0x0080_0520u32;
+        let sub = 0x2080_0520u32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            dev,
+            src_client,
+            Kind::Device,
+            gpu_id,
+            0,
+        );
+        insert_test_class_entry(&mut node, src_client, sub, dev, Kind::Subdevice, gpu_id, 0);
+
+        let grant = share_req(
+            src_client,
+            sub,
+            dst_client,
+            client::ACCESS_DUP_OBJECT,
+            client::SHARE_TYPE_CLIENT,
+            0,
+        );
+        assert_eq!(node.share_object(&src_caller, &grant), status::OK);
+        assert_eq!(
+            node.ensure_server_host_target(&src_caller, src_client, sub),
+            status::OK
+        );
+        assert!(!node.server.is_policy_mirror(src_client, sub));
+        assert!(node.server.is_firmware_only_mirror(src_client, sub));
+
+        // Replace the promoted subdevice in GpuClasses under the same parent and class.
+        let old_id = node.classes.find_with_id(src_client, sub).unwrap().1;
+        let _ = node.classes.remove_entry(src_client, sub);
+        insert_test_class_entry(&mut node, src_client, sub, dev, Kind::Subdevice, gpu_id, 0);
+        let new_id = node.classes.find_with_id(src_client, sub).unwrap().1;
+        assert_ne!(old_id, new_id);
+
+        // Fresh SHARE against the stale promoted mirror must also fail closed.
+        assert_eq!(
+            node.share_object(&src_caller, &grant),
+            status::OBJECT_NOT_FOUND
+        );
+
+        // Freeing the stale promoted mirror must skip destructive cleanup on the replacement.
         let mut os = NoOs;
         let mut engine = NoEngine;
         let mut bound = Bound {
