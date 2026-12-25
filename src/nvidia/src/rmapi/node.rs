@@ -664,7 +664,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             cur = obj.parent;
         }
-        false
+        cur == 0 || cur == client || !self.server.is_firmware_only_mirror(client, cur)
     }
 
     pub fn may_dup_source_device(
@@ -12274,6 +12274,51 @@ mod version_negotiation_tests {
             0,
         );
         assert!(!node.may_dup_source_device(&dst_caller, Some(dst_client), src_client, sub, false));
+
+        // A valid 8-mirror chain terminating at the client root is accepted; a 9th mirror is not.
+        let mut parent = src_client;
+        let mut chain = [0u32; 9];
+        for (i, slot) in chain.iter_mut().enumerate() {
+            let h = 0x5c00_0300u32 + i as u32;
+            *slot = h;
+            let kind = if i == 0 {
+                Kind::Device
+            } else {
+                Kind::BinaryApi
+            };
+            let inst = if i == 0 { 0 } else { 0x5c00 };
+            insert_test_class_entry(&mut node, src_client, h, parent, kind, gpu_id, inst);
+            parent = h;
+        }
+        let grant8 = share_req(
+            src_client,
+            chain[7],
+            dst_client,
+            client::ACCESS_DUP_OBJECT,
+            client::SHARE_TYPE_CLIENT,
+            0,
+        );
+        assert_eq!(node.share_object(&src_caller, &grant8), status::OK);
+        assert!(node.may_dup_source_device(
+            &dst_caller,
+            Some(dst_client),
+            src_client,
+            chain[7],
+            false
+        ));
+        let mut h9 = chain[8];
+        assert_eq!(
+            node.server.import_policy_mirror(
+                &src_caller,
+                src_client,
+                chain[7],
+                &mut h9,
+                0x5c00,
+                0x5c00
+            ),
+            Err(status::INVALID_OBJECT_PARENT)
+        );
+        assert!(node.server.resource_meta(src_client, chain[8]).is_none());
     }
 
     #[test]
