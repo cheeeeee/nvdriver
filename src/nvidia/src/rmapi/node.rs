@@ -6359,20 +6359,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 Err(st) => return st,
             };
         let mut sub_h = object;
-        if let Err(st) = self.server.import_resource(
+        if let Err(st) = self.server.import_policy_mirror(
             caller,
             client,
             parent_dev,
             &mut sub_h,
             mirror.class,
             mirror.internal_class,
-            false,
         ) {
             if created_parent {
                 let _ = self.server.remove_policy_mirror_leaf(client, parent_dev);
             }
             return st;
         }
+        self.server.clear_policy_only(client, sub_h);
         status::OK
     }
 
@@ -12053,6 +12053,101 @@ mod version_negotiation_tests {
             cyc_a,
             false
         ));
+    }
+
+    #[test]
+    fn host_control_before_share_keeps_subdevice_firmware_only_mirror() {
+        let mut node = ControlNode::<0, 0>::new();
+        let mut os = NoOs;
+        let mut eng = NoEngine;
+        let gpu = ga102_gpu();
+        let gpu_id = gpu.card.gpu_id;
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let src_owner = 0x4110u64;
+        let dst_owner = 0x5110u64;
+        let src_client = 0xc1d0_0170u32;
+        let dst_client = 0xc1d0_0171u32;
+        let src_caller = Caller {
+            pid: 11,
+            ..caller_for(src_owner)
+        };
+        let dst_caller = Caller {
+            pid: 21,
+            ..caller_for(dst_owner)
+        };
+        alloc_root(&mut node, src_owner, src_client);
+        alloc_root(&mut node, dst_owner, dst_client);
+
+        let dev = 0x0080_0170u32;
+        let sub = 0x2080_0170u32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            dev,
+            src_client,
+            Kind::Device,
+            gpu_id,
+            0,
+        );
+        insert_test_class_entry(&mut node, src_client, sub, dev, Kind::Subdevice, gpu_id, 0);
+
+        let mut dst_dev = 0x0080_0171u32;
+        node.server
+            .import_resource(
+                &dst_caller,
+                dst_client,
+                dst_client,
+                &mut dst_dev,
+                0x0080,
+                0xe0ac20,
+                false,
+            )
+            .unwrap();
+
+        // Resolving the subdevice through host control before SHARE must keep both the
+        // newly mirrored subdevice and its auto-created device parent firmware-only
+        // (`clear_policy_only` clears `policy_only` up the parent chain on success while
+        // preserving `firmware_only_mirror`).
+        assert_eq!(
+            node.ensure_server_host_target(&src_caller, src_client, sub),
+            status::OK
+        );
+        assert!(!node.server.is_policy_mirror(src_client, sub));
+        assert!(node.server.is_firmware_only_mirror(src_client, sub));
+        assert!(!node.server.is_policy_mirror(src_client, dev));
+        assert!(node.server.is_firmware_only_mirror(src_client, dev));
+
+        let sub_share = share_req(
+            src_client,
+            sub,
+            dst_client,
+            client::ACCESS_DUP_OBJECT,
+            client::SHARE_TYPE_CLIENT,
+            0,
+        );
+        assert_eq!(node.share_object(&src_caller, &sub_share), status::OK);
+        assert!(!node.server.is_policy_mirror(src_client, sub));
+        assert!(node.server.is_firmware_only_mirror(src_client, sub));
+
+        let mut dup_top = [0u8; 28];
+        set_word(&mut dup_top, 0, dst_client);
+        set_word(&mut dup_top, 4, dst_dev);
+        set_word(&mut dup_top, 12, src_client);
+        set_word(&mut dup_top, 16, sub);
+        assert_eq!(
+            node.dup_object(&mut os, &mut eng, &dst_caller, &mut dup_top),
+            status::OBJECT_NOT_FOUND
+        );
+        assert_eq!(
+            node.export_slot(&mut os, &mut eng, src_owner, 0, src_client, sub),
+            status::OBJECT_NOT_FOUND
+        );
+        assert_eq!(
+            node.uvm_bridge_may_use(&src_caller, src_client, sub, gpu_id),
+            status::OBJECT_NOT_FOUND
+        );
     }
 
     #[test]

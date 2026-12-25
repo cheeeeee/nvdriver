@@ -3211,6 +3211,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         fail(status::OK)
     }
 
+    fn finalize_removed_resource<O: Objects>(resource: &Resource, objects: &mut O) {
+        if resource.policy_only {
+            objects.drop_policy_mirror_class(&resource.object());
+        } else {
+            objects.destruct(&resource.object());
+        }
+    }
+
     fn destroy_listed<O: Objects>(&mut self, target: Option<usize>, objects: &mut O) {
         let deferred_from = self.deferred_nested.len();
         let len = self.order.len();
@@ -3231,12 +3239,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             } else if let Some(entry) = self.resources[slot].as_mut() {
                 entry.invalidated = true;
             }
-            if resource.policy_only {
-                if real_free {
-                    objects.drop_policy_mirror_class(&object);
-                }
-            } else {
-                objects.destruct(&object);
+            if !resource.policy_only || real_free {
+                Self::finalize_removed_resource(&resource, objects);
             }
             if let Some(nested_handle) = nested {
                 if let Some(nested_slot) = self.resource_slot(object.client, nested_handle) {
@@ -3246,11 +3250,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     let in_list = self.order.as_slice()[position + 1..].contains(&nested_slot);
                     if in_list {
                         if let Some(nested_res) = self.remove_resource_at(nested_slot) {
-                            if nested_res.policy_only {
-                                objects.drop_policy_mirror_class(&nested_res.object());
-                            } else {
-                                objects.destruct(&nested_res.object());
-                            }
+                            Self::finalize_removed_resource(&nested_res, objects);
                         }
                     } else if target.is_some()
                         // Against the whole list: an outer frame may have queued it already.
@@ -3346,11 +3346,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 let Some(resource) = self.remove_resource_at(slot) else {
                     break;
                 };
-                if resource.policy_only {
-                    objects.drop_policy_mirror_class(&resource.object());
-                } else {
-                    objects.destruct(&resource.object());
-                }
+                Self::finalize_removed_resource(&resource, objects);
                 next = self.resource_slot(client, resource.parent);
             }
         }
@@ -3376,11 +3372,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 return;
             };
             if let Some(resource) = self.remove_resource_at(slot) {
-                if resource.policy_only {
-                    objects.drop_policy_mirror_class(&resource.object());
-                } else {
-                    objects.destruct(&resource.object());
-                }
+                Self::finalize_removed_resource(&resource, objects);
             }
         }
     }
