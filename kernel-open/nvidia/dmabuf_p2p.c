@@ -2887,6 +2887,10 @@ static void nv_rs_dmabuf_restore_pm_gen(struct pci_dev *pdev, u64 expected_pm_ge
     if (!match)
         return;
     if (other_blocked || !atomic_read(&nv_rs_dmabuf_live_count)) {
+        if (has_deadline) {
+            nv_rs_dmabuf_queue_pm_restore(pdev, expected_pm_gen);
+            return;
+        }
         nv_rs_dmabuf_clear_pm_if_gen(pdev, expected_pm_gen);
         if (!nv_rs_dmabuf_pdev_blocked_self(pdev))
             nv_rs_dmabuf_restore_reason(pdev, 0);
