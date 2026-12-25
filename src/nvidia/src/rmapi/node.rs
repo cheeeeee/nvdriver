@@ -629,6 +629,44 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    fn is_unknown_gsp_mirror_class(cls: u32) -> bool {
+        cls == 0 || Server::<1, 1>::lookup_gsp_mirror_descriptor(cls).is_none()
+    }
+
+    /// Ensures every firmware-only mirror on `(client, handle)`'s `Server` parent chain still
+    /// matches `self.classes` in `(class, parent)` so reparented or stale class entries never
+    /// inherit an obsolete mirror's policy.
+    fn firmware_only_mirror_chain_matches(&self, client: u32, handle: u32) -> bool {
+        let mut cur = handle;
+        let mut seen = [0u32; 8];
+        for depth in 0..seen.len() {
+            if cur == 0 || cur == client || !self.server.is_firmware_only_mirror(client, cur) {
+                return true;
+            }
+            if seen[..depth].contains(&cur) {
+                return false;
+            }
+            seen[depth] = cur;
+            let (Some(obj), Some(entry)) = (
+                self.server.object(client, cur),
+                self.classes.find(client, cur),
+            ) else {
+                return false;
+            };
+            let (expected_class, _) = Self::resolve_class_entry(&entry);
+            let expected_parent = if entry.parent == 0 {
+                client
+            } else {
+                entry.parent
+            };
+            if obj.class != expected_class || obj.parent != expected_parent {
+                return false;
+            }
+            cur = obj.parent;
+        }
+        false
+    }
+
     pub fn may_dup_source_device(
         &self,
         caller: &Caller,
@@ -652,6 +690,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             );
         }
         if !has_server && src_class.is_some_and(server::is_non_copyable_class) {
+            return false;
+        }
+        if has_server && !self.firmware_only_mirror_chain_matches(src_client, src_handle) {
             return false;
         }
         let src_internal_class =
@@ -703,9 +744,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         let check_class = src_class.or_else(|| server_meta.map(|(cls, _, _)| cls));
         if (src_entry.is_some() || has_server)
-            && check_class.is_none_or(|cls| {
-                cls == 0 || Server::<1, 1>::lookup_gsp_mirror_descriptor(cls).is_none()
-            })
+            && check_class.is_none_or(Self::is_unknown_gsp_mirror_class)
             && self.server.active_list_has_gpu_require(
                 src_client,
                 policy_handle,
@@ -1950,7 +1989,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     && (!has_server || self.server.is_firmware_only_mirror(client, handle))
                     && class_entry.is_some_and(|e| {
                         let (cls, _) = Self::resolve_class_entry(&e);
-                        cls == 0 || Server::<1, 1>::lookup_gsp_mirror_descriptor(cls).is_none()
+                        Self::is_unknown_gsp_mirror_class(cls)
                     })
                 {
                     return status::NOT_SUPPORTED;
@@ -12149,6 +12188,92 @@ mod version_negotiation_tests {
             node.server.may_share(&src_caller, src_client, sub),
             Err(status::OBJECT_NOT_FOUND)
         );
+    }
+
+    #[test]
+    fn reparented_firmware_only_mirror_refuses_dup_until_refreshed() {
+        let mut node = ControlNode::<0, 0>::new();
+        let gpu = ga102_gpu();
+        let gpu_id = gpu.card.gpu_id;
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let src_owner = 0x4210u64;
+        let dst_owner = 0x5210u64;
+        let src_client = 0xc1d0_0270u32;
+        let dst_client = 0xc1d0_0271u32;
+        let src_caller = Caller {
+            pid: 12,
+            ..caller_for(src_owner)
+        };
+        let dst_caller = Caller {
+            pid: 22,
+            ..caller_for(dst_owner)
+        };
+        alloc_root(&mut node, src_owner, src_client);
+        alloc_root(&mut node, dst_owner, dst_client);
+
+        let dev_old = 0x0080_0270u32;
+        let dev_new = 0x0080_0271u32;
+        let sub = 0x2080_0270u32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            dev_old,
+            src_client,
+            Kind::Device,
+            gpu_id,
+            0,
+        );
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            dev_new,
+            src_client,
+            Kind::Device,
+            gpu_id,
+            0,
+        );
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            sub,
+            dev_old,
+            Kind::Subdevice,
+            gpu_id,
+            0,
+        );
+
+        let grant = share_req(
+            src_client,
+            dev_old,
+            dst_client,
+            client::ACCESS_DUP_OBJECT,
+            client::SHARE_TYPE_CLIENT,
+            0,
+        );
+        assert_eq!(node.share_object(&src_caller, &grant), status::OK);
+        let (imported, imported_len) = node
+            .mirror_classes_chain(&src_caller, src_client, sub)
+            .unwrap();
+        assert_eq!(imported_len, 1);
+        assert_eq!(imported[0], sub);
+        assert!(node.server.is_firmware_only_mirror(src_client, sub));
+        assert!(node.may_dup_source_device(&dst_caller, Some(dst_client), src_client, sub, false));
+
+        // Reparent `sub` in GpuClasses under unshared `dev_new` while the stale firmware-only
+        // mirror still points at `dev_old` in Server.
+        let _ = node.classes.remove_entry(src_client, sub);
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            sub,
+            dev_new,
+            Kind::Subdevice,
+            gpu_id,
+            0,
+        );
+        assert!(!node.may_dup_source_device(&dst_caller, Some(dst_client), src_client, sub, false));
     }
 
     #[test]
