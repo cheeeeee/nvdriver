@@ -115,6 +115,7 @@ void nv_rs_rmapi_rollback_pm_bar1_bounded(u32 gpu_id, unsigned long deadline,
 void nv_rs_rmapi_restore_runtime_bar1(u32 gpu_id);
 u64 nv_rs_rmapi_runtime_bar1_seq(u32 gpu_id);
 void nv_rs_rmapi_restore_runtime_bar1_seq(u32 gpu_id, u64 expected_seq);
+void nv_rs_rmapi_rollback_runtime_bar1_seq(u32 gpu_id, u64 expected_seq);
 void nv_rs_rmapi_block_pm_bar1_admission(u32 gpu_id);
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
 void nv_rs_rmapi_schedule_revoke_lost(u32 gpu_id);

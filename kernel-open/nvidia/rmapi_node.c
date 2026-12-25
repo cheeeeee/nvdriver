@@ -929,6 +929,8 @@ struct nv_rs_rmapi_gpu_node {
     bool pm_bar1_committed;
     u64 pm_bar1_gen;
     u64 runtime_bar1_seq;
+    u64 userd_rollback_seq;
+    u64 dyn_bar1_rollback_seq;
     unsigned int generation;
     /* Register access of the GPU (nv_rs_rmapi_node_gpu_reader); NULL without one. */
     int (*read32)(void *cookie, u64 offset, u32 *value);
@@ -13534,6 +13536,7 @@ void nv_rs_rmapi_bar1_static_clear(u32 gpu_id)
             node->dyn_bar1_runtime_live = false;
             node->dyn_bar1_configured = false;
             node->dyn_bar1_static_end = 0;
+            node->dyn_bar1_rollback_seq = 0;
         }
     }
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
@@ -14519,6 +14522,8 @@ static void nv_rs_rmapi_set_pm_bar1_committed(u32 gpu_id, bool committed)
                 node->userd_runtime_quiescing = false;
                 node->dyn_bar1_runtime_live = false;
                 node->dyn_bar1_runtime_quiescing = false;
+                node->userd_rollback_seq = 0;
+                node->dyn_bar1_rollback_seq = 0;
                 node->runtime_bar1_seq++;
             }
         }
@@ -14555,11 +14560,16 @@ u64 nv_rs_rmapi_commit_runtime_bar1(u32 gpu_id)
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
 
         if (node->live && node->gpu_id == gpu_id) {
+            bool had_userd = node->userd_runtime_live;
+            bool had_dyn = node->dyn_bar1_runtime_live;
+
             node->userd_runtime_live = false;
             node->userd_runtime_quiescing = false;
             node->dyn_bar1_runtime_live = false;
             node->dyn_bar1_runtime_quiescing = false;
             seq = ++node->runtime_bar1_seq;
+            node->userd_rollback_seq = had_userd ? seq : 0;
+            node->dyn_bar1_rollback_seq = had_dyn ? seq : 0;
         }
     }
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
@@ -14727,6 +14737,76 @@ void nv_rs_rmapi_restore_runtime_bar1_seq(u32 gpu_id, u64 expected_seq)
         (void)nv_rs_modeset_bar1_revoke_fn(gpu_id, NV_RS_BAR1_OP_RESTORE_RUNTIME,
                                            false, 0);
     up_read(&nv_rs_modeset_bar1_revoke_rwsem);
+    if (slot >= 0)
+        mutex_unlock(&nv_rs_bar1_op_locks[slot]);
+}
+
+/* Sequence-guarded rollback for a pre-teardown abort of a committed runtime stop:
+ * restores KMS static BAR1 and reopens only the USERD / dynamic BAR1 admissions that
+ * were live before that exact commit sequence. Lock order:
+ * nv_rs_bar1_op_locks[slot] -> (modeset rwsem | userd_revoke_lock -> userd_lock |
+ * dyn_bar1_revoke_lock -> dyn_bar1_lock) -> nv_rs_rmapi_gpu_dev_lock. */
+void nv_rs_rmapi_rollback_runtime_bar1_seq(u32 gpu_id, u64 expected_seq)
+{
+    unsigned long flags;
+    int slot, i;
+
+    if (!expected_seq)
+        return;
+    slot = nv_rs_bar1_gpu_slot(gpu_id);
+    if (slot >= 0)
+        mutex_lock(&nv_rs_bar1_op_locks[slot]);
+    down_read(&nv_rs_modeset_bar1_revoke_rwsem);
+    if (nv_rs_modeset_bar1_revoke_fn &&
+        nv_rs_rmapi_runtime_bar1_seq(gpu_id) == expected_seq)
+        (void)nv_rs_modeset_bar1_revoke_fn(gpu_id, NV_RS_BAR1_OP_RESTORE_RUNTIME,
+                                           false, 0);
+    up_read(&nv_rs_modeset_bar1_revoke_rwsem);
+
+    mutex_lock(&nv_rs_rmapi_userd_revoke_lock);
+    mutex_lock(&nv_rs_rmapi_userd_lock);
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
+
+        if (!node->live || node->gpu_id != gpu_id)
+            continue;
+        if (node->userd_rollback_seq == expected_seq) {
+            if (node->runtime_bar1_seq == expected_seq &&
+                node->pascal_userd_gpu &&
+                !node->userd_runtime_quiescing &&
+                !node->userd_pm_lost &&
+                !node->pm_bar1_committed)
+                node->userd_runtime_live = true;
+            node->userd_rollback_seq = 0;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    mutex_unlock(&nv_rs_rmapi_userd_lock);
+    mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
+
+    mutex_lock(&nv_rs_dyn_bar1_revoke_lock);
+    mutex_lock(&nv_rs_dyn_bar1_lock);
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
+
+        if (!node->live || node->gpu_id != gpu_id)
+            continue;
+        if (node->dyn_bar1_rollback_seq == expected_seq) {
+            if (node->runtime_bar1_seq == expected_seq &&
+                node->dyn_bar1_configured &&
+                !node->dyn_bar1_runtime_quiescing &&
+                !node->dyn_bar1_pm_lost &&
+                !node->pm_bar1_committed)
+                node->dyn_bar1_runtime_live = true;
+            node->dyn_bar1_rollback_seq = 0;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    mutex_unlock(&nv_rs_dyn_bar1_lock);
+    mutex_unlock(&nv_rs_dyn_bar1_revoke_lock);
+
     if (slot >= 0)
         mutex_unlock(&nv_rs_bar1_op_locks[slot]);
 }
@@ -15778,6 +15858,8 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->dyn_bar1_static_end = 0;
         node->pm_bar1_committed = false;
         node->runtime_bar1_seq = 0;
+        node->userd_rollback_seq = 0;
+        node->dyn_bar1_rollback_seq = 0;
         node->live = true;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
         mutex_unlock(&nv_rs_rmapi_lock);
@@ -15806,6 +15888,8 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->dyn_bar1_static_end = 0;
         node->pm_bar1_committed = false;
         node->runtime_bar1_seq = 0;
+        node->userd_rollback_seq = 0;
+        node->dyn_bar1_rollback_seq = 0;
         node->dev = NULL;
         node->pdev = NULL;
         node->owner = NULL;

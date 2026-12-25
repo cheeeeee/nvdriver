@@ -5704,6 +5704,7 @@ pub(crate) unsafe fn check_pci_runtime_recovery(pci: *mut core::ffi::c_void) -> 
                         fn nv_rs_rm_api_lock();
                         fn nv_rs_rm_api_unlock();
                         fn nv_rs_rmapi_restore_runtime_bar1_seq(gpu_id: u32, expected_seq: u64);
+                fn nv_rs_rmapi_rollback_runtime_bar1_seq(gpu_id: u32, expected_seq: u64);
                     }
                     unsafe {
                         nv_rs_rm_api_unlock();
@@ -8604,6 +8605,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                 fn nv_rs_rmapi_quiesce_runtime_bar1(gpu_id: u32) -> i32;
                 fn nv_rs_rmapi_commit_runtime_bar1(gpu_id: u32) -> u64;
                 fn nv_rs_rmapi_restore_runtime_bar1_seq(gpu_id: u32, expected_seq: u64);
+                fn nv_rs_rmapi_rollback_runtime_bar1_seq(gpu_id: u32, expected_seq: u64);
                 fn nv_rs_rmapi_runtime_userd_ready(gpu_id: u32, verified_pm_resume: bool);
                 fn nv_rs_rmapi_dyn_bar1_cancel_quiesce(gpu_id: u32);
             }
@@ -8631,11 +8633,11 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     // A removed GPU gets no other try: below, or in `retire_removed_pci_engine`, its stop is confirmed.
                     && !nv_rs_pci_is_removed(pci)
                 {
-                    let translations_valid = !had_gsp_session
-                        && !(&*ptr::addr_of!(LIVE_ENGINES)).bar1_translations_torndown(gpu_id);
+                    let translations_valid =
+                        !(&*ptr::addr_of!(LIVE_ENGINES)).bar1_translations_torndown(gpu_id);
                     nv_rs_rmapi_node_unlock();
                     if translations_valid {
-                        nv_rs_rmapi_restore_runtime_bar1_seq(gpu_id, restore_seq);
+                        nv_rs_rmapi_rollback_runtime_bar1_seq(gpu_id, restore_seq);
                     }
                     nv_rs_rm_api_lock();
                     return Err(-5);
