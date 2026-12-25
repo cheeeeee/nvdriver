@@ -3904,6 +3904,21 @@ fn suspension_blocks_unmirrored_handles_and_subtree_free_clears_descendants() {
         false,
         confirmed_parent
     ));
+    // Freeing the obsolete native parent `0x100` must NOT clear suspension on `reparented_h`
+    // because its confirmed parent diverged to `new_parent_h` (outside `0x100`'s subtree).
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree_with(root, reparented_h, confirmed_parent);
+    assert!(server.is_share_suspended(root, reparented_h));
+    assert!(server.free_object(root, 0x100, &mut objects));
+    assert!(server.is_share_suspended(root, reparented_h));
+    assert!(!server.may_dup_from_device_with_parent(
+        &stranger,
+        b,
+        root,
+        reparented_h,
+        false,
+        confirmed_parent
+    ));
 }
 
 #[test]

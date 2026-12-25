@@ -3389,6 +3389,44 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         fail(status::OK)
     }
 
+    /// Whether removing `slot` during a free of `target` (`None` = whole client) is confirmed
+    /// to lie inside `target`'s firmware subtree so its suspension entry may be cleared.
+    fn in_confirmed_subtree(
+        &self,
+        slot: usize,
+        target: Option<usize>,
+        parent_of: &impl Fn(u32, u32) -> Option<u32>,
+    ) -> bool {
+        let Some(target_slot) = target else {
+            return true;
+        };
+        if slot == target_slot {
+            return true;
+        }
+        let (Some(res), Some(tgt)) = (
+            self.resources[slot].as_ref(),
+            self.resources[target_slot].as_ref(),
+        ) else {
+            return false;
+        };
+        let (client, target_handle) = (res.client, tgt.handle);
+        let mut cur = res.handle;
+        for _ in 0..=MAX_RESOURCE_DEPTH {
+            let parent = match self.effective_policy_parent(client, cur, parent_of) {
+                Ok(Some(p)) => p,
+                Ok(None) | Err(()) => return false,
+            };
+            if parent == target_handle {
+                return true;
+            }
+            if parent == 0 || parent == client || parent == cur {
+                return false;
+            }
+            cur = parent;
+        }
+        false
+    }
+
     fn destroy_listed<O: Objects>(&mut self, target: Option<usize>, objects: &mut O) {
         let deferred_from = self.deferred_nested.len();
         let len = self.order.len();
@@ -3401,7 +3439,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             let real_free = self.is_freed(slot, target);
             let nested = objects.nested_free(&object);
             if real_free {
-                let _ = self.remove_resource_at(slot, true, &|c, h| objects.class_parent(c, h));
+                let clear =
+                    self.in_confirmed_subtree(slot, target, &|c, h| objects.class_parent(c, h));
+                let _ = self.remove_resource_at(slot, clear, &|c, h| objects.class_parent(c, h));
             } else if let Some(entry) = self.resources[slot].as_mut() {
                 entry.invalidated = true;
             }
@@ -3413,8 +3453,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     // destroy and remove it right here so it is gone on later frees.
                     let in_list = self.order.as_slice()[position + 1..].contains(&nested_slot);
                     if in_list {
+                        let clear_nested =
+                            self.in_confirmed_subtree(nested_slot, target, &|c, h| {
+                                objects.class_parent(c, h)
+                            });
                         if let Some(nested_res) =
-                            self.remove_resource_at(nested_slot, true, &|c, h| {
+                            self.remove_resource_at(nested_slot, clear_nested, &|c, h| {
                                 objects.class_parent(c, h)
                             })
                         {
