@@ -3030,8 +3030,15 @@ pub(crate) unsafe fn on_ga10x_dma_quiesced(gpu_id: u32) {
     }
 }
 
+/// Frees `(client, object)` locally and clears its share-suspension state after GSP-RM
+/// confirms the free.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no other `&Node`/`&mut Node` borrow is active.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_gsp_object_free(client: u32, object: u32) {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock` exclusively with no active `Node` references, so
+    // `RMAPI_NODE_PTR` (when non-null) and `LIVE_ENGINES` are valid for mutable access.
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
@@ -3095,8 +3102,15 @@ pub(crate) unsafe fn on_gsp_object_alloc_confirmed(client: u32, parent: u32, obj
     }
 }
 
+/// Marks `(client, object)` pending free and suspends share policies for its subtree after an
+/// ambiguous GSP-RM free.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no other `&Node`/`&mut Node` borrow is active.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_gsp_object_free_pending(client: u32, object: u32) {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock` exclusively with no active `Node` references, so
+    // `RMAPI_NODE_PTR` (when non-null) is valid for mutable access.
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
@@ -3110,8 +3124,15 @@ pub(crate) unsafe fn on_gsp_object_free_pending(client: u32, object: u32) {
     }
 }
 
+/// Marks `client` pending free and suspends all client share policies after an ambiguous GSP-RM
+/// client free.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no other `&Node`/`&mut Node` borrow is active.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_gsp_client_free_pending(client: u32) {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock` exclusively with no active `Node` references, so
+    // `RMAPI_NODE_PTR` (when non-null) is valid for mutable access.
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {

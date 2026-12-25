@@ -3983,7 +3983,6 @@ fn unmirrored_child_under_suspended_ancestor_and_compose_preserves_require() {
         status::OK
     );
     server.clear_share_suspended(root, 0x101);
-    server.reset_confirmed_share_policy(root, 0x100, 0x101);
     assert!(!server.may_dup_from(&stranger, c, root, 0x101));
     assert!(!server.may_dup_from(&stranger, b, root, 0x101));
     // Re-stating REQUIRE for `b` lifts the retirement while still excluding `c`.
@@ -4000,6 +3999,10 @@ fn unmirrored_child_under_suspended_ancestor_and_compose_preserves_require() {
         ),
         status::OK
     );
+    assert!(server.may_dup_from(&stranger, b, root, 0x101));
+    assert!(!server.may_dup_from(&stranger, c, root, 0x101));
+    // A confirmed same-parent reallocation still resets the resource back to `0x100`'s policy.
+    server.reset_confirmed_share_policy(root, 0x100, 0x101);
     assert!(server.may_dup_from(&stranger, b, root, 0x101));
     assert!(!server.may_dup_from(&stranger, c, root, 0x101));
 
@@ -4119,6 +4122,26 @@ fn unmirrored_child_under_suspended_ancestor_and_compose_preserves_require() {
     server.clear_share_suspended(root, rev_h);
     server.reset_confirmed_share_policy(root, 0x100, rev_h);
     assert!(server.may_dup_from(&stranger, b, root, rev_h));
+
+    // A grant issued during suspension must NOT survive confirmed same-parent reuse: the
+    // replacement object resets back to `0x100`'s policy (which grants only `b`, not `c`).
+    assert_eq!(
+        server.share_resource(&owner, root, 0x100, b, 3, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    let mut grant_h = 0x303u32;
+    server
+        .import_resource(&owner, root, 0x100, &mut grant_h, 0x2, 0x2, false)
+        .unwrap();
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree(root, grant_h);
+    assert_eq!(
+        server.share_resource(&owner, root, grant_h, c, 3, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    server.clear_share_suspended(root, grant_h);
+    server.reset_confirmed_share_policy(root, 0x100, grant_h);
+    assert!(!server.may_dup_from(&stranger, c, root, grant_h));
 }
 
 #[test]
@@ -4392,4 +4415,30 @@ fn destroy_listed_precomputes_confirmed_subtree_and_preserves_outside_class_link
     );
     assert!(server.free_object(root, r6, &mut tree));
     assert!(server.free_object(root, q6, &mut tree));
+
+    // Case 7: Non-diverged retained child `nd_child` whose `GpuClasses` entry is absent keeps
+    // its surviving retained `Server` parent `nd_parent` instead of getting detached to `0`.
+    let (mut nd_d, mut nd_q, mut nd_parent, mut nd_child) =
+        (0x110u32, 0x111u32, 0x210u32, 0x310u32);
+    for (h, p, cls) in [
+        (&mut nd_d, root, 0x80u32),
+        (&mut nd_q, root, 0x80),
+        (&mut nd_parent, 0x110, 0x2),
+        (&mut nd_child, 0x210, 0x2),
+    ] {
+        let ic = if cls == 0x80 { 0xe0ac20 } else { cls };
+        server
+            .import_resource(&owner, root, p, h, cls, ic, false)
+            .unwrap();
+    }
+    tree.parents.extend([
+        (root, nd_d, root),
+        (root, nd_q, root),
+        (root, nd_parent, nd_q),
+    ]);
+    server.reset_confirmed_share_policy_with(root, nd_q, nd_parent, |c, h| tree.class_parent(c, h));
+    assert!(server.free_object(root, nd_d, &mut tree));
+    assert_eq!(server.object(root, nd_child).unwrap().parent, nd_parent);
+    assert!(server.free_object(root, nd_q, &mut tree));
+    assert!(server.resource_meta(root, nd_child).is_none());
 }

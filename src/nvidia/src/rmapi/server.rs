@@ -2009,6 +2009,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.reset_confirmed_share_policy_with(client, parent, handle, |_, _| None);
     }
 
+    fn clear_resource_policy(&mut self, slot: usize) {
+        self.remove_share_policies(slot, |_| true);
+        if let Some(res) = self.resources[slot].as_mut() {
+            res.share_modified = false;
+            res.pending_policy_reset = false;
+            res.policy_list_incomplete = false;
+            res.explicit_share_policy = false;
+        }
+    }
+
     pub fn reset_confirmed_share_policy_with(
         &mut self,
         client: u32,
@@ -2063,13 +2073,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             return;
         }
-        self.remove_share_policies(slot, |_| true);
-        if let Some(res) = self.resources[slot].as_mut() {
-            res.share_modified = false;
-            res.pending_policy_reset = false;
-            res.policy_list_incomplete = false;
-            res.explicit_share_policy = false;
-        }
+        self.clear_resource_policy(slot);
     }
 
     fn finish_pending_policy_reset_with(
@@ -2096,12 +2100,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !share_modified || child_count != 0 || explicit_policy {
             return;
         }
-        self.remove_share_policies(slot, |_| true);
-        if let Some(res) = self.resources[slot].as_mut() {
-            res.share_modified = false;
-            res.policy_list_incomplete = false;
-            res.explicit_share_policy = false;
-        }
+        self.clear_resource_policy(slot);
     }
 
     fn retry_pending_policy_resets_with(
@@ -2236,11 +2235,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 res.share_modified = true;
             }
         }
+        let is_grant = !revoke && (policy.action & client::SHARE_ACTION_REQUIRE == 0);
+        // Only revocations/REQUIRE restrictions survive confirmed same-parent reallocation;
+        // a grant made during suspension must reset on reallocation so it cannot widen access
+        // on the replacement object.
         if let Some(res) = self.resources[slot].as_mut() {
             res.pending_policy_reset = false;
-            res.explicit_share_policy = true;
             if !compose {
                 res.policy_list_incomplete = false;
+                res.explicit_share_policy = !is_grant;
+            } else if is_grant {
+                res.explicit_share_policy = false;
             }
         }
         if !compose {
@@ -3456,16 +3461,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         slot: usize,
         parent_of: &impl Fn(u32, u32) -> Option<u32>,
     ) {
-        let Some((client, handle, old_parent)) = self.resources[slot]
-            .as_ref()
-            .map(|res| (res.client, res.handle, res.parent))
+        let Some((client, handle, old_parent, diverged)) =
+            self.resources[slot].as_ref().map(|res| {
+                (
+                    res.client,
+                    res.handle,
+                    res.parent,
+                    res.policy_parent_diverged,
+                )
+            })
         else {
             return;
         };
-        let candidate = parent_of(client, handle).unwrap_or(0);
+        let class_parent = parent_of(client, handle);
+        let candidate = class_parent.unwrap_or(0);
+        let parent_matches = class_parent.map_or(!diverged, |cp| cp == old_parent);
         let parent_retained = old_parent != 0
             && old_parent != client
-            && old_parent == candidate
+            && parent_matches
             && self.resource_slot(client, old_parent).is_some_and(|pslot| {
                 self.resources[pslot]
                     .as_ref()
