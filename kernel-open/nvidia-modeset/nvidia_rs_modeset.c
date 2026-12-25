@@ -15232,6 +15232,8 @@ static void kms_release_bar1_refs(struct nv_rs_kms_device *dev,
 		kms_close_device(dev);
 }
 
+static DEFINE_MUTEX(kms_bar1_restore_lock);
+
 static bool kms_restore_bar1_until(u32 gpu_id, bool runtime_owner,
 				   bool has_deadline, unsigned long deadline,
 				   u64 expected_seq, bool resume_only,
@@ -15239,14 +15241,21 @@ static bool kms_restore_bar1_until(u32 gpu_id, bool runtime_owner,
 {
 	u64 pass;
 	bool still_quiesced = false;
+	bool ret = true;
 
 	if (out_hold_cleared)
 		*out_hold_cleared = resume_only;
 	if (has_deadline) {
 		if (!time_after(deadline, jiffies) ||
-		    !kms_mutex_lock_until(&nv_rs_kms_lock, deadline))
+		    !kms_mutex_lock_until(&kms_bar1_restore_lock, deadline))
 			return false;
+		if (!time_after(deadline, jiffies) ||
+		    !kms_mutex_lock_until(&nv_rs_kms_lock, deadline)) {
+			mutex_unlock(&kms_bar1_restore_lock);
+			return false;
+		}
 	} else {
+		mutex_lock(&kms_bar1_restore_lock);
 		mutex_lock(&nv_rs_kms_lock);
 	}
 	if (!resume_only) {
@@ -15257,6 +15266,7 @@ static bool kms_restore_bar1_until(u32 gpu_id, bool runtime_owner,
 
 			if (!st || cur_seq != expected_seq) {
 				mutex_unlock(&nv_rs_kms_lock);
+				mutex_unlock(&kms_bar1_restore_lock);
 				return true;
 			}
 		}
@@ -15264,12 +15274,14 @@ static bool kms_restore_bar1_until(u32 gpu_id, bool runtime_owner,
 						     &still_quiesced, NULL, NULL);
 		if (still_quiesced) {
 			mutex_unlock(&nv_rs_kms_lock);
+			mutex_unlock(&kms_bar1_restore_lock);
 			return true;
 		}
 		if (out_hold_cleared)
 			*out_hold_cleared = true;
 	} else if (kms_bar1_quiesce_active_locked(gpu_id)) {
 		mutex_unlock(&nv_rs_kms_lock);
+		mutex_unlock(&kms_bar1_restore_lock);
 		return true;
 	}
 	pass = ++kms_bar1_revoke_pass;
@@ -15281,14 +15293,16 @@ static bool kms_restore_bar1_until(u32 gpu_id, bool runtime_owner,
 
 		if (has_deadline) {
 			if (!time_after(deadline, jiffies) ||
-			    !kms_mutex_lock_until(&nv_rs_kms_lock, deadline))
-				return false;
+			    !kms_mutex_lock_until(&nv_rs_kms_lock, deadline)) {
+				ret = false;
+				break;
+			}
 		} else {
 			mutex_lock(&nv_rs_kms_lock);
 		}
 		if (kms_bar1_quiesce_active_locked(gpu_id)) {
 			mutex_unlock(&nv_rs_kms_lock);
-			return true;
+			break;
 		}
 		list_for_each_entry(dev, &nv_rs_kms_devices, link) {
 			if (dev->gpu_id != gpu_id)
@@ -15315,12 +15329,14 @@ static bool kms_restore_bar1_until(u32 gpu_id, bool runtime_owner,
 						   has_deadline, deadline)) {
 			kms_release_bar1_refs(target_dev, target_entry,
 					      has_deadline, deadline);
-			return false;
+			ret = false;
+			break;
 		}
 		kms_release_bar1_refs(target_dev, target_entry,
 				      has_deadline, deadline);
 	}
-	return true;
+	mutex_unlock(&kms_bar1_restore_lock);
+	return ret;
 }
 
 static void kms_restore_bar1(u32 gpu_id, bool runtime_owner)
