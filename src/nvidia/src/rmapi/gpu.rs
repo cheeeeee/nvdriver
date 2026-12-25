@@ -15479,6 +15479,28 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .is_some()
     }
 
+    fn drop_policy_mirror_class(&mut self, object: &ObjectRef) {
+        let same_parent = self
+            .classes
+            .find(object.client, object.handle)
+            .is_some_and(|e| {
+                e.parent == object.parent || (e.parent == 0 && object.parent == object.client)
+            });
+        if !same_parent {
+            return;
+        }
+        let _ = self.classes.remove_entry(object.client, object.handle);
+        if let Some(mem) = self.classes.memory.remove(object.client, object.handle) {
+            self.classes.release_backing_if_unreferenced(
+                self.os,
+                self.engine,
+                mem.gpu,
+                mem.size,
+                mem.backing,
+            );
+        }
+    }
+
     fn nested_free(&self, object: &ObjectRef) -> Option<u32> {
         let channels = &self.classes.channels;
         if object.class == channel::CLASS_GROUP_CONTEXT {

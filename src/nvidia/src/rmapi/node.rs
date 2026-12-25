@@ -689,6 +689,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return false;
             }
         }
+        if src_entry.is_some()
+            && src_class.is_none_or(|cls| {
+                cls == 0 || Server::<1, 1>::lookup_gsp_mirror_descriptor(cls).is_none()
+            })
+            && self
+                .server
+                .active_list_has_gpu_require(src_client, policy_handle)
+        {
+            return false;
+        }
         self.server.may_dup_from_device_with_policy_ancestor(
             caller,
             dst_client.unwrap_or(0),
@@ -6251,19 +6261,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// Mirrors a forwarded GSP-RM `0x0080` device (recorded only in `self.classes` by
     /// `on_gsp_legacy_object_alloc`) into `self.server` so `import_resource` and `RM_FREE`
-    /// accept `device` as a valid parent.
+    /// accept `device` as a valid parent. Always marks newly created mirrors
+    /// `firmware_only_mirror` so operation order never exposes them to native dup/export;
+    /// returns `Ok(true)` when a new policy-only mirror was inserted.
     fn ensure_server_device_mode(
         &mut self,
         caller: &Caller,
         client: u32,
         device: u32,
         promote: bool,
-    ) -> NvStatus {
+    ) -> Result<bool, NvStatus> {
         if self.server.resource_meta(client, device).is_some() {
             if promote {
                 self.server.clear_policy_only(client, device);
             }
-            return status::OK;
+            return Ok(false);
         }
         if self
             .classes
@@ -6272,29 +6284,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             let mut dev_h = device;
             let (class, internal_class) = MIRRORED_DEVICE;
-            let res = if promote {
-                self.server
-                    .import_resource(caller, client, client, &mut dev_h, class, internal_class, false)
-            } else {
-                self.server.import_resource_deferred_promote(
-                    caller,
-                    client,
-                    client,
-                    &mut dev_h,
-                    class,
-                    internal_class,
-                    false,
-                )
-            };
-            if let Err(st) = res {
-                return st;
+            self.server
+                .import_policy_mirror(caller, client, client, &mut dev_h, class, internal_class)?;
+            if promote {
+                self.server.clear_policy_only(client, dev_h);
             }
+            return Ok(true);
         }
-        status::OK
+        Ok(false)
     }
 
     fn ensure_server_device(&mut self, caller: &Caller, client: u32, device: u32) -> NvStatus {
         self.ensure_server_device_mode(caller, client, device, true)
+            .map_or_else(|st| st, |_| status::OK)
     }
 
     /// Mirrors a forwarded GSP-RM `0x0080` device or `0x2080` subdevice (recorded only in
@@ -6327,11 +6329,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return self.ensure_server_device(caller, client, object);
         }
         let parent_dev = mirror.parent;
-        let had_parent = self.server.resource_meta(client, parent_dev).is_some();
-        let st = self.ensure_server_device_mode(caller, client, parent_dev, false);
-        if st != status::OK {
-            return st;
-        }
+        let created_parent =
+            match self.ensure_server_device_mode(caller, client, parent_dev, false) {
+                Ok(created) => created,
+                Err(st) => return st,
+            };
         let mut sub_h = object;
         if let Err(st) = self.server.import_resource(
             caller,
@@ -6342,8 +6344,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             mirror.internal_class,
             false,
         ) {
-            if !had_parent {
-                self.server.remove_resource(client, parent_dev);
+            if created_parent {
+                let _ = self.server.remove_policy_mirror_leaf(client, parent_dev);
             }
             return st;
         }
@@ -6415,7 +6417,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     ) {
         self.gpu_nice.remove_object(client, object);
         if self.server.resource_meta(client, object).is_some() {
-            let was_policy_only = self.server.is_policy_mirror(client, object);
             if let Some(owner) = self.server.client_owner(client) {
                 let caller = Caller {
                     owner,
@@ -6432,9 +6433,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     nested: &mut [],
                 };
                 let _ = self.server.free(&caller, client, object, &mut bound);
-                if !was_policy_only {
-                    return;
-                }
+                return;
             }
         }
         let _ = self.classes.remove_entry(client, object);
@@ -6548,10 +6547,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             gpu_access: u32::MAX,
             pinned: false,
         };
-        let st = self.ensure_server_device_mode(&caller, client, device, false);
-        if st != status::OK {
-            return st;
-        }
+        let created_dev = match self.ensure_server_device_mode(&caller, client, device, false) {
+            Ok(created) => created,
+            Err(st) => return st,
+        };
         let mut h = handle;
         if let Err(st) = self.server.import_resource_deferred_promote(
             &caller,
@@ -6562,6 +6561,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             internal_class,
             false,
         ) {
+            if created_dev {
+                let _ = self.server.remove_policy_mirror_leaf(client, device);
+            }
             return st;
         }
         if self
@@ -6580,6 +6582,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .is_err()
         {
             self.server.remove_resource(client, h);
+            if created_dev {
+                let _ = self.server.remove_policy_mirror_leaf(client, device);
+            }
             return status::INSUFFICIENT_RESOURCES;
         }
         if self
@@ -6611,6 +6616,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             let _ = self.classes.memory.remove(client, h);
             self.server.remove_resource(client, h);
+            if created_dev {
+                let _ = self.server.remove_policy_mirror_leaf(client, device);
+            }
             return status::INSUFFICIENT_RESOURCES;
         }
         self.server.clear_policy_only(client, device);
@@ -6788,11 +6796,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if self.exports.slots[slot_idx].is_none() {
             return Err(status::INVALID_PARAMETER);
         }
-        let st = self.ensure_server_device_mode(caller, dst_client, dst_parent, false);
-        if st != status::OK {
-            return Err(st);
-        }
+        let created_dev = self.ensure_server_device_mode(caller, dst_client, dst_parent, false)?;
+        let rollback_dev = |node: &mut Self| {
+            if created_dev {
+                let _ = node
+                    .server
+                    .remove_policy_mirror_leaf(dst_client, dst_parent);
+            }
+        };
         let Some(exp) = self.exports.slots[slot_idx].as_ref() else {
+            rollback_dev(self);
             return Err(status::INVALID_PARAMETER);
         };
         // Reject cross-GPU memory imports so a client on GPU B can never import GPU A's
@@ -6800,11 +6813,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Some(mem) = exp.mem {
             if let Some(dst_dev) = self.classes.find(dst_client, dst_parent) {
                 if dst_dev.gpu_id != 0 && mem.gpu != 0 && dst_dev.gpu_id != mem.gpu {
+                    rollback_dev(self);
                     return Err(status::INVALID_PARAMETER);
                 }
             }
         }
-        let obj = self.server.import_resource_deferred_promote(
+        let obj = match self.server.import_resource_deferred_promote(
             caller,
             dst_client,
             dst_parent,
@@ -6812,7 +6826,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             exp.class,
             exp.internal_class,
             exp.high_priority,
-        )?;
+        ) {
+            Ok(obj) => obj,
+            Err(st) => {
+                rollback_dev(self);
+                return Err(st);
+            }
+        };
         let mut dup_entry = exp.entry;
         dup_entry.client = obj.client;
         dup_entry.handle = obj.handle;
@@ -6829,6 +6849,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 nested: &mut [],
             };
             let _ = self.server.free(caller, obj.client, obj.handle, &mut bound);
+            rollback_dev(self);
             return Err(status::INSUFFICIENT_RESOURCES);
         }
         let mut obj_type = 1u8;
@@ -6859,6 +6880,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     nested: &mut [],
                 };
                 let _ = self.server.free(caller, obj.client, obj.handle, &mut bound);
+                rollback_dev(self);
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
@@ -6881,6 +6903,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 nested: &mut [],
             };
             let _ = self.server.free(caller, obj.client, obj.handle, &mut bound);
+            rollback_dev(self);
             return Err(st);
         }
         if dup_entry.kind == Kind::SemaphoreSurface && dup_entry.instance != 0 {
@@ -7130,10 +7153,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 // Pre-validate the target device and every slot's GPU ownership before installing
                 // any handle so a mixed-GPU batch rejects atomically without partial imports or
                 // prematurely promoting a policy-only destination device.
-                let st = self.ensure_server_device_mode(caller, request.client, h_parent, false);
-                if st != status::OK {
-                    return st;
-                }
+                let created_dev =
+                    match self.ensure_server_device_mode(caller, request.client, h_parent, false) {
+                        Ok(created) => created,
+                        Err(st) => return st,
+                    };
                 let dst_gpu_id = self
                     .classes
                     .find(request.client, h_parent)
@@ -7144,6 +7168,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         if let Some(exp) = self.exports.slots[exp_slot].as_ref() {
                             if let Some(mem) = exp.mem {
                                 if dst_gpu_id != 0 && mem.gpu != 0 && dst_gpu_id != mem.gpu {
+                                    if created_dev {
+                                        let _ = self
+                                            .server
+                                            .remove_policy_mirror_leaf(request.client, h_parent);
+                                    }
                                     return status::INVALID_PARAMETER;
                                 }
                             }
@@ -7186,6 +7215,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         self.classes
                             .rebind_copied_context_dma(request.client, word(params, 8 + 4 * k));
                     }
+                }
+                if created_dev {
+                    let _ = self
+                        .server
+                        .remove_policy_mirror_leaf(request.client, h_parent);
                 }
                 result
             }
@@ -11413,6 +11447,190 @@ mod version_negotiation_tests {
             node.uvm_bridge_may_use(&src_caller, src_client, sub, gpu_id),
             status::OBJECT_NOT_FOUND
         );
+        // Unclassifiable children (class 0 or unknown nonzero 0x9999) under an ancestor with a
+        // GPU-scoped REQUIRE fail closed for peers instead of satisfying REQUIRE as non-GPU.
+        let unk_under_req = 0x5c00_007au32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            unk_under_req,
+            dev_gpu_req,
+            Kind::BinaryApi,
+            gpu_id,
+            0x9999,
+        );
+        assert!(!node.may_dup_source_device(
+            &other_caller,
+            Some(other_client),
+            src_client,
+            unk_under_req,
+            false
+        ));
+        assert!(!node.may_dup_source_device(
+            &other_caller,
+            Some(other_client),
+            src_client,
+            unk_under_req,
+            true
+        ));
+        assert!(node.may_dup_source_device(
+            &src_caller,
+            Some(dst_client),
+            src_client,
+            unk_under_req,
+            false
+        ));
+        // Freeing a policy-only mirrored device subtree removes descendant class entries
+        // without invoking host destructors, while leaving a reparented child's class entry live.
+        let dev_free = 0x0080_0088u32;
+        let sub_free = 0x2080_0088u32;
+        let sub_reparented = 0x2080_0089u32;
+        let dev_other = 0x0080_0089u32;
+        for (h, p, k) in [
+            (dev_free, src_client, Kind::Device),
+            (sub_free, dev_free, Kind::Subdevice),
+            (sub_reparented, dev_free, Kind::Subdevice),
+            (dev_other, src_client, Kind::Device),
+        ] {
+            insert_test_class_entry(&mut node, src_client, h, p, k, gpu_id, 0);
+        }
+        assert_eq!(
+            node.share_object(
+                &src_caller,
+                &share_req(src_client, sub_free, 0, client::ACCESS_DUP_OBJECT, 1, 0),
+            ),
+            status::OK
+        );
+        assert_eq!(
+            node.share_object(
+                &src_caller,
+                &share_req(
+                    src_client,
+                    sub_reparented,
+                    0,
+                    client::ACCESS_DUP_OBJECT,
+                    1,
+                    0
+                ),
+            ),
+            status::OK
+        );
+        node.classes.remove_entry(src_client, sub_reparented);
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            sub_reparented,
+            dev_other,
+            Kind::Subdevice,
+            gpu_id,
+            0,
+        );
+        node.classes.destroyed.clear();
+        let mut no_os = NoOs;
+        let mut no_eng = NoEngine;
+        node.free_native_subtree(&mut no_os, &mut no_eng, src_client, dev_free);
+        assert!(node.server.resource_meta(src_client, dev_free).is_none());
+        assert!(node.server.resource_meta(src_client, sub_free).is_none());
+        assert!(node
+            .server
+            .resource_meta(src_client, sub_reparented)
+            .is_none());
+        assert!(node.classes.find(src_client, dev_free).is_none());
+        assert!(node.classes.find(src_client, sub_free).is_none());
+        assert!(node.classes.find(src_client, sub_reparented).is_some());
+        assert!(node.classes.destroyed.is_empty());
+
+        // Failed cross-GPU FD import before the first SHARE rolls back the device mirror and
+        // preserves `firmware_only_mirror` when a later SHARE creates it.
+        let dev_imp_fail = 0x0080_008au32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            dev_imp_fail,
+            src_client,
+            Kind::Device,
+            gpu_id,
+            0,
+        );
+        let fd_owner = 0x7777u64;
+        assert_eq!(
+            node.init_export_fd(fd_owner, src_client, dev_imp_fail, 1, None),
+            status::OK
+        );
+        let exp_slot = node.exports.slots.alloc_slot().unwrap();
+        node.exports.slots[exp_slot] = Some(ExportedObject {
+            fd_owner,
+            index: 0,
+            class: 0x003e,
+            internal_class: 0x003e,
+            high_priority: false,
+            entry: crate::rmapi::gpu::Entry {
+                client: src_client,
+                handle: 0x003e_008a,
+                parent: dev_imp_fail,
+                kind: Kind::Memory,
+                gpu_id: gpu_id ^ 1,
+                instance: 0,
+                cache_instance: None,
+                watchdog: Default::default(),
+                resource_locks: [0; 3],
+                va_mode: 0,
+                va_plain: false,
+                default_va_geometry: false,
+                dma_offset: 0,
+                dma_limit: 0,
+                default_pdb: None,
+                default_space_id: 0,
+                ctxdma_flags: 0,
+                ctxdma_offset: 0,
+                ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
+                is_notifier: false,
+            },
+            mem: Some(memory::Object {
+                client: src_client,
+                handle: 0x003e_008a,
+                gpu: gpu_id ^ 1,
+                size: 0x1000,
+                backing: Backing::Video {
+                    offset: 0x1000,
+                    bytes: 0x1000,
+                    page: 0x1000,
+                    pte_kind: 0,
+                    scatter_id: 0,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            }),
+            rusd_ref: None,
+        });
+        let mut imp_h = 0x003e_008bu32;
+        assert_eq!(
+            node.import_slot(
+                &src_caller,
+                fd_owner,
+                0,
+                src_client,
+                dev_imp_fail,
+                &mut imp_h
+            ),
+            Err(status::INVALID_PARAMETER)
+        );
+        assert!(node
+            .server
+            .resource_meta(src_client, dev_imp_fail)
+            .is_none());
+        assert_eq!(
+            node.share_object(
+                &src_caller,
+                &share_req(src_client, dev_imp_fail, 0, client::ACCESS_DUP_OBJECT, 1, 0),
+            ),
+            status::OK
+        );
+        assert!(node
+            .server
+            .is_firmware_only_mirror(src_client, dev_imp_fail));
 
         // Failed native dup_object under a policy-only destination device leaves it policy-only.
         let mut src_mem_h = 0x0080_007au32;

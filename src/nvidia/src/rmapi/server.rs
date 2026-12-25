@@ -174,6 +174,9 @@ pub trait Objects {
         method: &ControlMethod,
         params: &mut [u8],
     ) -> NvStatus;
+    /// Removes a freed policy-only mirror's `GpuClasses` entry without invoking host
+    /// destructors, skipping entries whose class-table parent no longer matches `object`.
+    fn drop_policy_mirror_class(&mut self, _object: &ObjectRef) {}
     /// Whether `candidate` has registered itself as a dependant of `object`
     /// (`refAddDependant`). Queried during `clientUpdatePendingFreeList` to enumerate
     /// live dependants in `(internal_class, handle)` order. This is a read-only
@@ -1368,6 +1371,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             .flatten()
             .filter(move |e| e.slot == slot)
             .map(|e| e.policy)
+    }
+    /// Whether the active share list covering `(src_client, policy_handle)` contains a
+    /// GPU-scoped (`RS_SHARE_TYPE_SMC_PARTITION` or `RS_SHARE_TYPE_GPU`) `REQUIRE` policy.
+    pub(crate) fn active_list_has_gpu_require(&self, src_client: u32, policy_handle: u32) -> bool {
+        let policy_slot = self
+            .resource_slot(src_client, policy_handle)
+            .filter(|slot| self.resources[*slot].is_some());
+        let is_gpu_require = |p: &SharePolicy| {
+            p.action & client::SHARE_ACTION_REQUIRE != 0
+                && matches!(
+                    p.kind,
+                    client::SHARE_TYPE_SMC_PARTITION | client::SHARE_TYPE_GPU
+                )
+        };
+        match self.active_share_list(policy_slot) {
+            ActiveShareList::Resource(s) => {
+                self.resource_share_policies(s).any(|p| is_gpu_require(&p))
+            }
+            ActiveShareList::Client => match self.share_list(src_client) {
+                Some(list) => list.active().any(|p| is_gpu_require(&p)),
+                None => is_gpu_require(&client::DEFAULT_SHARE_POLICY),
+            },
+        }
     }
     /// The rights the active list of the resource in `slot` of `src_client` shares with a caller that `matches`
     /// selects ([`client::shared_rights`]).
@@ -3198,7 +3224,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             } else if let Some(entry) = self.resources[slot].as_mut() {
                 entry.invalidated = true;
             }
-            if !resource.policy_only {
+            if resource.policy_only {
+                if real_free {
+                    objects.drop_policy_mirror_class(&object);
+                }
+            } else {
                 objects.destruct(&object);
             }
             if let Some(nested_handle) = nested {
@@ -3209,7 +3239,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     let in_list = self.order.as_slice()[position + 1..].contains(&nested_slot);
                     if in_list {
                         if let Some(nested_res) = self.remove_resource_at(nested_slot) {
-                            objects.destruct(&nested_res.object());
+                            if nested_res.policy_only {
+                                objects.drop_policy_mirror_class(&nested_res.object());
+                            } else {
+                                objects.destruct(&nested_res.object());
+                            }
                         }
                     } else if target.is_some()
                         // Against the whole list: an outer frame may have queued it already.
@@ -3305,7 +3339,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 let Some(resource) = self.remove_resource_at(slot) else {
                     break;
                 };
-                objects.destruct(&resource.object());
+                if resource.policy_only {
+                    objects.drop_policy_mirror_class(&resource.object());
+                } else {
+                    objects.destruct(&resource.object());
+                }
                 next = self.resource_slot(client, resource.parent);
             }
         }
@@ -3331,7 +3369,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 return;
             };
             if let Some(resource) = self.remove_resource_at(slot) {
-                objects.destruct(&resource.object());
+                if resource.policy_only {
+                    objects.drop_policy_mirror_class(&resource.object());
+                } else {
+                    objects.destruct(&resource.object());
+                }
             }
         }
     }
