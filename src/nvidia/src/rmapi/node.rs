@@ -637,7 +637,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         src_handle: u32,
         same_device: bool,
     ) -> bool {
-        if self.server.resource_meta(src_client, src_handle).is_some() {
+        let src_entry = self.classes.find(src_client, src_handle);
+        let src_resolved = src_entry.as_ref().map(Self::resolve_class_entry);
+        let src_class = src_resolved.map(|(cls, _)| cls);
+        let server_meta = self.server.resource_meta(src_client, src_handle);
+        let has_server = server_meta.is_some();
+        if has_server && !self.server.is_firmware_only_mirror(src_client, src_handle) {
             return self.server.may_dup_from_device(
                 caller,
                 dst_client.unwrap_or(0),
@@ -646,19 +651,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 same_device,
             );
         }
-        let src_entry = self.classes.find(src_client, src_handle);
-        let src_resolved = src_entry.as_ref().map(Self::resolve_class_entry);
-        let src_class = src_resolved.map(|(cls, _)| cls);
-        if src_class.is_some_and(server::is_non_copyable_class) {
+        if !has_server && src_class.is_some_and(server::is_non_copyable_class) {
             return false;
         }
         let src_internal_class =
             src_resolved.and_then(|(_, internal)| (internal != 0).then_some(internal));
         if self.server.dup_bypasses_share_policy(caller, src_client) {
-            return true;
+            return if has_server {
+                self.server.may_dup_from_device(
+                    caller,
+                    dst_client.unwrap_or(0),
+                    src_client,
+                    src_handle,
+                    same_device,
+                )
+            } else {
+                true
+            };
         }
         let mut policy_handle = src_handle;
-        if src_entry.is_some() {
+        if !has_server && src_entry.is_some() {
             let mut cur = src_handle;
             let mut seen = [0u32; 8];
             let mut resolved = false;
@@ -689,15 +701,27 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return false;
             }
         }
-        if src_entry.is_some()
-            && src_class.is_none_or(|cls| {
+        let check_class = src_class.or_else(|| server_meta.map(|(cls, _, _)| cls));
+        if (src_entry.is_some() || has_server)
+            && check_class.is_none_or(|cls| {
                 cls == 0 || Server::<1, 1>::lookup_gsp_mirror_descriptor(cls).is_none()
             })
-            && self
-                .server
-                .active_list_has_gpu_require(src_client, policy_handle)
+            && self.server.active_list_has_gpu_require(
+                src_client,
+                policy_handle,
+                client::ACCESS_DUP_OBJECT,
+            )
         {
             return false;
+        }
+        if has_server {
+            return self.server.may_dup_from_device(
+                caller,
+                dst_client.unwrap_or(0),
+                src_client,
+                src_handle,
+                same_device,
+            );
         }
         self.server.may_dup_from_device_with_policy_ancestor(
             caller,
@@ -11478,6 +11502,99 @@ mod version_negotiation_tests {
             Some(dst_client),
             src_client,
             unk_under_req,
+            false
+        ));
+        // Sharing a descendant under `unk_under_req` mirrors it as an intermediate
+        // firmware-only ancestor; the unknown-class GPU-REQUIRE guard must still deny peers.
+        let desc_under_unk = 0x0002_007au32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            desc_under_unk,
+            unk_under_req,
+            Kind::BinaryApi,
+            gpu_id,
+            0x2,
+        );
+        assert_eq!(
+            node.share_object(
+                &src_caller,
+                &share_req(
+                    src_client,
+                    desc_under_unk,
+                    other_client,
+                    client::ACCESS_DUP_OBJECT,
+                    client::SHARE_TYPE_CLIENT,
+                    0,
+                ),
+            ),
+            status::OK
+        );
+        assert!(node
+            .server
+            .is_firmware_only_mirror(src_client, unk_under_req));
+        assert!(!node.may_dup_source_device(
+            &other_caller,
+            Some(other_client),
+            src_client,
+            unk_under_req,
+            false
+        ));
+        assert!(node.may_dup_source_device(
+            &src_caller,
+            Some(dst_client),
+            src_client,
+            unk_under_req,
+            false
+        ));
+        // A GPU-scoped REQUIRE covering only a different right (ACCESS_DEBUG) must not
+        // block an independently granted ACCESS_DUP_OBJECT on an unclassifiable child.
+        let dev_dbg_req = 0x0080_007eu32;
+        let unk_under_dbg = 0x5c00_007eu32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            dev_dbg_req,
+            src_client,
+            Kind::Device,
+            gpu_id,
+            0,
+        );
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            unk_under_dbg,
+            dev_dbg_req,
+            Kind::BinaryApi,
+            gpu_id,
+            0x9999,
+        );
+        assert_eq!(
+            node.share_object(
+                &src_caller,
+                &share_req(src_client, dev_dbg_req, 0, client::ACCESS_DUP_OBJECT, 1, 0),
+            ),
+            status::OK
+        );
+        assert_eq!(
+            node.share_object(
+                &src_caller,
+                &share_req(
+                    src_client,
+                    dev_dbg_req,
+                    0,
+                    client::ACCESS_DEBUG,
+                    6,
+                    client::SHARE_ACTION_COMPOSE | client::SHARE_ACTION_REQUIRE,
+                ),
+            ),
+            status::OK
+        );
+        assert!(node.may_dup_source_device(
+            &other_caller,
+            Some(other_client),
+            src_client,
+            unk_under_dbg,
             false
         ));
         // Freeing a policy-only mirrored device subtree removes descendant class entries

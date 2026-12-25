@@ -1373,13 +1373,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             .map(|e| e.policy)
     }
     /// Whether the active share list covering `(src_client, policy_handle)` contains a
-    /// GPU-scoped (`RS_SHARE_TYPE_SMC_PARTITION` or `RS_SHARE_TYPE_GPU`) `REQUIRE` policy.
-    pub(crate) fn active_list_has_gpu_require(&self, src_client: u32, policy_handle: u32) -> bool {
+    /// GPU-scoped (`RS_SHARE_TYPE_SMC_PARTITION` or `RS_SHARE_TYPE_GPU`) `REQUIRE` policy
+    /// matching `right`.
+    pub(crate) fn active_list_has_gpu_require(
+        &self,
+        src_client: u32,
+        policy_handle: u32,
+        right: u32,
+    ) -> bool {
         let policy_slot = self
             .resource_slot(src_client, policy_handle)
             .filter(|slot| self.resources[*slot].is_some());
         let is_gpu_require = |p: &SharePolicy| {
             p.action & client::SHARE_ACTION_REQUIRE != 0
+                && p.access_mask & right != 0
                 && matches!(
                     p.kind,
                     client::SHARE_TYPE_SMC_PARTITION | client::SHARE_TYPE_GPU
