@@ -2972,7 +2972,11 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
                 parent,
                 |c, h| node.classes.find(c, h).map(|e| e.parent),
             ) {
-                node.server.suspend_share_policy_subtree(client, object);
+                node.server.suspend_share_policy_subtree_with(
+                    client,
+                    object,
+                    |c, h| node.classes.find(c, h).map(|e| e.parent),
+                );
             }
             return Err(err);
         }
@@ -2980,8 +2984,14 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
     }
 }
 
+/// Returns whether `GpuClasses` already tracks `(client, object)` or has room for a new entry.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no `&mut Node` borrow is currently active.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn has_gsp_class_entry_room(client: u32, object: u32) -> bool {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock` with no active `&mut Node` borrow, so
+    // `RMAPI_NODE_PTR` (when non-null) points to a live `Node` valid for shared access.
     unsafe {
         let Some(node) = RMAPI_NODE_PTR.as_ref() else {
             return true;
@@ -3040,8 +3050,14 @@ pub(crate) unsafe fn on_gsp_object_free(client: u32, object: u32) {
     }
 }
 
+/// Reserves `count` share-suspension slots before forwarding an object free to GSP-RM.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no other `&Node`/`&mut Node` borrow is active.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn reserve_gsp_object_free_suspension(count: usize) -> bool {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock` exclusively with no active `Node` references, so
+    // `RMAPI_NODE_PTR` (when non-null) is valid for mutable access.
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
@@ -3051,8 +3067,15 @@ pub(crate) unsafe fn reserve_gsp_object_free_suspension(count: usize) -> bool {
     }
 }
 
+/// Updates class-table parent state and resets/clears share policy suspension after GSP-RM
+/// confirms allocation of `(client, object)` under `parent`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no other `&Node`/`&mut Node` borrow is active.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_gsp_object_alloc_confirmed(client: u32, parent: u32, object: u32) {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock` exclusively with no active `Node` references, so
+    // `RMAPI_NODE_PTR` (when non-null) is valid for mutable access.
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
@@ -3079,7 +3102,10 @@ pub(crate) unsafe fn on_gsp_object_free_pending(client: u32, object: u32) {
         if !ptr.is_null() {
             let node = &mut *ptr;
             node.gpu_nice.mark_object_free_pending(client, object);
-            node.server.suspend_share_policy_subtree(client, object);
+            node.server
+                .suspend_share_policy_subtree_with(client, object, |c, h| {
+                    node.classes.find(c, h).map(|e| e.parent)
+                });
         }
     }
 }

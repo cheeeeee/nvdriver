@@ -1893,6 +1893,16 @@ impl SharePolicy {
         }
         true
     }
+    /// Suspends this policy across an ambiguous free: returns `true` when the entry should be
+    /// removed, or retires a `REQUIRE` entry in place so it stays unsatisfiable rather than
+    /// widening access.
+    pub(crate) fn suspend(&mut self) -> bool {
+        if self.action & SHARE_ACTION_REQUIRE != 0 {
+            self.retired = self.access_mask;
+            return false;
+        }
+        true
+    }
     /// `rsShareListInsert` merging `other` into this equal policy: the rights add up. The retired rights the owner
     /// names again (the target is a live client by then) apply to that client; those it does not stay withheld from
     /// every caller.
@@ -1962,12 +1972,8 @@ impl ShareList {
     pub fn suspend_all(&mut self) {
         self.modified = true;
         for slot in &mut self.entries {
-            if let Some(p) = slot.as_mut() {
-                if p.action & SHARE_ACTION_REQUIRE != 0 {
-                    p.retired = p.access_mask;
-                } else {
-                    *slot = None;
-                }
+            if slot.as_mut().is_some_and(SharePolicy::suspend) {
+                *slot = None;
             }
         }
     }

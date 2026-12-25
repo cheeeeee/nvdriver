@@ -3851,6 +3851,59 @@ fn suspension_blocks_unmirrored_handles_and_subtree_free_clears_descendants() {
     assert!(!server.may_dup_from(&stranger, b, root, 0x200));
     server.reset_confirmed_share_policy(root, 0x100, 0x200);
     assert!(!server.may_dup_from(&stranger, b, root, 0x200));
+
+    // When a retained slot has confirmed reparenting from 0x100 to 0x101 and receives an
+    // explicit grant, an ambiguous free of 0x100 must NOT treat it as a descendant of 0x100
+    // or destroy that grant; an ambiguous free of 0x101 MUST suspend it.
+    let mut reparented_h = 0x301u32;
+    server
+        .import_resource(&owner, root, 0x100, &mut reparented_h, 0x2, 0x2, false)
+        .unwrap();
+    let mut new_parent_h = 0x101u32;
+    server
+        .import_resource(&owner, root, root, &mut new_parent_h, 0x80, 0xe0ac20, false)
+        .unwrap();
+    let confirmed_parent = |c: u32, h: u32| {
+        if c == root && h == reparented_h {
+            Some(new_parent_h)
+        } else if c == root && h == new_parent_h {
+            Some(root)
+        } else {
+            None
+        }
+    };
+    server.reset_confirmed_share_policy_with(root, new_parent_h, reparented_h, confirmed_parent);
+    assert_eq!(
+        server.share_resource(&owner, root, reparented_h, b, 3, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    assert!(server.may_dup_from_device_with_parent(
+        &stranger,
+        b,
+        root,
+        reparented_h,
+        false,
+        confirmed_parent
+    ));
+    assert!(server.reserve_share_suspended(2));
+    server.suspend_share_policy_subtree_with(root, 0x100, confirmed_parent);
+    assert!(server.may_dup_from_device_with_parent(
+        &stranger,
+        b,
+        root,
+        reparented_h,
+        false,
+        confirmed_parent
+    ));
+    server.suspend_share_policy_subtree_with(root, new_parent_h, confirmed_parent);
+    assert!(!server.may_dup_from_device_with_parent(
+        &stranger,
+        b,
+        root,
+        reparented_h,
+        false,
+        confirmed_parent
+    ));
 }
 
 #[test]

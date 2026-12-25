@@ -1676,6 +1676,27 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 .is_some_and(|entry| entry.overflow_suspended.contains(&handle))
     }
 
+    /// Resolves one parent hop for policy checks, following `parent_of` whenever a resource's
+    /// confirmed firmware parent has diverged from its `Server` parent link. Returns `Err(())`
+    /// when a diverged resource has no known confirmed parent (callers must fail closed).
+    fn effective_policy_parent(
+        &self,
+        client: u32,
+        handle: u32,
+        parent_of: &impl Fn(u32, u32) -> Option<u32>,
+    ) -> Result<Option<u32>, ()> {
+        let server_parent = self.resource_slot(client, handle).and_then(|slot| {
+            self.resources[slot]
+                .as_ref()
+                .map(|r| (r.parent, r.policy_parent_diverged))
+        });
+        match server_parent {
+            Some((_, true)) => parent_of(client, handle).map(Some).ok_or(()),
+            Some((p, false)) => Ok(Some(p)),
+            None => Ok(parent_of(client, handle)),
+        }
+    }
+
     pub fn is_share_chain_suspended_with(
         &self,
         client: u32,
@@ -1693,21 +1714,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             if self.is_share_suspended(client, cur) {
                 return true;
             }
-            let server_parent = self.resource_slot(client, cur).and_then(|slot| {
-                self.resources[slot]
-                    .as_ref()
-                    .map(|r| (r.parent, r.policy_parent_diverged))
-            });
-            let parent = match server_parent {
-                Some((_, true)) => match parent_of(client, cur) {
-                    Some(p) => Some(p),
-                    None => return true,
-                },
-                Some((p, false)) => Some(p),
-                None => parent_of(client, cur),
-            };
-            let Some(parent) = parent else {
-                return false;
+            let parent = match self.effective_policy_parent(client, cur, &parent_of) {
+                Ok(Some(p)) => p,
+                Ok(None) => return false,
+                Err(()) => return true,
             };
             if parent == cur {
                 return false;
@@ -1814,18 +1824,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         };
         if was_modified {
             for idx in 0..self.share_policies.len() {
-                let action_and_mask = self.share_policies[idx]
-                    .as_ref()
+                let remove = self.share_policies[idx]
+                    .as_mut()
                     .filter(|e| e.slot == slot)
-                    .map(|e| (e.policy.action, e.policy.access_mask));
-                if let Some((action, mask)) = action_and_mask {
-                    if action & client::SHARE_ACTION_REQUIRE != 0 {
-                        if let Some(entry) = self.share_policies[idx].as_mut() {
-                            entry.policy.retired = mask;
-                        }
-                    } else {
-                        self.share_policies.clear_slot(idx);
-                    }
+                    .is_some_and(|e| e.policy.suspend());
+                if remove {
+                    self.share_policies.clear_slot(idx);
                 }
             }
         } else {
@@ -1903,47 +1907,54 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// after an ambiguous GSP object free so stale grants and inherited `0xd04` policies
     /// cannot authorize sharing until confirmed free or reallocation.
     pub fn suspend_share_policy_subtree(&mut self, client: u32, handle: u32) {
+        self.suspend_share_policy_subtree_with(client, handle, |_, _| None);
+    }
+
+    /// Like [`Self::suspend_share_policy_subtree`], consulting `parent_of` whenever a
+    /// resource's confirmed firmware parent has diverged from its `Server` parent link (or
+    /// when walking through handles missing from `Server`).
+    pub fn suspend_share_policy_subtree_with(
+        &mut self,
+        client: u32,
+        handle: u32,
+        parent_of: impl Fn(u32, u32) -> Option<u32>,
+    ) {
         self.record_share_suspended(client, handle);
-        let Some(slot) = self.resource_slot(client, handle) else {
-            return;
-        };
-        let Some(child_count) = self.resources[slot].as_ref().map(|r| r.child_count) else {
-            return;
-        };
-        self.suspend_resource_policies(client, slot);
-        if child_count == 0 {
-            return;
+        if let Some(slot) = self.resource_slot(client, handle) {
+            self.suspend_resource_policies(client, slot);
         }
         for idx in 0..self.resources.len() {
-            let Some((r_client, r_handle, r_parent)) = self.resources[idx]
-                .as_ref()
-                .map(|r| (r.client, r.handle, r.parent))
+            let Some((r_client, r_handle)) =
+                self.resources[idx].as_ref().map(|r| (r.client, r.handle))
             else {
                 continue;
             };
             if r_client != client || r_handle == handle {
                 continue;
             }
-            let mut cur = r_parent;
+            let mut cur = r_handle;
             let mut is_descendant = false;
-            for _ in 0..MAX_RESOURCE_DEPTH {
-                if cur == handle {
+            for step in 0..=MAX_RESOURCE_DEPTH {
+                let parent = match self.effective_policy_parent(client, cur, &parent_of) {
+                    Ok(Some(p)) => p,
+                    Ok(None) => break,
+                    Err(()) => {
+                        is_descendant = true;
+                        break;
+                    }
+                };
+                if parent == handle {
                     is_descendant = true;
                     break;
                 }
-                if cur == 0 || cur == client {
+                if parent == 0 || parent == client || parent == cur {
                     break;
                 }
-                let Some(pslot) = self.resource_slot(client, cur) else {
-                    break;
-                };
-                let Some(next) = self.resources[pslot].as_ref().map(|p| p.parent) else {
-                    break;
-                };
-                if next == cur {
+                if step == MAX_RESOURCE_DEPTH {
+                    is_descendant = true;
                     break;
                 }
-                cur = next;
+                cur = parent;
             }
             if is_descendant {
                 self.suspend_resource_policies(client, idx);

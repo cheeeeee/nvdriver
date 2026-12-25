@@ -4004,6 +4004,8 @@ pub fn forward_escape(
                 let mut suspend_count = 1usize;
                 ws.legacy_objects
                     .for_each_subtree(client, object, |_, _| suspend_count += 1);
+                // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                // `&Node`/`&mut Node` borrow inside this path.
                 if !unsafe { crate::rmapi_node::reserve_gsp_object_free_suspension(suspend_count) }
                 {
                     let st = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;
@@ -4048,6 +4050,8 @@ pub fn forward_escape(
                                     crate::rmapi_node::on_gsp_object_free_pending(client, obj)
                                 };
                             });
+                        // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                        // `&Node`/`&mut Node` borrow inside this path.
                         unsafe { crate::rmapi_node::on_gsp_object_free_pending(client, object) };
                     }
                 }
@@ -4317,6 +4321,8 @@ pub fn forward_escape(
             } else {
                 #[cfg(not(nv_rs_edu_guest))]
                 if !ws.legacy_objects.has_slot_for(client, object)
+                    // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                    // `&mut Node` borrow.
                     || !unsafe { crate::rmapi_node::has_gsp_class_entry_room(client, object) }
                 {
                     let st = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;
@@ -4412,6 +4418,8 @@ pub fn forward_escape(
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 if st == NvStatus::OK {
+                    // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                    // `&Node`/`&mut Node` borrow inside this path.
                     unsafe {
                         crate::rmapi_node::on_gsp_object_alloc_confirmed(client, parent, object)
                     };
@@ -4532,6 +4540,8 @@ pub fn forward_escape(
             if !ws
                 .legacy_objects
                 .has_slot_for(payload.client, payload.object)
+                // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                // `&mut Node` borrow.
                 || !unsafe {
                     crate::rmapi_node::has_gsp_class_entry_room(payload.client, payload.object)
                 }
@@ -4554,6 +4564,8 @@ pub fn forward_escape(
                 .unwrap_or_else(|e| e);
             #[cfg(not(nv_rs_edu_guest))]
             if st == NvStatus::OK {
+                // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                // `&Node`/`&mut Node` borrow inside this path.
                 unsafe {
                     crate::rmapi_node::on_gsp_object_alloc_confirmed(
                         payload.client,
