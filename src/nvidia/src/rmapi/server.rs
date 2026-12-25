@@ -175,8 +175,9 @@ pub trait Objects {
         params: &mut [u8],
     ) -> NvStatus;
     /// Removes a freed policy-only mirror's `GpuClasses` entry without invoking host
-    /// destructors, skipping entries whose class-table parent or class no longer matches `object`.
-    fn drop_policy_mirror_class(&mut self, _object: &ObjectRef) {}
+    /// destructors, skipping entries whose class-table parent, class, or entry identity no
+    /// longer matches `object` and `class_entry_id`.
+    fn drop_policy_mirror_class(&mut self, _object: &ObjectRef, _class_entry_id: u64) {}
     /// Whether `candidate` has registered itself as a dependant of `object`
     /// (`refAddDependant`). Queried during `clientUpdatePendingFreeList` to enumerate
     /// live dependants in `(internal_class, handle)` order. This is a read-only
@@ -387,6 +388,9 @@ struct Resource {
     /// Sticky marker set on policy-only mirrors so promoting them for host-side controls
     /// never makes a firmware-only object eligible for native `dup_object` or FD export.
     firmware_only_mirror: bool,
+    /// `GpuClasses::entry_ids` identity captured when a policy-only mirror was imported,
+    /// preventing same-class/same-parent handle reuse from inheriting or dropping a replacement.
+    class_entry_id: u64,
     /// Number of live direct child resources (`parent == self.handle`), used to skip
     /// scanning the resource slab in `update_pending` for leaf objects.
     child_count: u32,
@@ -413,6 +417,7 @@ impl Resource {
             share_modified: false,
             policy_only: false,
             firmware_only_mirror: false,
+            class_entry_id: 0,
             child_count: 0,
         }
     }
@@ -1712,6 +1717,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             share_modified: false,
             policy_only: false,
             firmware_only_mirror: false,
+            class_entry_id: 0,
             child_count: 0,
         };
         self.insert_resource_at(slot, dup, promote_ancestors);
@@ -2048,6 +2054,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             high_priority,
             false,
             true,
+            0,
         )
     }
 
@@ -2062,6 +2069,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         dst_handle: &mut u32,
         class: u32,
         internal_class: u32,
+        class_entry_id: u64,
     ) -> Result<ObjectRef, NvStatus> {
         self.import_resource_with_policy_mode(
             caller,
@@ -2073,6 +2081,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             false,
             true,
             false,
+            class_entry_id,
         )
     }
 
@@ -2100,6 +2109,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             high_priority,
             false,
             false,
+            0,
         )
     }
 
@@ -2115,6 +2125,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         high_priority: bool,
         policy_only: bool,
         promote_ancestors: bool,
+        class_entry_id: u64,
     ) -> Result<ObjectRef, NvStatus> {
         let Some(dst_client_slot) = self.client_slot(dst_client) else {
             return Err(status::INVALID_CLIENT);
@@ -2155,6 +2166,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         );
         dup.policy_only = policy_only;
         dup.firmware_only_mirror = policy_only;
+        dup.class_entry_id = if policy_only { class_entry_id } else { 0 };
         self.insert_resource_at(slot, dup, promote_ancestors && !policy_only);
         Ok(dup.object())
     }
@@ -2182,6 +2194,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
 
     /// Returns `true` when `(client, handle)` is a policy-only mirror in `Server`.
+    #[cfg(test)]
     #[inline(never)]
     pub(crate) fn is_policy_mirror(&self, client: u32, handle: u32) -> bool {
         self.resource_slot(client, handle)
@@ -2198,20 +2211,44 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             .is_some_and(|res| res.firmware_only_mirror)
     }
 
-    /// Removes a leaf policy-only mirror `(client, handle)` without invoking destructors.
-    /// Returns `false` if absent, host-owned, or still has children.
-    pub(crate) fn remove_policy_mirror_leaf(&mut self, client: u32, handle: u32) -> bool {
+    /// Returns the captured `GpuClasses::entry_ids` value for a policy mirror (`0` otherwise).
+    #[inline(never)]
+    pub(crate) fn resource_class_entry_id(&self, client: u32, handle: u32) -> u64 {
+        self.resource_slot(client, handle)
+            .and_then(|slot| self.resources[slot])
+            .map_or(0, |res| res.class_entry_id)
+    }
+
+    fn remove_mirror_leaf_if(
+        &mut self,
+        client: u32,
+        handle: u32,
+        pred: impl FnOnce(&Resource) -> bool,
+    ) -> bool {
         let Some(slot) = self.resource_slot(client, handle) else {
             return false;
         };
         let Some(res) = self.resources[slot] else {
             return false;
         };
-        if !res.policy_only || res.child_count != 0 {
+        if !pred(&res) || res.child_count != 0 {
             return false;
         }
         let _ = self.remove_resource_at(slot);
         true
+    }
+
+    /// Removes a leaf policy-only mirror `(client, handle)` without invoking destructors.
+    /// Returns `false` if absent, host-owned, or still has children.
+    pub(crate) fn remove_policy_mirror_leaf(&mut self, client: u32, handle: u32) -> bool {
+        self.remove_mirror_leaf_if(client, handle, |res| res.policy_only)
+    }
+
+    /// Removes a leaf firmware-only mirror `(client, handle)` (whether still policy-only or
+    /// promoted for host-side controls) without invoking destructors.
+    /// Returns `false` if absent, native, or still has children.
+    pub(crate) fn remove_firmware_only_mirror_leaf(&mut self, client: u32, handle: u32) -> bool {
+        self.remove_mirror_leaf_if(client, handle, |res| res.firmware_only_mirror)
     }
 
     /// Returns `true` when inserting a child under `(client, parent)` keeps the child's
@@ -3216,7 +3253,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
 
     fn finalize_removed_resource<O: Objects>(resource: &Resource, objects: &mut O) {
         if resource.policy_only {
-            objects.drop_policy_mirror_class(&resource.object());
+            objects.drop_policy_mirror_class(&resource.object(), resource.class_entry_id);
         } else {
             objects.destruct(&resource.object());
         }
@@ -3963,6 +4000,7 @@ mod dependant_order_tests {
                 share_modified: false,
                 policy_only: false,
                 firmware_only_mirror: false,
+                class_entry_id: 0,
                 child_count: 0,
             };
             if i % 17 == 0 {

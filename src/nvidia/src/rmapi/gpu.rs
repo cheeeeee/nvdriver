@@ -9908,6 +9908,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let slot = self.entry_slot(client, handle)?;
         self.entries[slot]
     }
+    pub fn find_with_id(&self, client: u32, handle: u32) -> Option<(Entry, u64)> {
+        let slot = self.entry_slot(client, handle)?;
+        Some((self.entries[slot]?, self.entry_ids.get(slot)))
+    }
     fn find_device(&self, client: u32, handle: u32) -> Option<Entry> {
         if handle == 0 {
             return None;
@@ -15479,16 +15483,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .is_some()
     }
 
-    fn drop_policy_mirror_class(&mut self, object: &ObjectRef) {
+    fn drop_policy_mirror_class(&mut self, object: &ObjectRef, class_entry_id: u64) {
         let matches_mirror = self
             .classes
-            .find(object.client, object.handle)
-            .is_some_and(|e| {
+            .find_with_id(object.client, object.handle)
+            .is_some_and(|(e, entry_id)| {
                 crate::rmapi::node::ControlNode::<0, 0>::class_entry_matches_object(
                     &e,
+                    entry_id,
                     object.client,
                     object.parent,
                     object.class,
+                    class_entry_id,
                 ) && !matches!(e.kind, Kind::ContextDma | Kind::SemaphoreSurface)
                     && (object.class != 0 || e.kind == Kind::BinaryApi)
             });
