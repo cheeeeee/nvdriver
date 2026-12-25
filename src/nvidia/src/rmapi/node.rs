@@ -1672,7 +1672,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let type_action = word(top, 16);
         let share_type = (type_action & 0xffff) as u16;
         let action = ((type_action >> 16) & 0xff) as u16;
-        self.server.share_resource(
+        self.server.share_resource_with(
             caller,
             client,
             handle,
@@ -1680,6 +1680,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             share_type,
             action,
             access_mask,
+            |c, h| self.classes.find(c, h).map(|e| e.parent),
         )
     }
 

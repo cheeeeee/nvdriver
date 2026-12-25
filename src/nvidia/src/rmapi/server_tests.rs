@@ -4560,4 +4560,66 @@ fn destroy_listed_precomputes_confirmed_subtree_and_preserves_outside_class_link
     assert!(server.resource_meta(root, mv9).is_none());
     assert!(tree.destroyed.contains(&mv9));
     assert!(server.resource_meta(root, old_p9).is_some());
+
+    // Case 10: `h10` retains native parent `p10` while its confirmed parent moved to mirrored
+    // `q10`, and `c10` is a child of `h10`. Freeing `q10` before `p10` must include `h10` and
+    // `c10` via effective parentage and destroy each exactly once.
+    let (mut p10, mut q10, mut h10, mut c10) = (0x116u32, 0x117u32, 0x316u32, 0x416u32);
+    for (h, p, cls) in [
+        (&mut p10, root, 0x80u32),
+        (&mut q10, root, 0x80),
+        (&mut h10, 0x116, 0x2),
+        (&mut c10, 0x316, 0x2),
+    ] {
+        let ic = if cls == 0x80 { 0xe0ac20 } else { cls };
+        server
+            .import_resource(&owner, root, p, h, cls, ic, false)
+            .unwrap();
+    }
+    tree.parents
+        .extend([(root, p10, root), (root, q10, root), (root, h10, q10)]);
+    server.reset_confirmed_share_policy_with(root, q10, h10, |c, h| tree.class_parent(c, h));
+    assert_eq!(server.object(root, h10).unwrap().parent, p10);
+    tree.destroyed.clear();
+    assert!(server.free_object(root, q10, &mut tree));
+    assert!(server.resource_meta(root, q10).is_none());
+    assert!(server.resource_meta(root, h10).is_none());
+    assert!(server.resource_meta(root, c10).is_none());
+    assert_eq!(tree.destroyed.iter().filter(|&&h| h == h10).count(), 1);
+    assert_eq!(tree.destroyed.iter().filter(|&&h| h == c10).count(), 1);
+    assert!(server.resource_meta(root, p10).is_some());
+    assert!(server.free_object(root, p10, &mut tree));
+    assert_eq!(tree.destroyed.iter().filter(|&&h| h == h10).count(), 1);
+
+    // Case 11: A plain grant issued on a confirmed-replaced resource while an ancestor is
+    // suspended preserves `pending_policy_reset`, so unsuspension still strips that grant.
+    let (mut anc11, mut leaf11) = (0x118u32, 0x218u32);
+    server
+        .import_resource(&owner, root, root, &mut anc11, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, anc11, &mut leaf11, 0x2, 0x2, false)
+        .unwrap();
+    tree.parents
+        .extend([(root, anc11, root), (root, leaf11, anc11)]);
+    assert_eq!(
+        server.share_resource(&owner, root, leaf11, 0, 1, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree_with(root, anc11, |c, h| tree.class_parent(c, h));
+    server.reset_confirmed_share_policy_with(root, anc11, leaf11, |c, h| tree.class_parent(c, h));
+    assert_eq!(
+        server.share_resource_with(&owner, root, leaf11, 0, 1, 0, ACCESS_DUP_OBJECT, |c, h| {
+            tree.class_parent(c, h)
+        }),
+        status::OK
+    );
+    assert!(!server
+        .may_dup_from_device_with_parent(&_stranger, 0, root, leaf11, false, |c, h| tree
+            .class_parent(c, h)));
+    server.clear_share_suspended_with(root, anc11, |c, h| tree.class_parent(c, h));
+    assert!(!server
+        .may_dup_from_device_with_parent(&_stranger, 0, root, leaf11, false, |c, h| tree
+            .class_parent(c, h)));
 }
