@@ -15623,8 +15623,8 @@ static int kms_bar1_op(u32 gpu_id, u32 op, bool has_deadline, unsigned long dead
 	case 1U: /* NV_RS_BAR1_OP_COMMIT_PM_SUSPEND: commit dyn permanent + suspend static */
 		return kms_commit_bar1_suspend(gpu_id, has_deadline, dl);
 	case 2U: /* NV_RS_BAR1_OP_RESTORE_SUSPEND: clear PM quiesce + reopen if unquiesced */
-		kms_restore_bar1(gpu_id, false);
-		return 0;
+		return kms_restore_bar1_until(gpu_id, false, has_deadline, deadline,
+					      0, false, NULL) ? 0 : -EBUSY;
 	case 3U: /* NV_RS_BAR1_OP_REVOKE_LOST: permanent revoke on lost GPU */
 		return kms_revoke_bar1_deadline(gpu_id, true, true, false,
 						has_deadline, dl);
