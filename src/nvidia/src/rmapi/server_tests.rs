@@ -3909,7 +3909,27 @@ fn suspension_blocks_unmirrored_handles_and_subtree_free_clears_descendants() {
     assert!(server.reserve_share_suspended(1));
     server.suspend_share_policy_subtree_with(root, reparented_h, confirmed_parent);
     assert!(server.is_share_suspended(root, reparented_h));
-    assert!(server.free_object(root, 0x100, &mut objects));
+    struct ConfirmedTree<F>(F);
+    impl<F: Fn(u32, u32) -> Option<u32>> Objects for ConfirmedTree<F> {
+        fn construct(
+            &mut self,
+            _: &ObjectRef,
+            _: &'static ResourceDescriptor,
+            _: &mut [u8],
+            _: &Scope,
+        ) -> NvStatus {
+            status::OK
+        }
+        fn destruct(&mut self, _: &ObjectRef) {}
+        fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn class_parent(&self, client: u32, handle: u32) -> Option<u32> {
+            (self.0)(client, handle)
+        }
+    }
+    let mut confirmed_objects = ConfirmedTree(confirmed_parent);
+    assert!(server.free_object(root, 0x100, &mut confirmed_objects));
     assert!(server.is_share_suspended(root, reparented_h));
     assert!(!server.may_dup_from_device_with_parent(
         &stranger,
@@ -4904,6 +4924,129 @@ fn destroy_listed_precomputes_confirmed_subtree_and_preserves_outside_class_link
     assert!(!server
         .may_dup_from_device_with_parent(&_stranger, 0, root, res17b, false, |c, h| tree
             .class_parent(c, h)));
+
+    // Case 19: Explicit REVOKE during suspension followed by a second ambiguous free before
+    // confirmed same-parent reuse must preserve `explicit_share_policy` so client-wide grants
+    // are not re-enabled after reuse.
+    let mut res19 = 0x551u32;
+    server
+        .import_resource(&owner, root, root, &mut res19, 0x2, 0x2, false)
+        .unwrap();
+    tree.parents.push((root, res19, root));
+    assert_eq!(
+        server.share_resource(&owner, root, root, 0, 1, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    assert!(server.reserve_share_suspended(2));
+    server.suspend_share_policy_subtree_with(root, res19, |c, h| tree.class_parent(c, h));
+    assert_eq!(
+        server.share_resource_with(
+            &owner,
+            root,
+            res19,
+            0,
+            1,
+            u16::from(crate::rmapi::client::SHARE_ACTION_REVOKE),
+            ACCESS_DUP_OBJECT,
+            |c, h| tree.class_parent(c, h),
+        ),
+        status::OK
+    );
+    server.suspend_share_policy_subtree_with(root, res19, |c, h| tree.class_parent(c, h));
+    server.clear_share_suspended_with(root, res19, |c, h| tree.class_parent(c, h));
+    server.reset_confirmed_share_policy_with(root, root, res19, |c, h| tree.class_parent(c, h));
+    assert!(!server
+        .may_dup_from_device_with_parent(&_stranger, 0, root, res19, false, |c, h| tree
+            .class_parent(c, h)));
+
+    // Case 20: Unmodified child confirmed under an already-suspended parent must record
+    // `pending_policy_reset` so an explicit grant issued during suspension is stripped when
+    // the parent unsuspends.
+    let (mut anc20, mut ch20) = (0x561u32, 0x562u32);
+    server
+        .import_resource(&owner, root, root, &mut anc20, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, anc20, &mut ch20, 0x2, 0x2, false)
+        .unwrap();
+    tree.parents
+        .extend([(root, anc20, root), (root, ch20, anc20)]);
+    server.suspend_share_policy_subtree_with(root, anc20, |c, h| tree.class_parent(c, h));
+    server.reset_confirmed_share_policy_with(root, anc20, ch20, |c, h| tree.class_parent(c, h));
+    assert_eq!(
+        server.share_resource_with(&owner, root, ch20, 0, 1, 0, ACCESS_DUP_OBJECT, |c, h| {
+            tree.class_parent(c, h)
+        }),
+        status::OK
+    );
+    server.clear_share_suspended_with(root, anc20, |c, h| tree.class_parent(c, h));
+    assert!(
+        !server.may_dup_from_device_with_parent(&_stranger, 0, root, ch20, false, |c, h| tree
+            .class_parent(c, h))
+    );
+
+    // Case 21: (a) An unmirrored intermediate parent missing from both Server and GpuClasses
+    // must fail closed in `is_share_chain_suspended_with`. (b) Ambiguously freeing an unrelated
+    // handle with `parent_of = None` must not suspend or wipe grants on a diverged resource.
+    let (child_under_missing, missing_mid) = (0x570u32, 0x571u32);
+    tree.parents.push((root, child_under_missing, missing_mid));
+    assert!(
+        server.is_share_chain_suspended_with(root, child_under_missing, |c, h| {
+            tree.class_parent(c, h)
+        })
+    );
+    let (mut old21, mut new21, mut un21, mut div21) = (0x572u32, 0x573u32, 0x574u32, 0x575u32);
+    for (h, p, cls) in [
+        (&mut old21, root, 0x80u32),
+        (&mut new21, root, 0x80),
+        (&mut un21, root, 0x80),
+        (&mut div21, 0x572, 0x2),
+    ] {
+        let ic = if cls == 0x80 { 0xe0ac20 } else { cls };
+        server
+            .import_resource(&owner, root, p, h, cls, ic, false)
+            .unwrap();
+    }
+    assert!(server.reserve_share_suspended(1));
+    let div21_parent = |c: u32, h: u32| (c == root && h == div21).then_some(new21);
+    server.reset_confirmed_share_policy_with(root, new21, div21, div21_parent);
+    assert_eq!(
+        server.share_resource_with(
+            &owner,
+            root,
+            div21,
+            0,
+            1,
+            0,
+            ACCESS_DUP_OBJECT,
+            div21_parent
+        ),
+        status::OK
+    );
+    assert!(server.may_dup_from_device_with_parent(
+        &_stranger,
+        0,
+        root,
+        div21,
+        false,
+        div21_parent
+    ));
+    // Unrelated ambiguous free with `parent_of = None` must not mutate `div21`.
+    server.suspend_share_policy_subtree_with(root, un21, |_, _| None);
+    assert!(server.may_dup_from_device_with_parent(
+        &_stranger,
+        0,
+        root,
+        div21,
+        false,
+        div21_parent
+    ));
+    // Case 22: Freeing native parent `old21` when diverged `div21` has no class row destroys
+    // `div21` instead of orphaning it with `parent = 0`.
+    tree.destroyed.clear();
+    assert!(server.free_object(root, old21, &mut tree));
+    assert!(server.resource_meta(root, div21).is_none());
+    assert_eq!(tree.destroyed.iter().filter(|&&h| h == div21).count(), 1);
 
     // Case 18: Whole-client teardown with reversed native `root -> a18 -> b18` and confirmed
     // `root -> b18 -> a18` ancestry (with `a18 < b18` and equal `internal_class`). Teardown

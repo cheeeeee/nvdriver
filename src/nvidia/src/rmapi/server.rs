@@ -1711,20 +1711,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
 
     /// Resolves one parent hop for policy checks, following `parent_of` whenever a resource's
-    /// confirmed firmware parent has diverged from its `Server` parent link. Returns `Err(())`
-    /// when a diverged resource has no known confirmed parent (callers must fail closed).
+    /// confirmed firmware parent has diverged from its `Server` parent link or the handle is not
+    /// in `Server`. Returns `Err(())` when no parent is known (callers must fail closed).
     fn effective_policy_parent(
         &self,
         client: u32,
         handle: u32,
         parent_of: &impl Fn(u32, u32) -> Option<u32>,
-    ) -> Result<Option<u32>, ()> {
+    ) -> Result<u32, ()> {
         match self
             .resource_slot(client, handle)
             .and_then(|slot| self.resources[slot].as_ref())
         {
-            Some(res) => Self::effective_resource_parent(res, parent_of).map(Some),
-            None => Ok(parent_of(client, handle)),
+            Some(res) => Self::effective_resource_parent(res, parent_of),
+            None => parent_of(client, handle).ok_or(()),
         }
     }
 
@@ -1738,17 +1738,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return true;
         }
         let mut cur = handle;
-        for _ in 0..=MAX_RESOURCE_DEPTH {
+        for step in 0..=MAX_RESOURCE_DEPTH {
             if cur == 0 || cur == client {
                 return false;
             }
             if self.is_share_suspended(client, cur) {
                 return true;
             }
-            let parent = match self.effective_policy_parent(client, cur, &parent_of) {
-                Ok(Some(p)) => p,
-                Ok(None) => return false,
-                Err(()) => return true,
+            let Ok(parent) = self.effective_policy_parent(client, cur, &parent_of) else {
+                // At step 0, a plain unmirrored handle queried without `parent_of` (e.g.
+                // `may_dup_from`) terminates once its own suspension record is checked; any
+                // missing diverged resource parent or missing intermediate parent fails closed.
+                let is_plain_unmirrored_leaf = step == 0
+                    && self
+                        .resource_slot(client, cur)
+                        .and_then(|s| self.resources[s].as_ref())
+                        .is_none();
+                return !is_plain_unmirrored_leaf;
             };
             if parent == cur {
                 return false;
@@ -1844,7 +1850,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// When the resource was still inheriting (`!share_modified`), copies `REQUIRE` entries
     /// from its active list first; falls back to client-wide overflow suspension on OOM.
     #[inline(never)]
-    fn suspend_resource_policies(&mut self, client: u32, slot: usize) {
+    fn suspend_resource_policies(&mut self, client: u32, slot: usize, preserve_explicit: bool) {
         let Some(was_modified) = self.resources[slot].as_ref().map(|r| r.share_modified) else {
             return;
         };
@@ -1921,7 +1927,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if let Some(res) = self.resources[slot].as_mut() {
             res.share_modified = true;
             res.pending_policy_reset = false;
-            res.explicit_share_policy = false;
+            // Preserve `explicit_share_policy` across repeated ambiguous frees while already
+            // suspended so an explicit REQUIRE/REVOKE issued during suspension isn't forgotten
+            // before confirmed reuse.
+            if !preserve_explicit {
+                res.explicit_share_policy = false;
+            }
         }
     }
 
@@ -1941,9 +1952,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         handle: u32,
         parent_of: impl Fn(u32, u32) -> Option<u32>,
     ) {
+        let was_suspended = self.is_share_suspended(client, handle);
         self.record_share_suspended(client, handle);
         if let Some(slot) = self.resource_slot(client, handle) {
-            self.suspend_resource_policies(client, slot);
+            self.suspend_resource_policies(client, slot, was_suspended);
         }
         for idx in 0..self.resources.len() {
             let Some((r_client, r_handle)) =
@@ -1956,14 +1968,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             let mut cur = r_handle;
             let mut is_descendant = false;
-            for step in 0..=MAX_RESOURCE_DEPTH {
-                let parent = match self.effective_policy_parent(client, cur, &parent_of) {
-                    Ok(Some(p)) => p,
-                    Ok(None) => break,
-                    Err(()) => {
-                        is_descendant = true;
-                        break;
-                    }
+            for _ in 0..=MAX_RESOURCE_DEPTH {
+                // Unknown or over-deep chains already fail closed in
+                // `is_share_chain_suspended_with`; don't destructively mutate unrelated
+                // resources whose ancestry cannot be linked to `handle`.
+                let Ok(parent) = self.effective_policy_parent(client, cur, &parent_of) else {
+                    break;
                 };
                 if parent == handle {
                     is_descendant = true;
@@ -1972,14 +1982,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 if parent == 0 || parent == client || parent == cur {
                     break;
                 }
-                if step == MAX_RESOURCE_DEPTH {
-                    is_descendant = true;
-                    break;
-                }
                 cur = parent;
             }
             if is_descendant {
-                self.suspend_resource_policies(client, idx);
+                let child_was_suspended =
+                    was_suspended || self.is_share_suspended(client, r_handle);
+                self.suspend_resource_policies(client, idx, child_was_suspended);
             }
         }
     }
@@ -1991,14 +1999,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
 
     fn suspend_client_share_policies_inner(&mut self, client: u32, root_free: bool) {
+        let was_client_suspended = self.is_client_share_suspended(client);
         // Suspend resources before retiring client ShareList grants so unmodified resources
         // still copy any inherited REQUIRE restrictions as retired entries.
         for idx in 0..self.resources.len() {
-            if self.resources[idx]
+            if let Some(r_handle) = self.resources[idx]
                 .as_ref()
-                .is_some_and(|r| r.client == client)
+                .filter(|r| r.client == client)
+                .map(|r| r.handle)
             {
-                self.suspend_resource_policies(client, idx);
+                let preserve = was_client_suspended || self.is_share_suspended(client, r_handle);
+                self.suspend_resource_policies(client, idx, preserve);
             }
         }
         if let Some(slot) = self.client_slot(client) {
@@ -2079,7 +2090,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         if !share_modified {
             if let Some(res) = self.resources[slot].as_mut() {
-                res.pending_policy_reset = false;
+                res.pending_policy_reset = defer_full_reset;
             }
             return;
         }
@@ -3672,9 +3683,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let (client, target_handle) = (res.client, tgt.handle);
         let mut cur = res.handle;
         for _ in 0..=MAX_RESOURCE_DEPTH {
-            let parent = match self.effective_policy_parent(client, cur, parent_of) {
-                Ok(Some(p)) => p,
-                Ok(None) | Err(()) => return false,
+            let Ok(parent) = self.effective_policy_parent(client, cur, parent_of) else {
+                // No confirmed parent exists outside `target`; follow native teardown membership
+                // so a diverged resource missing its class row is destroyed instead of orphaned.
+                return self.is_freed(slot, target);
             };
             if parent == target_handle {
                 return true;
