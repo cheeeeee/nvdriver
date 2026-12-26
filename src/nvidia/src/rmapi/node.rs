@@ -14465,14 +14465,27 @@ mod version_negotiation_tests {
             node.ensure_server_device_mode(&src_caller, src_client, dev, false),
             Ok(true)
         );
-        let mut child = 0x0002_0690u32;
+        let mut child1 = 0x0002_0690u32;
         node.server
-            .import_resource(&src_caller, src_client, dev, &mut child, 0x2, 0x2, false)
+            .import_resource(&src_caller, src_client, dev, &mut child1, 0x2, 0x2, false)
             .unwrap();
         insert_test_class_entry(
             &mut node,
             src_client,
-            child,
+            child1,
+            dev,
+            Kind::BinaryApi,
+            gpu_id,
+            0x2,
+        );
+        let mut child2 = 0x0002_0691u32;
+        node.server
+            .import_resource(&src_caller, src_client, dev, &mut child2, 0x2, 0x2, false)
+            .unwrap();
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            child2,
             dev,
             Kind::BinaryApi,
             gpu_id,
@@ -14484,30 +14497,72 @@ mod version_negotiation_tests {
             &dst_caller,
             Some(dst_client),
             src_client,
-            child,
+            child1,
             false
         ));
-        let compose_grant = share_req(
+        assert!(!node.may_dup_source_device(
+            &dst_caller,
+            Some(dst_client),
             src_client,
-            child,
+            child2,
+            false
+        ));
+        let compose_grant1 = share_req(
+            src_client,
+            child1,
             0,
             client::ACCESS_DUP_OBJECT,
             1, // SHARE_TYPE_ALL
             client::SHARE_ACTION_COMPOSE,
         );
-        assert_eq!(node.share_object(&src_caller, &compose_grant), status::OK);
+        assert_eq!(node.share_object(&src_caller, &compose_grant1), status::OK);
         assert!(node.may_dup_source_device(
             &dst_caller,
             Some(dst_client),
             src_client,
-            child,
+            child1,
             false
         ));
         assert!(!node.may_dup_source_device(
             &other_caller,
             Some(other_client),
             src_client,
-            child,
+            child1,
+            false
+        ));
+
+        // Tighten client-wide REQUIRE after retirement; child2 has not yet materialized a
+        // local list, so its first COMPOSE must inherit the updated live REQUIRE rules.
+        let cli_req_tight = share_req(
+            src_client,
+            src_client,
+            other_client,
+            client::ACCESS_DUP_OBJECT,
+            client::SHARE_TYPE_CLIENT,
+            client::SHARE_ACTION_COMPOSE | client::SHARE_ACTION_REQUIRE,
+        );
+        assert_eq!(node.share_object(&src_caller, &cli_req_tight), status::OK);
+        let compose_grant2 = share_req(
+            src_client,
+            child2,
+            0,
+            client::ACCESS_DUP_OBJECT,
+            1, // SHARE_TYPE_ALL
+            client::SHARE_ACTION_COMPOSE,
+        );
+        assert_eq!(node.share_object(&src_caller, &compose_grant2), status::OK);
+        assert!(!node.may_dup_source_device(
+            &dst_caller,
+            Some(dst_client),
+            src_client,
+            child2,
+            false
+        ));
+        assert!(!node.may_dup_source_device(
+            &other_caller,
+            Some(other_client),
+            src_client,
+            child2,
             false
         ));
     }

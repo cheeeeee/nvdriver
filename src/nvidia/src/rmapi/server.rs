@@ -396,9 +396,6 @@ struct Resource {
     /// Set when a non-leaf firmware-only mirror is kept purely as a structural parent link
     /// after its GPU session stopped, disabling host share authority from that ended session.
     mirror_session_retired: bool,
-    /// Set when retiring a mirror could not copy inherited `REQUIRE` policies into its local
-    /// list, so later `COMPOSE` edits fail closed instead of dropping those restrictions.
-    mirror_policy_incomplete: bool,
     /// `GpuClasses::entry_ids` identity captured when a policy-only mirror was imported,
     /// preventing same-class/same-parent handle reuse from inheriting or dropping a replacement.
     class_entry_id: u64,
@@ -432,7 +429,6 @@ impl Resource {
             policy_only: false,
             firmware_only_mirror: false,
             mirror_session_retired: false,
-            mirror_policy_incomplete: false,
             class_entry_id: 0,
             mirror_gpu_id: 0,
             child_count: 0,
@@ -1368,15 +1364,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// not hold, which only its client's list covers): the first resource up the parent chain whose list was
     /// modified, else the client object.
     fn active_share_list(&self, slot: Option<usize>) -> ActiveShareList {
+        self.active_share_list_with_retired(slot).0
+    }
+    /// Like [`Self::active_share_list`], also returning `true` when any retired firmware-only
+    /// mirror lies on or above `slot` before the active share list is reached so inherited
+    /// grants from that ended session are suppressed while live `REQUIRE` policies stay visible.
+    fn active_share_list_with_retired(&self, slot: Option<usize>) -> (ActiveShareList, bool) {
         let mut cur = slot;
+        let mut grants_retired = false;
         // a parent chain is shorter than the table; the bound only keeps a corrupt one from looping
         let mut steps = 0;
         while let Some(s) = cur {
             let Some(r) = self.resources[s].as_ref() else {
                 break;
             };
+            grants_retired |= r.mirror_session_retired;
             if r.share_modified {
-                return ActiveShareList::Resource(s);
+                return (ActiveShareList::Resource(s), grants_retired);
             }
             if r.parent == 0 || r.parent == r.client || steps >= self.resources.len() {
                 break;
@@ -1384,7 +1388,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             steps += 1;
             cur = self.resource_slot(r.client, r.parent);
         }
-        ActiveShareList::Client
+        (ActiveShareList::Client, grants_retired)
     }
     /// The policies of the share list of the resource in `slot`.
     fn resource_share_policies(&self, slot: usize) -> impl Iterator<Item = SharePolicy> + '_ {
@@ -1435,7 +1439,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         slot: Option<usize>,
         matches: impl Fn(&SharePolicy) -> bool,
     ) -> u32 {
-        match self.active_share_list(slot) {
+        let (list, grants_retired) = self.active_share_list_with_retired(slot);
+        if grants_retired {
+            return 0;
+        }
+        match list {
             ActiveShareList::Resource(s) => {
                 client::shared_rights(self.resource_share_policies(s), matches)
             }
@@ -1732,7 +1740,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             policy_only: false,
             firmware_only_mirror: false,
             mirror_session_retired: false,
-            mirror_policy_incomplete: false,
             class_entry_id: 0,
             mirror_gpu_id: 0,
             child_count: 0,
@@ -1904,22 +1911,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         // once modified, or the active list its first change copies
         let base = compose.then(|| {
             if modified {
-                ActiveShareList::Resource(slot)
+                (ActiveShareList::Resource(slot), false)
             } else {
-                self.active_share_list(Some(slot))
+                self.active_share_list_with_retired(Some(slot))
             }
         });
-        if matches!(
-            base,
-            Some(ActiveShareList::Resource(src_slot))
-                if self.resources[src_slot].is_some_and(|r| r.mirror_policy_incomplete)
-        ) {
-            return status::INSUFFICIENT_RESOURCES;
-        }
         let mut len = 0;
         let mut keyed = false;
-        if let Some(list) = base {
+        if let Some((list, require_only)) = base {
             self.for_each_share_policy(client, list, |p| {
+                if require_only && p.action & client::SHARE_ACTION_REQUIRE == 0 {
+                    return;
+                }
                 len += 1;
                 keyed |= p.same_key(policy);
             });
@@ -1943,8 +1946,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return status::NO_MEMORY;
         }
         if !modified {
-            if let Some(list) = base {
-                self.copy_share_list(client, list, slot);
+            if let Some((list, require_only)) = base {
+                self.copy_share_list(client, list, slot, require_only);
             }
             if let Some(res) = self.resources[slot].as_mut() {
                 res.share_modified = true;
@@ -1952,9 +1955,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         if !compose {
             self.remove_share_policies(slot, |_| true);
-            if let Some(res) = self.resources[slot].as_mut() {
-                res.mirror_policy_incomplete = false;
-            }
         }
         let found = self
             .share_policies
@@ -2012,13 +2012,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
     }
 
-    /// `rsShareListCopy`: the policies of `list` become the share list of the resource in `slot`, into slots
-    /// [`Slab::reserve_extra`] set aside. Each is read by index, as the copy may come from the same table.
-    fn copy_share_list(&mut self, client: u32, list: ActiveShareList, slot: usize) {
+    /// `rsShareListCopy`: the policies of `list` (or only its `REQUIRE` policies when
+    /// `require_only` is set across a retired mirror) become the share list of the resource in
+    /// `slot`, into slots [`Slab::reserve_extra`] set aside. Each is read by index, as the copy
+    /// may come from the same table.
+    fn copy_share_list(
+        &mut self,
+        client: u32,
+        list: ActiveShareList,
+        slot: usize,
+        require_only: bool,
+    ) {
+        let keep = |p: SharePolicy| !require_only || p.action & client::SHARE_ACTION_REQUIRE != 0;
         match list {
             ActiveShareList::Resource(s) => {
                 for idx in 0..self.share_policies.len() {
-                    if let Some(e) = self.share_policies[idx].filter(|e| e.slot == s) {
+                    if let Some(e) =
+                        self.share_policies[idx].filter(|e| e.slot == s && keep(e.policy))
+                    {
                         let _ = self.share_policies.insert(SharePolicyEntry {
                             slot,
                             policy: e.policy,
@@ -2032,7 +2043,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                         Some(share) => share.active().nth(i),
                         None => (i == 0).then_some(client::DEFAULT_SHARE_POLICY),
                     };
-                    if let Some(policy) = policy {
+                    if let Some(policy) = policy.filter(|p| keep(*p)) {
                         let _ = self
                             .share_policies
                             .insert(SharePolicyEntry { slot, policy });
@@ -2286,67 +2297,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         else {
             return;
         };
-        let mut copy_failed = false;
         if was_modified {
             self.remove_share_policies(slot, |p| p.action & client::SHARE_ACTION_REQUIRE == 0);
-        } else {
-            // Preserve inherited `REQUIRE` policies before switching to a local list so a
-            // later `COMPOSE` on a surviving native child cannot drop client/ancestor rules.
-            let active = self.active_share_list(Some(slot));
-            copy_failed = matches!(
-                active,
-                ActiveShareList::Resource(src_slot)
-                    if self.resources[src_slot].is_some_and(|r| r.mirror_policy_incomplete)
-            );
-            let mut req_len = 0usize;
-            self.for_each_share_policy(client, active, |p| {
-                if p.action & client::SHARE_ACTION_REQUIRE != 0 {
-                    req_len += 1;
-                }
-            });
-            if !copy_failed && req_len > 0 {
-                if self.share_policies.reserve_extra(req_len) {
-                    match active {
-                        ActiveShareList::Resource(src_slot) => {
-                            let old_len = self.share_policies.len();
-                            for idx in 0..old_len {
-                                let req = self.share_policies[idx]
-                                    .as_ref()
-                                    .filter(|e| {
-                                        e.slot == src_slot
-                                            && e.policy.action & client::SHARE_ACTION_REQUIRE != 0
-                                    })
-                                    .map(|e| e.policy);
-                                if let Some(policy) = req {
-                                    let _ = self
-                                        .share_policies
-                                        .insert(SharePolicyEntry { slot, policy });
-                                }
-                            }
-                        }
-                        ActiveShareList::Client => {
-                            if let Some(cs) = self.client_slot(client) {
-                                if let Some(entry) = self.clients[cs].as_ref() {
-                                    for policy in entry.share.active() {
-                                        if policy.action & client::SHARE_ACTION_REQUIRE != 0 {
-                                            let _ = self
-                                                .share_policies
-                                                .insert(SharePolicyEntry { slot, policy });
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    copy_failed = true;
-                }
-            }
         }
+        // Leave unmodified mirrors unmodified so surviving native children continue to see live
+        // inherited `REQUIRE` updates while `mirror_session_retired` suppresses inherited grants.
         if let Some(res) = self.resources[slot].as_mut() {
-            res.share_modified = true;
             res.mirror_session_retired = true;
-            res.mirror_policy_incomplete |= copy_failed;
         }
     }
 
@@ -4186,7 +4143,6 @@ mod dependant_order_tests {
                 policy_only: false,
                 firmware_only_mirror: false,
                 mirror_session_retired: false,
-                mirror_policy_incomplete: false,
                 class_entry_id: 0,
                 mirror_gpu_id: 0,
                 child_count: 0,
