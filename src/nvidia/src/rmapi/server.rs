@@ -2123,10 +2123,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         else {
             return;
         };
-        if let Some(res) = self.resources[slot].as_mut() {
-            res.pending_policy_reset = false;
+        if !share_modified {
+            if let Some(res) = self.resources[slot].as_mut() {
+                res.pending_policy_reset = false;
+            }
+            return;
         }
-        if !share_modified || child_count != 0 {
+        if child_count != 0 {
+            // Strip transient grants immediately once suspension clears even while the full
+            // inheritance reset remains deferred until the last live child is freed.
+            self.remove_share_policies(slot, |p| p.action & client::SHARE_ACTION_REQUIRE == 0);
             return;
         }
         self.clear_resource_policy(slot);
@@ -2140,7 +2146,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         for idx in 0..self.resources.len() {
             let Some(handle) = self.resources[idx]
                 .as_ref()
-                .filter(|r| r.client == client && r.pending_policy_reset && r.child_count == 0)
+                .filter(|r| r.client == client && r.pending_policy_reset)
                 .map(|r| r.handle)
             else {
                 continue;
@@ -3929,6 +3935,34 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// `parent` (e.g. retained children whose confirmed firmware parent is class-only and absent
     /// from `self.resources`). Detaches any native child whose confirmed firmware parent moved
     /// elsewhere instead of destroying it.
+    fn is_under_class_only_ancestor(
+        resources: &Slab<Resource, R, A>,
+        res_index: &HandleIndex<A>,
+        client: u32,
+        handle: u32,
+        ancestor: u32,
+        parent_of: &impl Fn(u32, u32) -> Option<u32>,
+    ) -> bool {
+        let mut cur = handle;
+        for _ in 0..=MAX_RESOURCE_DEPTH {
+            let Some(p) = parent_of(client, cur) else {
+                return false;
+            };
+            if p == ancestor {
+                return true;
+            }
+            if p == 0
+                || p == client
+                || p == cur
+                || Self::lookup_resource_slot(resources, res_index, client, p).is_some()
+            {
+                return false;
+            }
+            cur = p;
+        }
+        false
+    }
+
     pub fn free_direct_children<O: Objects>(&mut self, client: u32, parent: u32, objects: &mut O) {
         if parent == 0 || parent == client {
             return;
@@ -3938,7 +3972,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 entry.is_some_and(|r| {
                     r.client == client
                         && (r.parent == parent
-                            || objects.class_parent(client, r.handle) == Some(parent))
+                            || Self::is_under_class_only_ancestor(
+                                &self.resources,
+                                &self.res_index,
+                                client,
+                                r.handle,
+                                parent,
+                                &|c, h| objects.class_parent(c, h),
+                            ))
                 })
             }) else {
                 return;
@@ -3946,10 +3987,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             let Some(child) = self.resources[slot].as_ref().map(|r| r.handle) else {
                 return;
             };
-            if objects
-                .class_parent(client, child)
-                .is_some_and(|cp| cp != parent)
-            {
+            let confirmed_under_parent = Self::is_under_class_only_ancestor(
+                &self.resources,
+                &self.res_index,
+                client,
+                child,
+                parent,
+                &|c, h| objects.class_parent(c, h),
+            );
+            if !confirmed_under_parent && objects.class_parent(client, child).is_some() {
                 self.retain_outside_resource(slot, &|c, h| objects.class_parent(c, h));
                 continue;
             }

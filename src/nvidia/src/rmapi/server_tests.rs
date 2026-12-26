@@ -4725,4 +4725,66 @@ fn destroy_listed_precomputes_confirmed_subtree_and_preserves_outside_class_link
         "expected c14 < b14 < a14, got {:?}",
         tree.destroyed
     );
+
+    // Case 15: Confirmed replacement under a suspended ancestor while a live child remains:
+    // clearing suspension must strip a transient grant issued during suspension immediately,
+    // even though `child_count != 0` keeps full inheritance reset deferred.
+    let (mut anc15, mut res15, mut ch15) = (0x511u32, 0x512u32, 0x513u32);
+    for (h, p, cls) in [
+        (&mut anc15, root, 0x80u32),
+        (&mut res15, 0x511, 0x2),
+        (&mut ch15, 0x512, 0x2),
+    ] {
+        let ic = if cls == 0x80 { 0xe0ac20 } else { cls };
+        server
+            .import_resource(&owner, root, p, h, cls, ic, false)
+            .unwrap();
+    }
+    tree.parents.extend([
+        (root, anc15, root),
+        (root, res15, anc15),
+        (root, ch15, res15),
+    ]);
+    assert_eq!(
+        server.share_resource(&owner, root, res15, 0, 1, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree_with(root, anc15, |c, h| tree.class_parent(c, h));
+    server.reset_confirmed_share_policy_with(root, anc15, res15, |c, h| tree.class_parent(c, h));
+    assert_eq!(
+        server.share_resource_with(&owner, root, res15, 0, 1, 0, ACCESS_DUP_OBJECT, |c, h| {
+            tree.class_parent(c, h)
+        }),
+        status::OK
+    );
+    server.clear_share_suspended_with(root, anc15, |c, h| tree.class_parent(c, h));
+    assert!(server.resource_meta(root, ch15).is_some());
+    assert!(!server
+        .may_dup_from_device_with_parent(&_stranger, 0, root, res15, false, |c, h| tree
+            .class_parent(c, h)));
+
+    // Case 16: Two consecutive class-only ancestors `p16 -> u16 -> h16` where `h16` retains
+    // native parent `old_p16` outside `p16`. `free_direct_children(root, p16, ...)` must
+    // discover and destroy `h16` while leaving `old_p16` intact.
+    let (mut old_p16, mut h16) = (0x521u32, 0x522u32);
+    let (p16, u16_h) = (0x523u32, 0x524u32);
+    server
+        .import_resource(&owner, root, root, &mut old_p16, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, old_p16, &mut h16, 0x2, 0x2, false)
+        .unwrap();
+    tree.parents.extend([
+        (root, old_p16, root),
+        (root, p16, root),
+        (root, u16_h, p16),
+        (root, h16, u16_h),
+    ]);
+    server.reset_confirmed_share_policy_with(root, u16_h, h16, |c, h| tree.class_parent(c, h));
+    tree.destroyed.clear();
+    server.free_direct_children(root, p16, &mut tree);
+    assert!(server.resource_meta(root, h16).is_none());
+    assert_eq!(tree.destroyed.iter().filter(|&&h| h == h16).count(), 1);
+    assert!(server.resource_meta(root, old_p16).is_some());
 }
