@@ -4787,4 +4787,68 @@ fn destroy_listed_precomputes_confirmed_subtree_and_preserves_outside_class_link
     assert!(server.resource_meta(root, h16).is_none());
     assert_eq!(tree.destroyed.iter().filter(|&&h| h == h16).count(), 1);
     assert!(server.resource_meta(root, old_p16).is_some());
+
+    // Case 17: Diverged (reparented) resource confirmed under a suspended ancestor:
+    // an intervening grant issued while that ancestor remains suspended must be stripped
+    // when the ancestor unsuspends.
+    let (mut old_anc17, mut new_anc17, mut res17) = (0x531u32, 0x532u32, 0x533u32);
+    for (h, p, cls) in [
+        (&mut old_anc17, root, 0x80u32),
+        (&mut new_anc17, root, 0x80u32),
+        (&mut res17, 0x531, 0x2),
+    ] {
+        let ic = if cls == 0x80 { 0xe0ac20 } else { cls };
+        server
+            .import_resource(&owner, root, p, h, cls, ic, false)
+            .unwrap();
+    }
+    tree.parents.extend([
+        (root, old_anc17, root),
+        (root, new_anc17, root),
+        (root, res17, new_anc17),
+    ]);
+    assert_eq!(
+        server.share_resource(&owner, root, res17, 0, 1, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree_with(root, new_anc17, |c, h| tree.class_parent(c, h));
+    server
+        .reset_confirmed_share_policy_with(root, new_anc17, res17, |c, h| tree.class_parent(c, h));
+    assert!(!server
+        .may_dup_from_device_with_parent(&_stranger, 0, root, res17, false, |c, h| tree
+            .class_parent(c, h)));
+    assert_eq!(
+        server.share_resource_with(&owner, root, res17, 0, 1, 0, ACCESS_DUP_OBJECT, |c, h| {
+            tree.class_parent(c, h)
+        }),
+        status::OK
+    );
+    server.clear_share_suspended_with(root, new_anc17, |c, h| tree.class_parent(c, h));
+    assert!(!server
+        .may_dup_from_device_with_parent(&_stranger, 0, root, res17, false, |c, h| tree
+            .class_parent(c, h)));
+
+    // Case 18: Whole-client teardown with reversed native `root -> a18 -> b18` and confirmed
+    // `root -> b18 -> a18` ancestry (with `a18 < b18` and equal `internal_class`). Teardown
+    // must follow confirmed parent order and destroy `a18` before `b18`.
+    let (mut a18, mut b18) = (0x541u32, 0x542u32);
+    server
+        .import_resource(&owner, root, root, &mut a18, 0x2, 0x2, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, a18, &mut b18, 0x2, 0x2, false)
+        .unwrap();
+    tree.parents.extend([(root, b18, root), (root, a18, b18)]);
+    server.reset_confirmed_share_policy_with(root, root, b18, |c, h| tree.class_parent(c, h));
+    server.reset_confirmed_share_policy_with(root, b18, a18, |c, h| tree.class_parent(c, h));
+    tree.destroyed.clear();
+    assert!(server.free_client_by_handle(root, &mut tree));
+    let pos_a18 = tree.destroyed.iter().position(|&h| h == a18).unwrap();
+    let pos_b18 = tree.destroyed.iter().position(|&h| h == b18).unwrap();
+    assert!(
+        pos_a18 < pos_b18,
+        "expected a18 before b18, got {:?}",
+        tree.destroyed
+    );
 }

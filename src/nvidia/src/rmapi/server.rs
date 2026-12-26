@@ -465,6 +465,13 @@ enum WalkTarget {
     Resource(u32),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkPass {
+    Confirmed,
+    NativeFallback,
+    Dependants,
+}
+
 /// Entries of `Server::order` that every level of the walk may use, however many the levels above it hold.
 const WALK_LEVEL_ROOM: usize = 2;
 /// Levels of the walk: the client and [`MAX_WALK_DEPTH`] resources below each other.
@@ -2045,6 +2052,48 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
     }
 
+    fn apply_policy_reset_outcome(
+        &mut self,
+        slot: usize,
+        share_modified: bool,
+        defer_full_reset: bool,
+        keep_diverged: bool,
+        strip_all_if_diverged: bool,
+    ) {
+        if keep_diverged {
+            if share_modified {
+                self.remove_share_policies(slot, |p| {
+                    strip_all_if_diverged || p.action & client::SHARE_ACTION_REQUIRE == 0
+                });
+            }
+            if let Some(res) = self.resources[slot].as_mut() {
+                res.share_modified = true;
+                res.pending_policy_reset = defer_full_reset;
+                res.policy_parent_diverged = true;
+                res.policy_list_incomplete = true;
+                res.explicit_share_policy = false;
+            }
+            return;
+        }
+        if !share_modified {
+            if let Some(res) = self.resources[slot].as_mut() {
+                res.pending_policy_reset = false;
+            }
+            return;
+        }
+        if defer_full_reset {
+            // Strip transient grants immediately even when the inheritance reset is deferred
+            // for suspension or live children, so a grant issued during suspension cannot
+            // authorize the replacement object once suspension clears.
+            self.remove_share_policies(slot, |p| p.action & client::SHARE_ACTION_REQUIRE == 0);
+            if let Some(res) = self.resources[slot].as_mut() {
+                res.pending_policy_reset = true;
+            }
+            return;
+        }
+        self.clear_resource_policy(slot);
+    }
+
     pub fn reset_confirmed_share_policy_with(
         &mut self,
         client: u32,
@@ -2074,35 +2123,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return;
         };
         if res_parent != parent || parent_diverged {
-            if share_modified {
-                self.remove_share_policies(slot, |_| true);
-            }
-            if let Some(res) = self.resources[slot].as_mut() {
-                res.share_modified = true;
-                res.pending_policy_reset = false;
-                res.policy_parent_diverged = true;
-                res.policy_list_incomplete = true;
-                res.explicit_share_policy = false;
-            }
+            // Check suspension against the newly confirmed `parent` (not the stale native
+            // `res_parent`) because `policy_parent_diverged` may not be set yet.
+            let suspended = self.is_share_suspended(client, handle)
+                || self.is_share_chain_suspended_with(client, parent, parent_of);
+            self.apply_policy_reset_outcome(slot, share_modified, suspended, true, true);
             return;
         }
-        if !share_modified {
-            if let Some(res) = self.resources[slot].as_mut() {
-                res.pending_policy_reset = false;
-            }
-            return;
-        }
-        if self.is_share_chain_suspended_with(client, handle, parent_of) || child_count != 0 {
-            // Strip transient grants immediately even when the inheritance reset is deferred
-            // for suspension or live children, so a grant issued during suspension cannot
-            // authorize the replacement object once suspension clears.
-            self.remove_share_policies(slot, |p| p.action & client::SHARE_ACTION_REQUIRE == 0);
-            if let Some(res) = self.resources[slot].as_mut() {
-                res.pending_policy_reset = true;
-            }
-            return;
-        }
-        self.clear_resource_policy(slot);
+        let suspended = self.is_share_chain_suspended_with(client, handle, parent_of);
+        self.apply_policy_reset_outcome(
+            slot,
+            share_modified,
+            suspended || child_count != 0,
+            false,
+            false,
+        );
     }
 
     fn finish_pending_policy_reset_with(
@@ -2117,25 +2152,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if self.is_share_chain_suspended_with(client, handle, parent_of) {
             return;
         }
-        let Some((share_modified, child_count)) = self.resources[slot]
+        let Some((share_modified, child_count, parent_diverged)) = self.resources[slot]
             .as_ref()
-            .map(|r| (r.share_modified, r.child_count))
+            .map(|r| (r.share_modified, r.child_count, r.policy_parent_diverged))
         else {
             return;
         };
-        if !share_modified {
-            if let Some(res) = self.resources[slot].as_mut() {
-                res.pending_policy_reset = false;
-            }
-            return;
-        }
-        if child_count != 0 {
-            // Strip transient grants immediately once suspension clears even while the full
-            // inheritance reset remains deferred until the last live child is freed.
-            self.remove_share_policies(slot, |p| p.action & client::SHARE_ACTION_REQUIRE == 0);
-            return;
-        }
-        self.clear_resource_policy(slot);
+        let defer = !parent_diverged && child_count != 0;
+        self.apply_policy_reset_outcome(slot, share_modified, defer, parent_diverged, false);
     }
 
     fn retry_pending_policy_resets_with(
@@ -3274,8 +3298,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let client = resource.client;
         let mut cur = objects.class_parent(client, resource.handle)?;
         for _ in 0..=MAX_RESOURCE_DEPTH {
-            if cur == 0 || cur == client {
+            if cur == 0 {
                 return None;
+            }
+            if cur == client {
+                return Some(client);
             }
             if Self::lookup_resource_slot(resources, res_index, client, cur).is_some() {
                 return Some(cur);
@@ -3352,7 +3379,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     fn collect_related<O: Objects>(
         &mut self,
         target: WalkTarget,
-        dependants: bool,
+        pass: WalkPass,
         after: Option<(u32, u32)>,
         depth: u8,
         objects: &O,
@@ -3361,7 +3388,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let room = self.resources.len() + WALK_ROOM - self.order.len();
         let held = WALK_LEVEL_ROOM * usize::from(WALK_LEVELS - depth);
         let limit = WALK_LEVEL_ROOM + room.saturating_sub(held) / 2;
-        if dependants {
+        if pass == WalkPass::Dependants {
             let WalkTarget::Resource(slot) = target else {
                 return None;
             };
@@ -3381,18 +3408,33 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 (current.client, current.handle, current.child_count == 0)
             }
         };
-        // Fast path for trees with no diverged parent pointers: skip scanning ordinary leaves.
-        if !has_diverged && no_native_children {
+        // Fast path for trees with no diverged parent pointers (and native fallback edges):
+        // skip scanning ordinary leaves.
+        if no_native_children && (!has_diverged || pass == WalkPass::NativeFallback) {
             return None;
         }
         let child =
             |resources: &Slab<Resource, R, A>, res_index: &HandleIndex<A>, resource: &Resource| {
-                resource.parent == parent
-                    || (has_diverged
-                        && resource.policy_parent_diverged
-                        && Self::first_server_confirmed_ancestor(
-                            resources, res_index, resource, objects,
-                        ) == Some(parent))
+                match pass {
+                    WalkPass::Confirmed if !has_diverged => resource.parent == parent,
+                    WalkPass::Confirmed => {
+                        if resource.policy_parent_diverged {
+                            Self::first_server_confirmed_ancestor(
+                                resources, res_index, resource, objects,
+                            ) == Some(parent)
+                        } else {
+                            resource.parent == parent
+                        }
+                    }
+                    WalkPass::NativeFallback => {
+                        resource.parent == parent
+                            && resource.policy_parent_diverged
+                            && Self::first_server_confirmed_ancestor(
+                                resources, res_index, resource, objects,
+                            ) != Some(parent)
+                    }
+                    WalkPass::Dependants => false,
+                }
             };
         self.next_related_in(client, after, limit, &child)
     }
@@ -3432,33 +3474,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             self.move_to_front(slot_usize);
         }
         let start = self.order.len();
-        let mut dependants = false;
+        let mut pass = WalkPass::Confirmed;
         let mut after = None;
         loop {
-            after = self.collect_related(target, dependants, after, depth, objects, has_diverged);
+            after = self.collect_related(target, pass, after, depth, objects, has_diverged);
             let mut index = start;
+            let child_confirmed = pass != WalkPass::NativeFallback;
             while index < self.order.len() {
                 let child_slot = self.order[index];
-                let child_confirmed = if !has_diverged || dependants {
-                    true
-                } else if let WalkTarget::Resource(parent_slot) = target {
-                    match (
-                        self.resources[parent_slot as usize].as_ref(),
-                        self.resources[child_slot].as_ref(),
-                    ) {
-                        (Some(parent), Some(child)) => {
-                            Self::first_server_confirmed_ancestor(
-                                &self.resources,
-                                &self.res_index,
-                                child,
-                                objects,
-                            ) == Some(parent.handle)
-                        }
-                        _ => true,
-                    }
-                } else {
-                    true
-                };
                 let related = WalkTarget::Resource(child_slot as u32);
                 self.update_pending(
                     related,
@@ -3474,10 +3497,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 self.order.pop();
             }
             if after.is_none() {
-                if dependants {
-                    return;
-                }
-                dependants = true;
+                pass = match pass {
+                    WalkPass::Confirmed if has_diverged => WalkPass::NativeFallback,
+                    WalkPass::Confirmed | WalkPass::NativeFallback => WalkPass::Dependants,
+                    WalkPass::Dependants => return,
+                };
             }
         }
     }
