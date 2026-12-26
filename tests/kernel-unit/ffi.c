@@ -378,7 +378,13 @@ u32 nv_rs_rmapi_os_kernel_write(u32, u64 token, u64 offset, const uint8_t *bytes
 static _Thread_local u32 test_pci_gpu_id = UINT32_MAX;
 void nv_rs_test_pci_gpu_id_set(u32 gpu_id) { test_pci_gpu_id = gpu_id; }
 u32 nv_rs_pci_gpu_id(void *) { return test_pci_gpu_id; }
-void nv_rs_rmapi_revoke_runtime_userd(u32, bool) {}
+int nv_rs_rmapi_revoke_runtime_userd(u32, bool) { return 0; }
+int nv_rs_rmapi_quiesce_runtime_bar1(u32) { return 0; }
+u64 nv_rs_rmapi_commit_runtime_bar1(u32) { return 0; }
+void nv_rs_rmapi_dyn_bar1_cancel_quiesce(u32) {}
+void nv_rs_rmapi_schedule_revoke_lost(u32) {}
+void nv_rs_rmapi_restore_runtime_bar1_seq(u32, u64) {}
+void nv_rs_rmapi_rollback_runtime_bar1_seq(u32, u64) {}
 void nv_rs_gsp_falcon_stop_error(void *, u32) {}
 void nv_rs_nvlink_hshub_log(u32, u32, u32, u32, u32, u32) {}
 bool nv_rs_os_capable_admin(void) { return false; }
