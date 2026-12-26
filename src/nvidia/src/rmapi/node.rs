@@ -878,6 +878,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Err(st) = self.server.may_share(caller, client, handle) {
             return st;
         }
+        // Reject native children and mirrors whose firmware-only ancestor no longer matches `self.classes`.
+        if let Err(st) = self.validate_firmware_only_mirror_chain(client, handle) {
+            return st;
+        }
         self.uvm_bridge_on_gpu(client, handle, gpu_id)
     }
 
@@ -13403,6 +13407,10 @@ mod version_negotiation_tests {
             status::INVALID_OBJECT_PARENT
         );
         assert!(node.server.object(dst_client, dst_handle).is_none());
+        assert_eq!(
+            node.uvm_bridge_may_use(&src_caller, src_client, native_child, gpu_id),
+            status::INVALID_OBJECT_PARENT
+        );
         assert_eq!(
             node.ensure_server_device_mode(&src_caller, src_client, dev, true),
             Err(status::OBJECT_NOT_FOUND)
