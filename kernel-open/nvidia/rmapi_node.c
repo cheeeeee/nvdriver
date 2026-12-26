@@ -14304,7 +14304,9 @@ bool nv_rs_rmapi_pdev_bar1_static_limit(struct pci_dev *pdev, u64 *limit_out)
 
         if (node->live && node->pdev == pdev && node->dyn_bar1_configured) {
             bounded = true;
-            limit = node->dyn_bar1_static_end;
+            limit = (node->dyn_bar1_pm_lost || node->pm_bar1_committed)
+                    ? 0
+                    : node->dyn_bar1_static_end;
             break;
         }
     }
@@ -14483,7 +14485,12 @@ static int nv_rs_rmapi_commit_bar1_with_op_until(u32 gpu_id, u32 op,
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
 
         if (node->live && node->gpu_id == gpu_id) {
-            node->dyn_bar1_static_end = 0;
+            /* Keep `dyn_bar1_static_end` across non-runtime PM/AER suspend commits
+             * (while `pm_bar1_committed` gates `nv_rs_rmapi_pdev_bar1_static_limit`
+             * to 0 until verified resume) so a configured GPU with no running worker
+             * to retire can accept in-range static BAR1 exports again after reset. */
+            if (op == NV_RS_BAR1_OP_COMMIT_RUNTIME)
+                node->dyn_bar1_static_end = 0;
             if (!pdev && node->pdev)
                 pdev = pci_dev_get(node->pdev);
         }

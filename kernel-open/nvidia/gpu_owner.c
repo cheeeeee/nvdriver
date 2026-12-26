@@ -1896,6 +1896,9 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     struct nv_rs_pci *pci;
     struct task_struct *task;
     int err, slot = -1, i;
+    u32 restore_gpu_id = 0;
+    u64 restore_seq = 0;
+    bool do_bar1_restore = false;
 
     if (!owner || !runtime_engines)
         return 0;
@@ -2075,16 +2078,17 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         put_task_struct(task);
         WRITE_ONCE(owner->runtime_task, NULL);
     } else {
-        u32 gpu_id = nv_rs_pci_gpu_id(pci);
-        u64 restore_seq = nv_rs_rmapi_runtime_bar1_seq(gpu_id);
-
-        nv_rs_rmapi_restore_runtime_bar1_seq(gpu_id, restore_seq);
+        restore_gpu_id = nv_rs_pci_gpu_id(pci);
+        restore_seq = nv_rs_rmapi_runtime_bar1_seq(restore_gpu_id);
+        do_bar1_restore = !smp_load_acquire(&owner->aer_recovering);
         smp_store_release(&owner->runtime_started, true);
     }
     if (nv_rs_pci_is_pm_resuming_current(pci))
         nv_rs_pci_pm_resume_set_rt_task(pci, NULL);
     atomic_dec(&owner->runtime_starting);
     mutex_unlock(&owner->runtime_lock);
+    if (do_bar1_restore)
+        nv_rs_rmapi_restore_runtime_bar1_seq(restore_gpu_id, restore_seq);
     nv_rs_pci_power_put(pci);
     nv_rs_pci_put(pci);
     return err;
