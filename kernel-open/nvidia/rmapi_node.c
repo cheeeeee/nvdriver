@@ -14736,18 +14736,36 @@ void nv_rs_rmapi_restore_runtime_bar1(u32 gpu_id)
 
 void nv_rs_rmapi_restore_runtime_bar1_seq(u32 gpu_id, u64 expected_seq)
 {
-    int slot = nv_rs_bar1_gpu_slot(gpu_id);
+    unsigned long slice = msecs_to_jiffies(50);
 
-    if (slot >= 0)
-        mutex_lock(&nv_rs_bar1_op_locks[slot]);
-    down_read(&nv_rs_modeset_bar1_revoke_rwsem);
-    if (nv_rs_modeset_bar1_revoke_fn &&
-        nv_rs_rmapi_runtime_bar1_seq(gpu_id) == expected_seq)
-        (void)nv_rs_modeset_bar1_revoke_fn(gpu_id, NV_RS_BAR1_OP_RESTORE_RUNTIME,
-                                           false, 0);
-    up_read(&nv_rs_modeset_bar1_revoke_rwsem);
-    if (slot >= 0)
-        mutex_unlock(&nv_rs_bar1_op_locks[slot]);
+    if (!slice)
+        slice = 1;
+    /* Retry in bounded slices so blocking on the shared NVKMS restore lock never
+     * pins `nv_rs_bar1_op_locks[slot]` across an interrupting worker quiesce or AER stop. */
+    for (;;) {
+        int slot = nv_rs_bar1_gpu_slot(gpu_id);
+        unsigned long deadline = jiffies + slice;
+        int err = 0;
+
+        if (slot >= 0)
+            mutex_lock(&nv_rs_bar1_op_locks[slot]);
+        down_read(&nv_rs_modeset_bar1_revoke_rwsem);
+        if (!nv_rs_modeset_bar1_revoke_fn ||
+            nv_rs_rmapi_runtime_bar1_seq(gpu_id) != expected_seq) {
+            up_read(&nv_rs_modeset_bar1_revoke_rwsem);
+            if (slot >= 0)
+                mutex_unlock(&nv_rs_bar1_op_locks[slot]);
+            return;
+        }
+        err = nv_rs_modeset_bar1_revoke_fn(gpu_id, NV_RS_BAR1_OP_RESTORE_RUNTIME,
+                                           true, deadline);
+        up_read(&nv_rs_modeset_bar1_revoke_rwsem);
+        if (slot >= 0)
+            mutex_unlock(&nv_rs_bar1_op_locks[slot]);
+        if (err != -EBUSY || nv_rs_rmapi_runtime_bar1_seq(gpu_id) != expected_seq)
+            return;
+        msleep(1);
+    }
 }
 
 /* Sequence-guarded rollback for a pre-teardown abort of a committed runtime stop:

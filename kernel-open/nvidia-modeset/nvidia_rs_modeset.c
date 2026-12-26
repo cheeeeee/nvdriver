@@ -15339,11 +15339,6 @@ static bool kms_restore_bar1_until(u32 gpu_id, bool runtime_owner,
 	return ret;
 }
 
-static void kms_restore_bar1(u32 gpu_id, bool runtime_owner)
-{
-	(void)kms_restore_bar1_until(gpu_id, runtime_owner, false, 0, 0, false, NULL);
-}
-
 static void kms_bar1_rollback_work_fn(struct work_struct *work)
 {
 	struct kms_bar1_rollback_slot *slot =
@@ -15653,8 +15648,8 @@ static int kms_bar1_op(u32 gpu_id, u32 op, bool has_deadline, unsigned long dead
 	case 6U: /* NV_RS_BAR1_OP_COMMIT_RUNTIME: commit dyn permanent + suspend static */
 		return kms_commit_bar1_suspend(gpu_id, has_deadline, dl);
 	case 7U: /* NV_RS_BAR1_OP_RESTORE_RUNTIME: clear runtime quiesce + reopen if unquiesced */
-		kms_restore_bar1(gpu_id, true);
-		return 0;
+		return kms_restore_bar1_until(gpu_id, true, has_deadline, deadline,
+					      0, false, NULL) ? 0 : -EBUSY;
 	default:
 		return -EINVAL;
 	}
