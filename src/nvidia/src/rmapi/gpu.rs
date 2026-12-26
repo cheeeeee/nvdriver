@@ -7956,7 +7956,18 @@ impl<'a> From<&'a VideoRegion> for (&'a VideoRegion, bool) {
     }
 }
 
-pub(crate) fn release_subdevice_watchdog(gpu: &mut GpuFacts, mut requests: kernel_rc::Requests) {
+pub(crate) fn release_subdevice_state(gpu: &mut GpuFacts, entry: &Entry) {
+    if gpu.props.compute_reservation == entry.client {
+        gpu.props.compute_reservation = 0;
+    }
+    // subdeviceDestruct: reclaim any resource locks (`0x20808163`) held by this
+    // subdevice so crashed/killed encoders cannot permanently leak NVENC slots.
+    for kind in 0..entry.resource_locks.len() {
+        gpu.props.resource_locks[kind] =
+            gpu.props.resource_locks[kind].saturating_sub(entry.resource_locks[kind]);
+    }
+    // subdeviceDestruct: its watchdog requests are released.
+    let mut requests = entry.watchdog;
     kernel_rc::change_state(
         &mut gpu.props.watchdog,
         &mut requests,
@@ -15300,21 +15311,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .memory
                 .drop_orphans(object.client, object.handle);
         }
-        // subdeviceDestruct: the client's compute-mode reservation goes with any of its
-        // subdevices on that GPU.
+        // subdeviceDestruct: release compute reservation, resource locks, and watchdog requests.
         if entry.kind == Kind::Subdevice {
             if let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) {
-                if gpu.props.compute_reservation == object.client {
-                    gpu.props.compute_reservation = 0;
-                }
-                // subdeviceDestruct: reclaim any resource locks (`0x20808163`) held by this
-                // subdevice so crashed/killed encoders cannot permanently leak NVENC slots.
-                for kind in 0..entry.resource_locks.len() {
-                    gpu.props.resource_locks[kind] =
-                        gpu.props.resource_locks[kind].saturating_sub(entry.resource_locks[kind]);
-                }
-                // subdeviceDestruct: its watchdog requests are released.
-                release_subdevice_watchdog(gpu, entry.watchdog);
+                release_subdevice_state(gpu, &entry);
             }
         }
     }
@@ -15509,7 +15509,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         if let Some(entry) = self.classes.remove_entry(object.client, object.handle) {
             if entry.kind == Kind::Subdevice {
                 if let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) {
-                    release_subdevice_watchdog(gpu, entry.watchdog);
+                    release_subdevice_state(gpu, &entry);
                 }
             }
         }

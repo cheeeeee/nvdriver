@@ -617,8 +617,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// `(0, 0)` for entries with neither a known `Kind` nor a non-zero `instance`.
     pub fn resolve_class_entry(entry: &crate::rmapi::gpu::Entry) -> (u32, u32) {
         match entry.kind {
-            Kind::Device => (0x0080, 0xe0ac20),
-            Kind::Subdevice => (crate::rmapi::gpu::CLASS_SUBDEVICE, 0x4b01b3),
+            Kind::Device => MIRRORED_DEVICE,
+            Kind::Subdevice => MIRRORED_SUBDEVICE,
             _ if entry.instance != 0 => {
                 let cls = entry.instance;
                 let internal = Server::<1, 1>::lookup_gsp_mirror_descriptor(cls)
@@ -1857,6 +1857,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         // non-GSP destination GPU without firmware creating the duplicate.
         if self.server.is_firmware_only_mirror(src_client, src_handle) {
             return status::OBJECT_NOT_FOUND;
+        }
+        // Reject native sources whose firmware-only ancestor mirror no longer matches `self.classes`.
+        if let Err(st) = self.validate_firmware_only_mirror_chain(src_client, src_handle) {
+            return st;
         }
         let Some(src_entry) = self.classes.find(src_client, src_handle) else {
             return status::OBJECT_NOT_FOUND;
@@ -7924,7 +7928,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     && !should_skip_client(entry.client, server.client_owner(entry.client))
                     && !server.is_firmware_only_mirror(entry.client, entry.handle)
                 {
-                    crate::rmapi::gpu::release_subdevice_watchdog(gpu, entry.watchdog);
+                    crate::rmapi::gpu::release_subdevice_state(gpu, entry);
                 }
             });
         }
@@ -13371,6 +13375,20 @@ mod version_negotiation_tests {
             native_child,
             false
         ));
+        let mut dup_top = [0u8; 20];
+        let dst_handle = 0x0002_0549u32;
+        dup_top[0..4].copy_from_slice(&dst_client.to_le_bytes());
+        dup_top[4..8].copy_from_slice(&dst_client.to_le_bytes());
+        dup_top[8..12].copy_from_slice(&dst_handle.to_le_bytes());
+        dup_top[12..16].copy_from_slice(&src_client.to_le_bytes());
+        dup_top[16..20].copy_from_slice(&native_child.to_le_bytes());
+        let mut dup_os = NoOs;
+        let mut dup_engine = NoEngine;
+        assert_eq!(
+            node.dup_object(&mut dup_os, &mut dup_engine, &dst_caller, &mut dup_top),
+            status::INVALID_OBJECT_PARENT
+        );
+        assert!(node.server.object(dst_client, dst_handle).is_none());
         assert_eq!(
             node.ensure_server_device_mode(&src_caller, src_client, dev, true),
             Err(status::OBJECT_NOT_FOUND)
@@ -13481,5 +13499,57 @@ mod version_negotiation_tests {
                 .enable_requests,
             0
         );
+
+        // Retiring a promoted firmware-only subdevice releases its resource_locks accounting.
+        {
+            let facts = node.gpus.facts_mut(gpu_id).unwrap();
+            facts.props.resource_locks = [2, 1, 0];
+            facts.props.compute_reservation = src_client;
+        }
+        let sub_lock = 0x2080_0542u32;
+        node.classes
+            .insert_entry(crate::rmapi::gpu::Entry {
+                client: src_client,
+                handle: sub_lock,
+                parent: dev2,
+                kind: Kind::Subdevice,
+                gpu_id,
+                instance: 0,
+                cache_instance: None,
+                watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+                resource_locks: [2, 1, 0],
+                va_mode: 0,
+                va_plain: false,
+                default_va_geometry: false,
+                dma_offset: 0,
+                dma_limit: 0,
+                default_pdb: None,
+                default_space_id: 0,
+                ctxdma_flags: 0,
+                ctxdma_offset: 0,
+                ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
+                is_notifier: false,
+            })
+            .unwrap();
+        let (_, lock_entry_id) = node.classes.find_with_id(src_client, sub_lock).unwrap();
+        let mut sub_lock_h = sub_lock;
+        node.server
+            .import_policy_mirror(
+                &src_caller,
+                src_client,
+                dev2,
+                &mut sub_lock_h,
+                MIRRORED_SUBDEVICE.0,
+                MIRRORED_SUBDEVICE.1,
+                lock_entry_id,
+            )
+            .unwrap();
+        node.server.clear_policy_only(src_client, sub_lock);
+        node.retire_gsp_gpu_except(gpu_id, |_, _| false);
+        assert!(node.classes.find(src_client, sub_lock).is_none());
+        let facts = node.gpus.facts(gpu_id).unwrap();
+        assert_eq!(facts.props.resource_locks, [0, 0, 0]);
+        assert_eq!(facts.props.compute_reservation, 0);
     }
 }
