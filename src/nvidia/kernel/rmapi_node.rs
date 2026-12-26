@@ -2036,10 +2036,7 @@ pub(crate) unsafe fn uvm_may_use_rm_object(
             gpu_access: 0,
             pinned: false,
         };
-        match (&*ptr).server.may_share(&caller, client, handle) {
-            Ok(()) => nv_rs_core::rmapi::status::OK,
-            Err(st) => st,
-        }
+        (&*ptr).uvm_may_use_object(&caller, client, handle)
     }
 }
 

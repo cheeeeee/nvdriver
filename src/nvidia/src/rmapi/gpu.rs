@@ -11779,12 +11779,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
     /// Visits every `GpuClasses` entry belonging to `gpu_id`.
     pub fn for_each_entry_on_gpu(&self, gpu_id: u32, mut f: impl FnMut(&Entry)) {
+        self.for_each_entry_on_gpu_with_id(gpu_id, |entry, _| f(entry));
+    }
+    /// Visits every `GpuClasses` entry belonging to `gpu_id` together with its entry ID.
+    pub fn for_each_entry_on_gpu_with_id(&self, gpu_id: u32, mut f: impl FnMut(&Entry, u64)) {
         if gpu_id == 0 {
             return;
         }
-        for entry in self.entries.iter().flatten() {
-            if entry.gpu_id == gpu_id {
-                f(entry);
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if let Some(entry) = entry {
+                if entry.gpu_id == gpu_id {
+                    f(entry, self.entry_ids.get(idx));
+                }
             }
         }
     }
@@ -11793,12 +11799,20 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         gpu_id: u32,
         mut should_skip_client: impl FnMut(u32) -> bool,
     ) {
-        self.remove_gpu_except_handles(gpu_id, |c, _| should_skip_client(c));
+        self.remove_gpu_except_entries(gpu_id, |entry, _| should_skip_client(entry.client));
     }
     pub fn remove_gpu_except_handles(
         &mut self,
         gpu_id: u32,
         mut should_skip: impl FnMut(u32, u32) -> bool,
+    ) {
+        self.remove_gpu_except_entries(gpu_id, |entry, _| should_skip(entry.client, entry.handle));
+    }
+    /// Removes all `GpuClasses` entries on `gpu_id` except those selected by `should_skip`.
+    pub fn remove_gpu_except_entries(
+        &mut self,
+        gpu_id: u32,
+        mut should_skip: impl FnMut(&Entry, u64) -> bool,
     ) {
         if gpu_id == 0 {
             return;
@@ -11806,7 +11820,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.events.clear_host_trigger_marks(gpu_id);
         for idx in 0..self.entries.len() {
             if let Some(entry) = self.entries[idx] {
-                if entry.gpu_id == gpu_id && !should_skip(entry.client, entry.handle) {
+                if entry.gpu_id == gpu_id && !should_skip(&entry, self.entry_ids.get(idx)) {
                     let _ = self.entries.clear_slot(idx);
                     self.unindex_entry(idx, &entry);
                     let (c, h) = (entry.client, entry.handle);

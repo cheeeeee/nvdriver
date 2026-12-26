@@ -867,6 +867,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// (its "Bug 1624521" TODO). The object gets the RM dup share policy of `Server::may_share` with no control
     /// file, and it must be on the UVM device's GPU `gpu_id` (0: not known) as `nvGpuOpsDupAddressSpace` and
     /// `nvGpuOpsVerifyChannel` require (`OTHER_DEVICE_FOUND`).
+    /// Share-policy and firmware-only mirror-ancestry admission check for UVM callers.
+    #[inline(never)]
+    pub fn uvm_may_use_object(&self, caller: &Caller, client: u32, handle: u32) -> NvStatus {
+        if let Err(st) = self.server.may_share(caller, client, handle) {
+            return st;
+        }
+        // Reject native children and mirrors whose firmware-only ancestor no longer matches `self.classes`.
+        if let Err(st) = self.validate_firmware_only_mirror_chain(client, handle) {
+            return st;
+        }
+        status::OK
+    }
+
     #[inline(never)]
     pub fn uvm_bridge_may_use(
         &self,
@@ -875,11 +888,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         handle: u32,
         gpu_id: u32,
     ) -> NvStatus {
-        if let Err(st) = self.server.may_share(caller, client, handle) {
-            return st;
-        }
-        // Reject native children and mirrors whose firmware-only ancestor no longer matches `self.classes`.
-        if let Err(st) = self.validate_firmware_only_mirror_chain(client, handle) {
+        let st = self.uvm_may_use_object(caller, client, handle);
+        if st != status::OK {
             return st;
         }
         self.uvm_bridge_on_gpu(client, handle, gpu_id)
@@ -6828,6 +6838,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    fn validate_export_object(
+        &self,
+        client: u32,
+        h_object: u32,
+    ) -> Result<(u32, u32, bool), NvStatus> {
+        let Some((class, internal_class, high_priority)) =
+            self.server.resource_meta(client, h_object)
+        else {
+            return Err(status::OBJECT_NOT_FOUND);
+        };
+        if self.server.is_firmware_only_mirror(client, h_object) {
+            return Err(status::OBJECT_NOT_FOUND);
+        }
+        self.validate_firmware_only_mirror_chain(client, h_object)?;
+        // Stock `RmExportObject` duplicates the handle via `pRmApi->DupObject`
+        // (`rmobjexportimport.c:499-506`), so non-copyable classes (`0xc639`/`0xc640`,
+        // `resCanCopy == NV_FALSE`) fail export with `NV_ERR_INVALID_ARGUMENT`.
+        if super::server::is_non_copyable_class(class) {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        if self.classes.find(client, h_object).is_none() {
+            return Err(status::OBJECT_NOT_FOUND);
+        }
+        Ok((class, internal_class, high_priority))
+    }
+
     /// Snapshots `(client, h_object)` into export slot `(fd_owner, index)` (`_nv000759rm`).
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -6840,20 +6876,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         client: u32,
         h_object: u32,
     ) -> NvStatus {
-        let Some((class, internal_class, high_priority)) =
-            self.server.resource_meta(client, h_object)
-        else {
-            return status::OBJECT_NOT_FOUND;
-        };
-        if self.server.is_firmware_only_mirror(client, h_object) {
-            return status::OBJECT_NOT_FOUND;
-        }
-        // Stock `RmExportObject` duplicates the handle via `pRmApi->DupObject`
-        // (`rmobjexportimport.c:499-506`), so non-copyable classes (`0xc639`/`0xc640`,
-        // `resCanCopy == NV_FALSE`) fail export with `NV_ERR_INVALID_ARGUMENT`.
-        if super::server::is_non_copyable_class(class) {
-            return status::INVALID_ARGUMENT;
-        }
+        let (class, internal_class, high_priority) =
+            match self.validate_export_object(client, h_object) {
+                Ok(obj) => obj,
+                Err(st) => return st,
+            };
         let Some(entry) = self.classes.find(client, h_object) else {
             return status::OBJECT_NOT_FOUND;
         };
@@ -7228,18 +7255,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 while i < num_objects {
                     let h_obj = word(params, 0x4c + 4 * usize::from(i));
                     if h_obj != 0 {
-                        let Some((class, _, _)) = self.server.resource_meta(request.client, h_obj)
-                        else {
-                            return status::OBJECT_NOT_FOUND;
-                        };
-                        if self.server.is_firmware_only_mirror(request.client, h_obj) {
-                            return status::OBJECT_NOT_FOUND;
-                        }
-                        if super::server::is_non_copyable_class(class) {
-                            return status::INVALID_ARGUMENT;
-                        }
-                        if self.classes.find(request.client, h_obj).is_none() {
-                            return status::OBJECT_NOT_FOUND;
+                        if let Err(st) = self.validate_export_object(request.client, h_obj) {
+                            return st;
                         }
                     }
                     i += 1;
@@ -7920,38 +7937,38 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if gpu_id == 0 {
             return;
         }
-        loop {
-            let mut removed = false;
-            let server = &mut self.server;
-            self.classes.for_each_entry_on_gpu(gpu_id, |entry| {
-                if !should_skip_client(entry.client, server.client_owner(entry.client))
-                    && server.remove_firmware_only_mirror_leaf(entry.client, entry.handle)
-                {
-                    removed = true;
-                }
-            });
-            if server.remove_firmware_only_mirror_leaves_on_gpu(gpu_id, &mut should_skip_client) {
-                removed = true;
-            }
-            if !removed {
-                break;
-            }
-        }
+        while self
+            .server
+            .remove_firmware_only_mirror_leaves_on_gpu(gpu_id, &mut should_skip_client)
+        {}
         if let Some(gpu) = self.gpus.facts_mut(gpu_id) {
             let server = &self.server;
-            self.classes.for_each_entry_on_gpu(gpu_id, |entry| {
-                if entry.kind == Kind::Subdevice
-                    && !should_skip_client(entry.client, server.client_owner(entry.client))
-                    && !server.is_firmware_only_mirror(entry.client, entry.handle)
-                {
-                    crate::rmapi::gpu::release_subdevice_state(gpu, entry);
-                }
-            });
+            self.classes
+                .for_each_entry_on_gpu_with_id(gpu_id, |entry, entry_id| {
+                    if entry.kind == Kind::Subdevice
+                        && !should_skip_client(entry.client, server.client_owner(entry.client))
+                        && !server.is_firmware_only_mirror_matching(
+                            entry.client,
+                            entry.handle,
+                            gpu_id,
+                            entry_id,
+                        )
+                    {
+                        crate::rmapi::gpu::release_subdevice_state(gpu, entry);
+                    }
+                });
         }
         let server = &self.server;
-        self.classes.remove_gpu_except_handles(gpu_id, |c, h| {
-            should_skip_client(c, server.client_owner(c)) || server.is_firmware_only_mirror(c, h)
-        });
+        self.classes
+            .remove_gpu_except_entries(gpu_id, |entry, entry_id| {
+                should_skip_client(entry.client, server.client_owner(entry.client))
+                    || server.is_firmware_only_mirror_matching(
+                        entry.client,
+                        entry.handle,
+                        gpu_id,
+                        entry_id,
+                    )
+            });
     }
 
     /// [`Self::detach_full`] skipping devices whose `(client, owner)` satisfies `should_skip_client`.
@@ -13696,5 +13713,309 @@ mod version_negotiation_tests {
         assert!(node.server.resource_meta(dst_client, orphan_dev).is_some());
         node.retire_gsp_gpu_except(gpu_id, |_, _| false);
         assert!(node.server.resource_meta(dst_client, orphan_dev).is_none());
+    }
+
+    #[test]
+    fn retire_gsp_gpu_except_checks_gpu_and_entry_id_on_reuse_and_nonleaf_mirror() {
+        let mut node = ControlNode::<0, 0>::new();
+        let mut gpu_a = ga102_gpu();
+        gpu_a.facts = Some(crate::rmapi::gpu::GpuFacts::new(
+            0x1720_00a1,
+            0x2232_10de,
+            0,
+            0xa1,
+        ));
+        let gpu_a_id = gpu_a.card.gpu_id;
+        let mut gpu_b = ga102_gpu();
+        gpu_b.card.pci_info.bus = 0x66;
+        gpu_b.card.gpu_id = gpu_a_id + 1;
+        gpu_b.card.minor_number = 1;
+        gpu_b.card.reg_address += 0x0200_0000;
+        gpu_b.facts = Some(crate::rmapi::gpu::GpuFacts::new(
+            0x1720_00a1,
+            0x2232_10de,
+            0,
+            0xa1,
+        ));
+        let gpu_b_id = gpu_b.card.gpu_id;
+        node.gpus.add(gpu_a).unwrap();
+        node.gpus.add(gpu_b).unwrap();
+        node.gpu_open(0).unwrap();
+        node.gpu_open(1).unwrap();
+
+        let owner = 0x6600u64;
+        let client_h = 0xc1d0_0600u32;
+        let caller = Caller {
+            pid: 60,
+            ..caller_for(owner)
+        };
+        alloc_root(&mut node, owner, client_h);
+
+        // Cross-GPU handle reuse: stale mirrors on GPU A must survive GPU B retirement,
+        // while GPU B's replacement class entries and subdevice accounting are retired.
+        let dev_shared = 0x0080_0600u32;
+        let dev_a_parent = 0x0080_0601u32;
+        let sub_shared = 0x2080_0600u32;
+        insert_test_class_entry(
+            &mut node,
+            client_h,
+            dev_shared,
+            client_h,
+            Kind::Device,
+            gpu_a_id,
+            0,
+        );
+        insert_test_class_entry(
+            &mut node,
+            client_h,
+            dev_a_parent,
+            client_h,
+            Kind::Device,
+            gpu_a_id,
+            0,
+        );
+        insert_test_class_entry(
+            &mut node,
+            client_h,
+            sub_shared,
+            dev_a_parent,
+            Kind::Subdevice,
+            gpu_a_id,
+            0,
+        );
+        assert_eq!(
+            node.ensure_server_device_mode(&caller, client_h, dev_shared, false),
+            Ok(true)
+        );
+        assert_eq!(
+            node.ensure_server_device_mode(&caller, client_h, dev_a_parent, false),
+            Ok(true)
+        );
+        let (_, sub_a_id) = node.classes.find_with_id(client_h, sub_shared).unwrap();
+        let mut sub_h = sub_shared;
+        node.server
+            .import_policy_mirror(
+                &caller,
+                client_h,
+                dev_a_parent,
+                &mut sub_h,
+                MIRRORED_SUBDEVICE.0,
+                MIRRORED_SUBDEVICE.1,
+                sub_a_id,
+                gpu_a_id,
+            )
+            .unwrap();
+
+        let _ = node.classes.remove_entry(client_h, dev_shared);
+        let _ = node.classes.remove_entry(client_h, sub_shared);
+        insert_test_class_entry(
+            &mut node,
+            client_h,
+            dev_shared,
+            client_h,
+            Kind::Device,
+            gpu_b_id,
+            0,
+        );
+        node.gpus.facts_mut(gpu_b_id).unwrap().props.resource_locks = [2, 0, 0];
+        let mut sub_b = crate::rmapi::gpu::Entry {
+            client: client_h,
+            handle: sub_shared,
+            parent: dev_shared,
+            kind: Kind::Subdevice,
+            gpu_id: gpu_b_id,
+            instance: 0,
+            cache_instance: None,
+            watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            resource_locks: [2, 0, 0],
+            va_mode: 0,
+            va_plain: false,
+            default_va_geometry: false,
+            dma_offset: 0,
+            dma_limit: 0,
+            default_pdb: None,
+            default_space_id: 0,
+            ctxdma_flags: 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
+            is_notifier: false,
+        };
+        node.classes.insert_entry(sub_b).unwrap();
+
+        node.retire_gsp_gpu_except(gpu_b_id, |_, _| false);
+        assert!(node.server.is_firmware_only_mirror(client_h, dev_shared));
+        assert!(node.server.is_firmware_only_mirror(client_h, sub_shared));
+        assert!(node.classes.find(client_h, dev_shared).is_none());
+        assert!(node.classes.find(client_h, sub_shared).is_none());
+        assert_eq!(
+            node.gpus.facts(gpu_b_id).unwrap().props.resource_locks,
+            [0, 0, 0]
+        );
+
+        // Non-leaf mirror whose class entry was replaced on GPU A: retirement must release
+        // the replacement subdevice's accounting and remove its class entry while keeping
+        // the stale non-leaf Server mirror alive for its native child.
+        let mut native_child = 0x0002_0602u32;
+        node.server
+            .import_resource(
+                &caller,
+                client_h,
+                sub_shared,
+                &mut native_child,
+                0x2,
+                0x2,
+                false,
+            )
+            .unwrap();
+        node.gpus.facts_mut(gpu_a_id).unwrap().props.resource_locks = [3, 0, 0];
+        sub_b.gpu_id = gpu_a_id;
+        sub_b.parent = dev_a_parent;
+        sub_b.resource_locks = [3, 0, 0];
+        node.classes.insert_entry(sub_b).unwrap();
+
+        node.retire_gsp_gpu_except(gpu_a_id, |_, _| false);
+        assert!(node.classes.find(client_h, sub_shared).is_none());
+        assert_eq!(
+            node.gpus.facts(gpu_a_id).unwrap().props.resource_locks,
+            [0, 0, 0]
+        );
+        assert!(node.server.is_firmware_only_mirror(client_h, sub_shared));
+        assert!(node.server.object(client_h, native_child).is_some());
+    }
+
+    #[test]
+    fn stale_mirror_ancestor_blocks_single_and_batch_fd_export() {
+        let mut node = ControlNode::<0, 0>::new();
+        let mut gpu = ga102_gpu();
+        let gpu_id = gpu.card.gpu_id;
+        gpu.facts = Some(crate::rmapi::gpu::GpuFacts::new(
+            0x1720_00a1,
+            0x2232_10de,
+            0,
+            0xa1,
+        ));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let owner = 0x6700u64;
+        let client_h = 0xc1d0_0670u32;
+        let caller = Caller {
+            pid: 61,
+            ..caller_for(owner)
+        };
+        alloc_root(&mut node, owner, client_h);
+
+        let dev = 0x0080_0670u32;
+        insert_test_class_entry(&mut node, client_h, dev, client_h, Kind::Device, gpu_id, 0);
+        assert_eq!(
+            node.ensure_server_device_mode(&caller, client_h, dev, false),
+            Ok(true)
+        );
+
+        let mut native_child = 0x0002_0670u32;
+        node.server
+            .import_resource(&caller, client_h, dev, &mut native_child, 0x2, 0x2, false)
+            .unwrap();
+        insert_test_class_entry(
+            &mut node,
+            client_h,
+            native_child,
+            dev,
+            Kind::BinaryApi,
+            gpu_id,
+            0x2,
+        );
+
+        let mut engine = NoEngine;
+        let mut os_ok = TrackOs {
+            export_fd: 55,
+            export_owner: 0x7701,
+            ..TrackOs::default()
+        };
+        assert_eq!(
+            node.uvm_may_use_object(&caller, client_h, native_child),
+            status::OK
+        );
+        assert_eq!(
+            node.export_slot(&mut os_ok, &mut engine, 0x7700, 0, client_h, native_child),
+            status::OK
+        );
+
+        let mut batch_top = [0u8; 32];
+        set_word(&mut batch_top, 0, client_h);
+        set_word(&mut batch_top, 4, client_h);
+        set_word(&mut batch_top, 8, CMD_OS_UNIX_EXPORT_OBJECTS_TO_FD);
+        set_quad(&mut batch_top, 16, 0x1000);
+        set_word(&mut batch_top, 24, 2128);
+        let mut batch_params = [0u8; 2128];
+        set_word(&mut batch_params, 0, 55); // fd
+        set_word(&mut batch_params, 4, 0); // hDevice = 0 (device_instance 0x20)
+        batch_params[8..10].copy_from_slice(&1u16.to_le_bytes()); // maxObjects
+        set_word(&mut batch_params, 0x4c, native_child); // handles[0]
+        batch_params[0x84c..0x84e].copy_from_slice(&1u16.to_le_bytes()); // numObjects
+        batch_params[0x84e..0x850].copy_from_slice(&0u16.to_le_bytes()); // index
+        let call = Call {
+            caller,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut writes = UserWrites::default();
+        assert_eq!(
+            node.execute_full(
+                &mut os_ok,
+                &mut engine,
+                &call,
+                &mut batch_top,
+                &mut batch_params,
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(word(&batch_top, 28), status::OK.0);
+        assert!(node.exports.find_fd(0x7701).is_some());
+
+        // Replace `dev` in `self.classes`; UVM, single export, and batch export must all fail closed.
+        let _ = node.classes.remove_entry(client_h, dev);
+        insert_test_class_entry(&mut node, client_h, dev, client_h, Kind::Device, gpu_id, 0);
+        assert_eq!(
+            node.uvm_may_use_object(&caller, client_h, native_child),
+            status::INVALID_OBJECT_PARENT
+        );
+        let mut os_stale = TrackOs {
+            export_fd: 56,
+            export_owner: 0x7703,
+            ..TrackOs::default()
+        };
+        assert_eq!(
+            node.export_slot(
+                &mut os_stale,
+                &mut engine,
+                0x7702,
+                0,
+                client_h,
+                native_child
+            ),
+            status::INVALID_OBJECT_PARENT
+        );
+        assert!(node.exports.find_slot(0x7702, 0).is_none());
+
+        set_word(&mut batch_params, 0, 56);
+        set_word(&mut batch_top, 28, 0);
+        assert_eq!(
+            node.execute_full(
+                &mut os_stale,
+                &mut engine,
+                &call,
+                &mut batch_top,
+                &mut batch_params,
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(word(&batch_top, 28), status::INVALID_OBJECT_PARENT.0);
+        assert!(node.exports.find_fd(0x7703).is_none());
     }
 }

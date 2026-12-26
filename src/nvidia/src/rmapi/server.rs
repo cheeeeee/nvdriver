@@ -1386,6 +1386,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             .filter(move |e| e.slot == slot)
             .map(|e| e.policy)
     }
+    /// Slot of a live resource `(client, handle)` in `self.resources`.
+    fn live_resource_slot(&self, client: u32, handle: u32) -> Option<usize> {
+        self.resource_slot(client, handle)
+            .filter(|slot| self.resources[*slot].is_some())
+    }
     /// Whether the active share list covering `(src_client, policy_handle)` contains a
     /// GPU-scoped (`RS_SHARE_TYPE_SMC_PARTITION` or `RS_SHARE_TYPE_GPU`) `REQUIRE` policy
     /// matching `right`.
@@ -1395,9 +1400,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         policy_handle: u32,
         right: u32,
     ) -> bool {
-        let policy_slot = self
-            .resource_slot(src_client, policy_handle)
-            .filter(|slot| self.resources[*slot].is_some());
+        let policy_slot = self.live_resource_slot(src_client, policy_handle);
         let is_gpu_require = |p: &SharePolicy| {
             p.action & client::SHARE_ACTION_REQUIRE != 0
                 && p.access_mask & right != 0
@@ -1453,9 +1456,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return status::INVALID_OBJECT_PARENT;
         }
         // RS_ACCESS_DEBUG on the object, not the right to duplicate it (kernel_sm_debugger_session.c:284-301)
-        let slot = self
-            .resource_slot(app, object)
-            .filter(|slot| self.resources[*slot].is_some());
+        let slot = self.live_resource_slot(app, object);
         if !self.may_share_from(caller, app, Some(root), slot, client::ACCESS_DEBUG, false) {
             return status::INSUFFICIENT_PERMISSIONS;
         }
@@ -1491,9 +1492,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         src_handle: u32,
         same_device: bool,
     ) -> bool {
-        let src_slot = self
-            .resource_slot(src_client, src_handle)
-            .filter(|slot| self.resources[*slot].is_some());
+        let src_slot = self.live_resource_slot(src_client, src_handle);
         if src_slot.is_some_and(|slot| {
             self.resources[slot]
                 .as_ref()
@@ -1522,9 +1521,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         source_internal_class: Option<u32>,
         same_device: bool,
     ) -> bool {
-        let policy_slot = self
-            .resource_slot(src_client, policy_handle)
-            .filter(|slot| self.resources[*slot].is_some());
+        let policy_slot = self.live_resource_slot(src_client, policy_handle);
         let source_override = Some(
             source_internal_class
                 .map_or(ShareSource::Client, Self::share_source_for_internal_class),
@@ -2227,6 +2224,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             .is_some_and(|res| res.firmware_only_mirror)
     }
 
+    /// Returns `true` when `(client, handle)` is a firmware-only mirror belonging to
+    /// `(gpu_id, entry_id)` (never matches `entry_id == 0` or a different GPU/entry).
+    #[inline(never)]
+    pub(crate) fn is_firmware_only_mirror_matching(
+        &self,
+        client: u32,
+        handle: u32,
+        gpu_id: u32,
+        entry_id: u64,
+    ) -> bool {
+        self.live_resource_slot(client, handle)
+            .and_then(|slot| self.resources[slot])
+            .is_some_and(|res| {
+                res.firmware_only_mirror
+                    && res.mirror_gpu_id == gpu_id
+                    && entry_id != 0
+                    && res.class_entry_id == entry_id
+            })
+    }
+
     /// Returns the captured `GpuClasses::entry_ids` value for a policy mirror (`0` otherwise).
     #[inline(never)]
     pub(crate) fn resource_class_entry_id(&self, client: u32, handle: u32) -> u64 {
@@ -2258,13 +2275,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// Returns `false` if absent, host-owned, or still has children.
     pub(crate) fn remove_policy_mirror_leaf(&mut self, client: u32, handle: u32) -> bool {
         self.remove_mirror_leaf_if(client, handle, |res| res.policy_only)
-    }
-
-    /// Removes a leaf firmware-only mirror `(client, handle)` (whether still policy-only or
-    /// promoted for host-side controls) without invoking destructors.
-    /// Returns `false` if absent, native, or still has children.
-    pub(crate) fn remove_firmware_only_mirror_leaf(&mut self, client: u32, handle: u32) -> bool {
-        self.remove_mirror_leaf_if(client, handle, |res| res.firmware_only_mirror)
     }
 
     /// Removes all leaf firmware-only mirrors tagged with `gpu_id` for non-skipped clients,
