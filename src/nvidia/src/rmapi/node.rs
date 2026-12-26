@@ -729,8 +729,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let src_class = src_resolved.map(|(cls, _)| cls);
         let server_meta = self.server.resource_meta(src_client, src_handle);
         let has_server = server_meta.is_some();
-        if src_class.is_some_and(server::is_non_copyable_class)
-            || server_meta.is_some_and(|(cls, _, _)| server::is_non_copyable_class(cls))
+        let is_mirror = has_server && self.server.is_firmware_only_mirror(src_client, src_handle);
+        // `Kind::ContextDma` and `Kind::SemaphoreSurface` store non-class identifiers in
+        // `Entry::instance`, so only check `src_class` for firmware-only/unmirrored sources
+        // of other kinds; native resources always use their `Server` class.
+        let entry_class_is_non_copyable = src_entry
+            .as_ref()
+            .is_some_and(|e| !matches!(e.kind, Kind::ContextDma | Kind::SemaphoreSurface))
+            && src_class.is_some_and(server::is_non_copyable_class);
+        if server_meta.is_some_and(|(cls, _, _)| server::is_non_copyable_class(cls))
+            || ((!has_server || is_mirror) && entry_class_is_non_copyable)
         {
             return false;
         }
@@ -740,7 +748,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             if !self.firmware_only_mirror_chain_matches(src_client, src_handle) {
                 return false;
             }
-            if !self.server.is_firmware_only_mirror(src_client, src_handle) {
+            if !is_mirror {
                 return self.server.may_dup_from_device(
                     caller,
                     dst_client.unwrap_or(0),
@@ -14282,6 +14290,37 @@ mod version_negotiation_tests {
             Some(dst_client),
             src_client,
             smc_h,
+            false
+        ));
+
+        // 5. Native class 0x2 ContextDma whose `Entry.instance` holds handle 0xc639 must use
+        // its Server class (0x2) and remain copyable.
+        let mut ctx_native = 0x0002_0685u32;
+        node.server
+            .import_resource(
+                &src_caller,
+                src_client,
+                dev,
+                &mut ctx_native,
+                0x2,
+                0x2,
+                false,
+            )
+            .unwrap();
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            ctx_native,
+            dev,
+            Kind::ContextDma,
+            gpu_id,
+            0xc639,
+        );
+        assert!(node.may_dup_source_device(
+            &src_caller,
+            Some(dst_client),
+            src_client,
+            ctx_native,
             false
         ));
     }
