@@ -4959,19 +4959,19 @@ fn destroy_listed_precomputes_confirmed_subtree_and_preserves_outside_class_link
         .may_dup_from_device_with_parent(&_stranger, 0, root, res19, false, |c, h| tree
             .class_parent(c, h)));
 
-    // Case 20: Unmodified child confirmed under an already-suspended parent must record
+    // Case 20: Unmodified child created/confirmed under an already-suspended parent must record
     // `pending_policy_reset` so an explicit grant issued during suspension is stripped when
     // the parent unsuspends.
     let (mut anc20, mut ch20) = (0x561u32, 0x562u32);
     server
         .import_resource(&owner, root, root, &mut anc20, 0x80, 0xe0ac20, false)
         .unwrap();
+    tree.parents.push((root, anc20, root));
+    server.suspend_share_policy_subtree_with(root, anc20, |c, h| tree.class_parent(c, h));
     server
         .import_resource(&owner, root, anc20, &mut ch20, 0x2, 0x2, false)
         .unwrap();
-    tree.parents
-        .extend([(root, anc20, root), (root, ch20, anc20)]);
-    server.suspend_share_policy_subtree_with(root, anc20, |c, h| tree.class_parent(c, h));
+    tree.parents.push((root, ch20, anc20));
     server.reset_confirmed_share_policy_with(root, anc20, ch20, |c, h| tree.class_parent(c, h));
     assert_eq!(
         server.share_resource_with(&owner, root, ch20, 0, 1, 0, ACCESS_DUP_OBJECT, |c, h| {
@@ -4982,6 +4982,48 @@ fn destroy_listed_precomputes_confirmed_subtree_and_preserves_outside_class_link
     server.clear_share_suspended_with(root, anc20, |c, h| tree.class_parent(c, h));
     assert!(
         !server.may_dup_from_device_with_parent(&_stranger, 0, root, ch20, false, |c, h| tree
+            .class_parent(c, h))
+    );
+
+    // Case 23: Ancestor-only suspension followed by explicit REQUIRE on a child, a first direct
+    // ambiguous free of that child, same-parent reuse, and restoring the ancestor grant must
+    // preserve the REQUIRE restriction and keep unauthorized duplication denied.
+    let (mut anc23, mut ch23) = (0x581u32, 0x582u32);
+    for (h, p, cls) in [(&mut anc23, root, 0x80u32), (&mut ch23, 0x581, 0x2)] {
+        let ic = if cls == 0x80 { 0xe0ac20 } else { cls };
+        server
+            .import_resource(&owner, root, p, h, cls, ic, false)
+            .unwrap();
+    }
+    tree.parents
+        .extend([(root, anc23, root), (root, ch23, anc23)]);
+    assert!(server.reserve_share_suspended(2));
+    server.suspend_share_policy_subtree_with(root, anc23, |c, h| tree.class_parent(c, h));
+    assert_eq!(
+        server.share_resource_with(
+            &owner,
+            root,
+            ch23,
+            root,
+            3,
+            u16::from(crate::rmapi::client::SHARE_ACTION_REQUIRE),
+            ACCESS_DUP_OBJECT,
+            |c, h| tree.class_parent(c, h),
+        ),
+        status::OK
+    );
+    server.suspend_share_policy_subtree_with(root, ch23, |c, h| tree.class_parent(c, h));
+    server.clear_share_suspended_with(root, ch23, |c, h| tree.class_parent(c, h));
+    server.clear_share_suspended_with(root, anc23, |c, h| tree.class_parent(c, h));
+    server.reset_confirmed_share_policy_with(root, anc23, ch23, |c, h| tree.class_parent(c, h));
+    assert_eq!(
+        server.share_resource_with(&owner, root, anc23, 0, 1, 0, ACCESS_DUP_OBJECT, |c, h| {
+            tree.class_parent(c, h)
+        }),
+        status::OK
+    );
+    assert!(
+        !server.may_dup_from_device_with_parent(&_stranger, 0, root, ch23, false, |c, h| tree
             .class_parent(c, h))
     );
 

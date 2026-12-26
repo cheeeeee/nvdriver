@@ -1952,8 +1952,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         handle: u32,
         parent_of: impl Fn(u32, u32) -> Option<u32>,
     ) {
-        let was_suspended = self.is_share_suspended(client, handle);
-        self.record_share_suspended(client, handle);
+        // Capture prior chain suspension before recording `handle` so newly added records
+        // never count as prior suspension for the target or its descendants.
+        let was_suspended = self.is_share_chain_suspended_with(client, handle, &parent_of);
         if let Some(slot) = self.resource_slot(client, handle) {
             self.suspend_resource_policies(client, slot, was_suspended);
         }
@@ -1986,10 +1987,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             if is_descendant {
                 let child_was_suspended =
-                    was_suspended || self.is_share_suspended(client, r_handle);
+                    self.is_share_chain_suspended_with(client, r_handle, &parent_of);
                 self.suspend_resource_policies(client, idx, child_was_suspended);
             }
         }
+        self.record_share_suspended(client, handle);
     }
 
     /// Suspends share authorization for all resources and the inherited `0xd04` `ShareList`
