@@ -4701,4 +4701,28 @@ fn destroy_listed_precomputes_confirmed_subtree_and_preserves_outside_class_link
         tree.destroyed
     );
     assert!(server.resource_meta(root, c13).is_some());
+
+    // Case 14: Equal `internal_class` with handles `a14 < b14 < c14`, native ancestry
+    // `root -> a14 -> c14 -> b14`, and confirmed ancestry `root -> a14 -> b14 -> c14`.
+    // Later sibling revisit `c14 -> b14` must not reverse confirmed order (`c14` before `b14`).
+    let (mut a14, mut b14, mut c14) = (0x501u32, 0x502u32, 0x503u32);
+    for (h, p) in [(&mut a14, root), (&mut c14, 0x501), (&mut b14, 0x503)] {
+        server
+            .import_resource(&owner, root, p, h, 0x2, 0x2, false)
+            .unwrap();
+    }
+    tree.parents
+        .extend([(root, a14, root), (root, b14, a14), (root, c14, b14)]);
+    server.reset_confirmed_share_policy_with(root, a14, b14, |c, h| tree.class_parent(c, h));
+    server.reset_confirmed_share_policy_with(root, b14, c14, |c, h| tree.class_parent(c, h));
+    tree.destroyed.clear();
+    assert!(server.free_object(root, a14, &mut tree));
+    let pos_c14 = tree.destroyed.iter().position(|&h| h == c14).unwrap();
+    let pos_b14 = tree.destroyed.iter().position(|&h| h == b14).unwrap();
+    let pos_a14 = tree.destroyed.iter().position(|&h| h == a14).unwrap();
+    assert!(
+        pos_c14 < pos_b14 && pos_b14 < pos_a14,
+        "expected c14 < b14 < a14, got {:?}",
+        tree.destroyed
+    );
 }

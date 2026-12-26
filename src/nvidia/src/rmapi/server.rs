@@ -3404,18 +3404,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         objects: &O,
         depth: u8,
         has_diverged: bool,
+        confirmed_edge: bool,
         active_path: &mut [u32; WALK_LEVELS as usize],
     ) {
         if depth >= WALK_LEVELS {
             return;
         }
         if let WalkTarget::Resource(slot) = target {
+            let slot_usize = slot as usize;
+            let already_linked = self.links[slot_usize + 1].next != (slot_usize + 1) as u32;
+            // Visit an unlinked native-only child for retention, but never let a later
+            // native-only sibling revisit reorder an already-placed confirmed subtree.
+            if !confirmed_edge && already_linked {
+                return;
+            }
             // Prevent cycles when combining native parent links with confirmed ancestry.
             if active_path[..usize::from(depth)].contains(&slot) {
                 return;
             }
             active_path[usize::from(depth)] = slot;
-            self.move_to_front(slot as usize);
+            self.move_to_front(slot_usize);
         }
         let start = self.order.len();
         let mut dependants = false;
@@ -3424,8 +3432,36 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             after = self.collect_related(target, dependants, after, depth, objects, has_diverged);
             let mut index = start;
             while index < self.order.len() {
-                let related = WalkTarget::Resource(self.order[index] as u32);
-                self.update_pending(related, objects, depth + 1, has_diverged, active_path);
+                let child_slot = self.order[index];
+                let child_confirmed = if !has_diverged || dependants {
+                    true
+                } else if let WalkTarget::Resource(parent_slot) = target {
+                    match (
+                        self.resources[parent_slot as usize].as_ref(),
+                        self.resources[child_slot].as_ref(),
+                    ) {
+                        (Some(parent), Some(child)) => {
+                            Self::first_server_confirmed_ancestor(
+                                &self.resources,
+                                &self.res_index,
+                                child,
+                                objects,
+                            ) == Some(parent.handle)
+                        }
+                        _ => true,
+                    }
+                } else {
+                    true
+                };
+                let related = WalkTarget::Resource(child_slot as u32);
+                self.update_pending(
+                    related,
+                    objects,
+                    depth + 1,
+                    has_diverged,
+                    child_confirmed,
+                    active_path,
+                );
                 index += 1;
             }
             while self.order.len() > start {
@@ -3473,6 +3509,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 objects,
                 1,
                 has_diverged,
+                true,
                 &mut active_path,
             ),
             None => self.update_pending(
@@ -3480,6 +3517,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 objects,
                 0,
                 has_diverged,
+                true,
                 &mut active_path,
             ),
         }
@@ -3499,6 +3537,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     objects,
                     1,
                     has_diverged,
+                    true,
                     &mut active_path,
                 );
             }
