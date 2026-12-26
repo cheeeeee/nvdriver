@@ -14398,4 +14398,117 @@ mod version_negotiation_tests {
             false
         ));
     }
+
+    #[test]
+    fn retire_mirror_preserves_inherited_require_for_child_compose() {
+        let mut node = ControlNode::<0, 0>::new();
+        let mut gpu = ga102_gpu();
+        let gpu_id = gpu.card.gpu_id;
+        gpu.facts = Some(crate::rmapi::gpu::GpuFacts::new(
+            0x1720_00a1,
+            0x2232_10de,
+            0,
+            0xa1,
+        ));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let (src_owner, dst_owner, other_owner) = (0x6900u64, 0x6901u64, 0x6902u64);
+        let (src_client, dst_client, other_client) =
+            (0xc1d0_0690u32, 0xc1d0_0691u32, 0xc1d0_0692u32);
+        let src_caller = Caller {
+            pid: 70,
+            ..caller_for(src_owner)
+        };
+        let dst_caller = Caller {
+            pid: 71,
+            ..caller_for(dst_owner)
+        };
+        let other_caller = Caller {
+            pid: 72,
+            ..caller_for(other_owner)
+        };
+        alloc_root(&mut node, src_owner, src_client);
+        alloc_root(&mut node, dst_owner, dst_client);
+        alloc_root(&mut node, other_owner, other_client);
+
+        let cli_grant = share_req(
+            src_client,
+            src_client,
+            0,
+            client::ACCESS_DUP_OBJECT,
+            1, // SHARE_TYPE_ALL
+            0,
+        );
+        let cli_req = share_req(
+            src_client,
+            src_client,
+            dst_client,
+            client::ACCESS_DUP_OBJECT,
+            client::SHARE_TYPE_CLIENT,
+            client::SHARE_ACTION_COMPOSE | client::SHARE_ACTION_REQUIRE,
+        );
+        assert_eq!(node.share_object(&src_caller, &cli_grant), status::OK);
+        assert_eq!(node.share_object(&src_caller, &cli_req), status::OK);
+
+        let dev = 0x0080_0690u32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            dev,
+            src_client,
+            Kind::Device,
+            gpu_id,
+            0,
+        );
+        assert_eq!(
+            node.ensure_server_device_mode(&src_caller, src_client, dev, false),
+            Ok(true)
+        );
+        let mut child = 0x0002_0690u32;
+        node.server
+            .import_resource(&src_caller, src_client, dev, &mut child, 0x2, 0x2, false)
+            .unwrap();
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            child,
+            dev,
+            Kind::BinaryApi,
+            gpu_id,
+            0x2,
+        );
+
+        node.retire_gsp_gpu_except(gpu_id, |_, _| false);
+        assert!(!node.may_dup_source_device(
+            &dst_caller,
+            Some(dst_client),
+            src_client,
+            child,
+            false
+        ));
+        let compose_grant = share_req(
+            src_client,
+            child,
+            0,
+            client::ACCESS_DUP_OBJECT,
+            1, // SHARE_TYPE_ALL
+            client::SHARE_ACTION_COMPOSE,
+        );
+        assert_eq!(node.share_object(&src_caller, &compose_grant), status::OK);
+        assert!(node.may_dup_source_device(
+            &dst_caller,
+            Some(dst_client),
+            src_client,
+            child,
+            false
+        ));
+        assert!(!node.may_dup_source_device(
+            &other_caller,
+            Some(other_client),
+            src_client,
+            child,
+            false
+        ));
+    }
 }
