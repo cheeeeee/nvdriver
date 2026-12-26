@@ -94,6 +94,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_node_unlock();
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_set_short_wait(pci: *mut c_void, fast: bool);
     fn nv_rs_v100_hbm_ndiv() -> u32;
     fn nv_rs_v100_hbm_ndiv_gen() -> u32;
     fn nv_rs_v100_hbm_ndiv_map_gen() -> u32;
@@ -165,7 +167,7 @@ unsafe extern "C" {
         applied_ndiv: u32,
         applied_khz: u32,
     );
-    fn nv_rs_power_floor_log(gpu_id: u32, floor_khz: u32, held: bool);
+    fn nv_rs_power_floor_log(gpu_id: u32, floor_khz: u32, held: bool, input_limits_unknown: bool);
     fn nv_rs_volt_scale_log(
         gpu_id: u32,
         load_st: u32,
@@ -630,6 +632,9 @@ struct Persist {
     /// The VBIOS limits of single power inputs, from `publish_vbios_limits_and_vf`.
     #[cfg(not(nv_rs_edu_guest))]
     input_limits: gv100_pmu_tables::PwrInputLimits,
+    /// The runtime could not read the VBIOS tables (stock divergence SD-186).
+    #[cfg(not(nv_rs_edu_guest))]
+    input_limits_unknown: bool,
     /// The power (mW) of the inputs in `input_limits`, from the last `pmu_power_record`.
     #[cfg(not(nv_rs_edu_guest))]
     input_power_mw: [u32; 4],
@@ -705,6 +710,7 @@ impl Persist {
                 (&raw mut (*place).replies_clean).write(false);
                 (&raw mut (*place).power_pacing).write(Default::default());
                 (&raw mut (*place).input_limits).write(Default::default());
+                (&raw mut (*place).input_limits_unknown).write(true);
                 (&raw mut (*place).input_power_mw).write([0; 4]);
                 (&raw mut (*place).input_limit_logged).write(false);
                 (&raw mut (*place).power_floor_logged).write(false);
@@ -3186,8 +3192,7 @@ fn run_runtime_engines(
                                     if lock_changed {
                                         tick_aux.last_clock_lock_epoch = cur_lock_epoch;
                                     }
-                                    let is_1hz_tick = tick_aux.slow_tick_div == 0;
-                                    tick_aux.slow_tick_div = (tick_aux.slow_tick_div + 1) % 5;
+                                    let is_1hz_tick = tick_aux.tick_pace.start();
                                     let target_pl_mw =
                                         crate::rmapi_node::gpu_power_limit_mw(this_gpu_id);
                                     let reported_pl_mw =
@@ -5039,6 +5044,14 @@ fn run_runtime_engines(
                                             }
                                         }
                                     }
+                                    // Over the limit: the next tick comes after 50 ms (stock
+                                    // divergence SD-186).
+                                    let fast = power_capping && tick_aux.power_cap_gov.wants_fast_tick();
+                                    if tick_aux.tick_pace.set_fast(fast) {
+                                        // SAFETY: `regs` retains the live PCI handle, and this is the
+                                        // runtime worker.
+                                        unsafe { nv_rs_runtime_set_short_wait(regs.pci_token(), fast) };
+                                    }
                                     // SAFETY: `regs` retains the live PCI handle. Parked ticks
                                     // use trylock so an RM ioctl waiting for this worker can proceed.
                                     unsafe {
@@ -5163,7 +5176,7 @@ fn run_runtime_engines(
 
 #[cfg(not(nv_rs_edu_guest))]
 struct TickAux {
-    slow_tick_div: u8,
+    tick_pace: nv_rs_core::gpu::thermal_power::TickPace,
     wake_pending: bool,
     wake_fallback_cap: u16,
     pending_idle_volt_ndiv: u16,
@@ -5203,7 +5216,8 @@ fn runtime_hbm_temperature(regs: &mut LockedGpuRegisters) -> Option<u8> {
     celsius
 }
 
-/// Reads HBM2 temperature every 200 ms and applies the memory power limit while active (stock divergence SD-231).
+/// Reads HBM2 temperature once per tick (normally 200 ms, and 50 ms during a power downstep)
+/// and applies the memory power limit while active (stock divergence SD-231).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_hbm_temp_and_limit(
@@ -5257,7 +5271,7 @@ fn runtime_init_tick_aux(
     // Stock's sum is 0 after GPU init (stock divergence SD-136); ours starts with the governor.
     crate::rmapi_node::reset_live_power_cap_time(init_gpu_id);
     let aux = field!(io, tick_aux).write(TickAux {
-        slow_tick_div: 0,
+        tick_pace: nv_rs_core::gpu::thermal_power::TickPace::default(),
         wake_pending: false,
         wake_fallback_cap: u16::MAX,
         pending_idle_volt_ndiv: 0,
@@ -5810,6 +5824,7 @@ fn publish_vbios_limits_and_vf(
         })
         .unwrap_or((false, None, None, Default::default()));
     *field!(io, input_limits) = input_limits;
+    *field!(io, input_limits_unknown) = !has_tables;
     *field!(io, input_limit_logged) = false;
     let memory_policy = vbios_limits.and_then(|_| {
         crate::rmapi_node::vbios_memory_power_policy(field!(io, pmu_vbios).as_ref()?.bytes())
@@ -7302,7 +7317,8 @@ fn pmu_has_input_limits(io: &mut PmuIo<'_, '_>) -> bool {
 /// Whether nothing watches the input limits of this board (stock divergence SD-186).
 #[cfg(not(nv_rs_edu_guest))]
 fn pmu_inputs_unwatched(io: &mut PmuIo<'_, '_>) -> bool {
-    field!(io, power_pacing).is_unwatched() && pmu_has_input_limits(io)
+    *field!(io, input_limits_unknown)
+        || (field!(io, power_pacing).is_unwatched() && pmu_has_input_limits(io))
 }
 
 /// Whether no sensor watches this board's input limits (stock divergence SD-186).
@@ -7325,7 +7341,7 @@ fn pmu_log_power_floor(io: &mut PmuIo<'_, '_>, unwatched: bool, req_gpc: u16) {
         *field!(io, power_floor_logged) = held;
         let floor_khz = nv_rs_core::gpu::gv100_p0_boost::ndiv_to_khz(floor);
         // SAFETY: the logger consumes only scalar values.
-        unsafe { nv_rs_power_floor_log(gpu_id, floor_khz, held) };
+        unsafe { nv_rs_power_floor_log(gpu_id, floor_khz, held, *field!(io, input_limits_unknown)) };
     }
 }
 

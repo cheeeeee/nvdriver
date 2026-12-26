@@ -329,8 +329,7 @@ pub fn sec2_boot_descriptor<'a>(
 /// The word `_nv028398rm` writes to the OS register: dword +c of a decoded
 /// loader descriptor record (`wpr_blob::gv100::SEC2_LOADER` for SEC2).
 pub fn loader_os_word(record: &[u8]) -> Option<u32> {
-    let word = record.get(0xc..0x10)?;
-    Some(u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+    crate::le::get::u32(record, 0xc)
 }
 
 fn refuse_common(falcon: &LsFalcon, environment: &Environment) -> Result<(), Error> {
@@ -499,7 +498,7 @@ fn dmem_write<S: Io>(
     for word in source.as_chunks::<4>().0 {
         io.write32(
             falcon.base.wrapping_add(flcn::DMEMD),
-            u32::from_le_bytes(*word),
+            crate::le::idx::u32(word, 0),
         )?;
         if checked && io.read32(falcon.base.wrapping_add(flcn::DMEMC))? & 0xe000_0000 != 0 {
             return Ok(DMEM_FAULT);
@@ -519,9 +518,8 @@ fn start_with_descriptor<S: Io>(
     // builds the descriptor, whose argument address is interface +40
     // (_nv028810rm): the DMEM size of Falcon+198 less interface +28.
     let dmem = wpr_blob::dmem_bytes(io.read32(base.wrapping_add(HWCFG))?);
-    // Byte by byte: the kernel build may not call the compiler's copy routine.
-    let mut descriptor: [u8; BOOT_DESCRIPTOR_BYTES] =
-        core::array::from_fn(|index| core::hint::black_box(boot.descriptor[index]));
+    let mut descriptor = [0u8; BOOT_DESCRIPTOR_BYTES];
+    crate::le::idx::copy(&mut descriptor, boot.descriptor);
     crate::le::idx::put_u32(&mut descriptor, DESCRIPTOR_ARGC, 1);
     crate::le::idx::put_u32(
         &mut descriptor,

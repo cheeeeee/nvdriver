@@ -26,10 +26,10 @@ pub(super) fn byte(data: &[u8], offset: u32) -> Result<u8, SafetyError> {
     Ok(read::<1>(data, offset)?[0])
 }
 pub(super) fn word(data: &[u8], offset: u32) -> Result<u16, SafetyError> {
-    Ok(u16::from_le_bytes(read(data, offset)?))
+    crate::le::get::u16(data, offset as usize).ok_or(SafetyError::Bounds)
 }
 pub(super) fn dword(data: &[u8], offset: u32) -> Result<u32, SafetyError> {
-    Ok(u32::from_le_bytes(read(data, offset)?))
+    crate::le::get::u32(data, offset as usize).ok_or(SafetyError::Bounds)
 }
 /// An expansion-image signature stock accepts: `55 AA`, `56 4E`, `77 BB`.
 pub fn is_image_signature(word: u32) -> bool {

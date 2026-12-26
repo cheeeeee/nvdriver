@@ -60,10 +60,13 @@ a new entry starts at SD-26.
 - **nvdriver**: `pmu_fbq::Transport` adds `FixedSurface::VoltRailSet` and tracks all cancelled live `0x0e/0x02` sequence IDs via `cancelled_volt_set_mask` (`Transport::has_unretired_voltage_set`, classified from the original outbound request before any wait or copy). Disjointness between `VoltRailSet`, `VoltRailStatus`, and live `0x0e/0x02` relies on the caller-tagging precondition: group `VOLT_RAIL` `CMD_SET` callers must explicitly pass `FixedSurface::VoltRailSet` (an unscoped group timeout leaves the `VoltRailSet` owner unset), and live `0x0e/0x02` callers must remain unscoped (scoping a live `0x0e/0x02` as `VoltRailSet` records both the `VoltRailSet` owner and the `cancelled_volt_set_mask` bit). `Transport::receive()` checks per-element MSGQ framing validity (`message.number == expected && checksum_ok`, independent of the saturating `irregular_messages` counter) before matching or retiring a mutating voltage owner (`VoltRailSet` or live `0x0e/0x02`): an active mutating voltage match refuses with `Err(INVALID_STATE)` before completing `pending`, while a corrupt late frame naming a cancelled mutating voltage owner is never retired or released — inside any `Transport::poll()` waiting pass (memory, queue, reply, or public `wait`, including its post-expiry pass; scope restored on every exit including errors), `receive()` retains the cancelled owner, keeps `ExecuteOutcome::irregular == true` (so `FAN_LOAD`/SD-28 still classifies as `Uncertain`, with no false ACK), and continues draining so clean replies and events (such as unload `DETACHED`) for other waiters complete normally, whereas direct `receive()`, IRQ service, and `try_acquire_*` refuse immediately with `Err(INVALID_STATE)`. Same-object reinit requires expected continuation `next_number` and refuses restarted-at-1 voltage replies. A generic `next_number` reset on `shut_down()` is held independently pending firmware/stock evidence. `Transport` further exposes `Transport::has_unretired_voltage_mutation_or_rail_set` (combined same-session live `0x0e/0x02` or `VoltRailSet` predicate), `Transport::try_acquire_voltage_set` (one bounded service pass shared with `try_acquire_fixed_surface`), `Transport::execute_outcome` (delegating to `execute_with_scratch_outcome`), and sticky `voltage_authority_lost` (`Transport::has_lost_voltage_authority`) latched in `shut_down()` before clearing records when an active or cancelled live `0x0e/0x02` or `VoltRailSet` is abandoned (rejecting voltage and `VoltRailSet` reacquisition with `Err(INVALID_STATE)` on the same `Transport` across `receive_init()` while leaving unrelated traffic and `VoltRailStatus` independent and keeping `has_failed()` unchanged), and `Transport::is_falcon_halted` / `Transport::mark_falcon_halted` (sticky validated PMU Falcon halt evidence separate from generic `has_failed()`, calling `mark_failed()` without clearing voltage debt or lost authority). On clean-framed late reply, `cancelled_mask` clears before `retire()` while fixed voltage surfaces (`VoltRailSet` and `VoltRailStatus`) and live-voltage tracking release only after `retire()` succeeds, so a late partial-retirement failure retains ownership (`VoltRailSet`, `VoltRailStatus`, or live `0x0e/0x02`) and keeps the retained sequence ID reserved in `sequence_in_use()` across 64-sequence wrap. Fan cooler and THERM surfaces release when the cancelled entry is taken, before `retire()`. Empty tracking or `has_lost_voltage_authority() == false` on a freshly constructed `Transport` does not prove retirement across a replaced transport or session boundary, and does not resolve FBQ wire stale-sequence aliases (`+0x14` carries no wire generation/cookie).
   For any MSGQ frame with a bad checksum, advance the previous expected message number by one after `MSGQ_TAIL` advances successfully. A rejected frame that stays queued leaves the expectation available for its next read. A checksum-valid frame still supplies its wire number for resynchronization.
   The runtime `pmu_handle_halted_cpuctl` records a validated CPUCTL halt even when FBQ has already failed. The existing ICD log runs only before FBQ has failed.
+  If the third `MSGQ_HEAD` read of `receive()` fails or is invalid, or a write of `MSGQ_TAIL` fails, put `next_number`,
+  `irregular_messages` and `execute_irregular` back before returning the error. The message is still queued.
 - **Why**: Prevent host overwrites of `SS_OFF_VOLT_RAIL_SET` (`0x1e5770`) while a cancelled `VOLT_RAIL` `CMD_SET` remains unretired, prevent a corrupt MSGQ element (whose checksum or sequence number is invalid and whose `+0x14` sequence byte may alias another owner) from falsely completing or retiring a mutating voltage command without aborting unrelated waiting passes (including `execute*` and public `wait`) on that consumed frame, expose exact per-sequence retirement visibility and copy/framing evidence for live `0x0e/0x02` voltage mutations without inferring release from counters, queue movement, or matching GET samples, block same-object voltage reacquisition after a dirty `shut_down()` sweeps away unretired voltage commands, and avoid clearing fixed-surface (`VoltRailSet`/`VoltRailStatus`) or live-voltage ownership on a failed late retirement while preserving generic reply matching, `FAN_LOAD` irregularity evidence, and `VoltRailStatus` reply validation, without setting `Transport::has_failed()`. Separately record validated PMU Falcon-halt evidence via `mark_falcon_halted()` so only explicit halt recording sets both `is_falcon_halted()` and `has_failed()` (without clearing voltage debt or lost authority), while plain `mark_failed()` and non-zero INIT status in `receive_init()` continue to set `has_failed()` alone, and voltage-tracking / dirty-shutdown paths do not set `has_failed()` or alter generic/`FAN_LOAD` behavior or `VoltRailStatus` framing. Counting a checksum-bad frame only after tail advancement lets a subsequent clean voltage reply match even after corrupted unrelated traffic.
+  Putting the bookkeeping back lets a clean reply that is still queued retire on a later read.
 - **Stock's likely reason**: Guess: stock relies on upper-layer RM serialization rather than transport-level fixed-surface or per-RPC-kind cancellation tracking, and treats MSGQ framing mismatches, queue-tail retirement errors, and `_nv052443rm` shutdown sweeps as diagnostic or non-latching.
 - **Suspect it when**: `try_acquire_voltage_set()` returns `STATE_IN_USE` after a timed-out live `0x0e/0x02` SET or `VoltRailSet`-scoped `VOLT_RAIL` SET, `try_acquire_fixed_surface(VoltRailSet)` or `execute_with_scratch_for_fixed_surface(..., VoltRailSet)` returns `STATE_IN_USE` while a timed-out `VoltRailSet`-scoped owner remains unretired (caller-tagged only: an unscoped live `0x0e/0x02` timeout alone does not block `VoltRailSet`-only acquire/execute, and an unscoped group `VOLT_RAIL` `CMD_SET` timeout does not attach `VoltRailSet` ownership), direct `receive()` / `try_acquire_*` / active mutating voltage `execute*` returns `Err(INVALID_STATE)` on an irregular MSGQ frame matching a mutating voltage owner (live `0x0e/0x02` or `VoltRailSet`-scoped), voltage or `VoltRailSet` reacquisition/execution returns `Err(INVALID_STATE)` after a dirty `shut_down()` on the same `Transport`, a waiting `execute*` or `wait()` pass drains a corrupt late voltage frame with `irregular == true` while the voltage owner stays held, `has_unretired_voltage_set()` remains `true` until a clean-framed late reply retires, or a late retirement with an unreadable queue head or invalid heap offset keeps `VoltRailSet`/`VoltRailStatus`/live-voltage tracking held and its sequence ID reserved while refusing duplicate re-retirement.
-- **Code**: `src/nvidia/src/gpu/pmu_fbq.rs` (`FixedSurface::VoltRailSet`, `Pending::is_mutating_voltage_command`, `Pending::is_mutating_voltage`, `Transport::has_unretired_voltage_set`, `Transport::has_unretired_voltage_mutation_or_rail_set`, `Transport::has_lost_voltage_authority`, `Transport::is_cancelled_mutating_voltage_owner`, `Transport::is_falcon_halted`, `Transport::mark_falcon_halted`, `Transport::try_acquire_voltage_set`, `Transport::execute_outcome`, `Transport::shut_down`, `Transport::poll`, `Transport::receive`, `Transport::sequence_in_use`, comments `stock divergence SD-36`).
+- **Code**: `src/nvidia/src/gpu/pmu_fbq.rs` (`FixedSurface::VoltRailSet`, `Pending::is_mutating_voltage_command`, `Pending::is_mutating_voltage`, `Transport::has_unretired_voltage_set`, `Transport::has_unretired_voltage_mutation_or_rail_set`, `Transport::has_lost_voltage_authority`, `Transport::is_cancelled_mutating_voltage_owner`, `Transport::is_falcon_halted`, `Transport::mark_falcon_halted`, `Transport::try_acquire_voltage_set`, `Transport::execute_outcome`, `Transport::shut_down`, `Transport::poll`, `Transport::receive`, `Transport::keep_queued`, `Transport::store_msgq_tail`, `Transport::sequence_in_use`, comments `stock divergence SD-36`).
 - **Status**: Open.
 
 ### SD-46 — Refuse `runtime_pmu_volt_load` retries before `THERM`/`VOLT_DEVICE` staging while `VOLT_RAIL` `CMD_SET` is unretired
@@ -2945,10 +2948,11 @@ a new entry starts at SD-26.
   control is confirmed, and keeps the last answer. A failed query replaces it. It is the last thing that a tick does,
   after the clock is set and the readings are published: a query without an answer holds the worker once, for the
   default RM timeout or until 4 s after the start of the tick, whichever ends first. A GR reset or an HSHUB update waits
-  only 5 s for the worker. With 2 s or less left until then, the tick skips the query and keeps the last answer. While
-  any PMU request that timed out has no answer, also one for the voltage or the power, queries are refused with 0x63:
-  they would fill the queue in about 14 s, and then each one would hold the worker. No query goes to a halted PMU, after
-  the fan close, or to a board without a fan session.
+  only 5 s for the worker. With 2 s or less left until then, the tick skips the query and keeps the last answer. After
+  2 s without a new answer the last one is dropped, in hwmon and in the RM node. While any PMU request that timed out
+  has no answer, also one for the voltage or the power, queries are refused with 0x63: they would fill the queue in
+  about 14 s, and then each one would hold the worker. No query goes to a halted PMU, after the fan close, or to a board
+  without a fan session.
 - **Stricter than stock:** a reply that is not complete and clean gives no speed (SD-28); stock takes the row if the
   status is 0. A row whose type is not the one that was set gives none either; stock copies the type byte unchecked
   (`0x464a0a`). A reply with a bad checksum or unexpected message number gives back the queue slot but keeps the fan
@@ -3084,18 +3088,28 @@ a new entry starts at SD-26.
   ROMs read that is the 1,001 W row. A Quadro has 66 W for input 0 and 175 W for inputs 1 and 2, a Tesla V100 PCIe 66
   W and 240 W. A balance row, which only the Quadro has, moves a PWM duty toward the input with more room (`0x143a1`).
   On two Quadros under load, input 0 had 27.4 % of the total with stock and 21.6 % with nvdriver; that this row is the
-  reason is inferred.
-- **nvdriver:** the 200 ms tick reads the inputs from the power copy-out and turns each limit into the total at which
+  reason is inferred. Its nominal period on the ROMs read is 20 ms: the base period of the table header times the count
+  of the row (`0x123d3`-`0x123f1`). A row that is late runs once, and the missed periods are skipped
+  (`0x15de5`-`0x15e1b`). A new limit of the core goes a set part of the way to the request (`0x13fa4`-`0x13fea`), with
+  the rows that stock sends down the whole way and up half of the rest. With an estimate of the power at a lower clock
+  (`0x14f3b`) the PMU then searches down for the clock that fits (`0x13c2c`), and sends RM a message only if a limit
+  has changed (`0x16d08`).
+- **nvdriver:** the runtime tick reads the inputs from the power copy-out and turns each limit into the total at which
   the input would reach it: limit * total / measured. `PowerCapGovernor` holds the total to the lowest of these and
   the power limit. There is no filter like stock's and no balancing, so a Quadro is held at up to about 223 W under
   heavy load, where stock was seen at up to 241 W. A row counts only if it requests a limit and is in mW, its limits
   are in order, its maximum is at most 1,000 W and its rated value at least 25 W. Rows of class 5 are not applied:
   stock programs them into the power sensor as hardware thresholds, in mA on the ROMs read. NVML and hwmon still
   report the limit on the total, and the clock reason is SW Power Cap for an input too.
+  If the runtime has no VBIOS image or cannot open its BIT P v2 data, and found no CPU-side INA3221, it caps the
+  requested graphics clock at 555 MHz. When BIT P opens, the driver proceeds to power-table parsing.
 - **Start of a load:** the cap acts after the first reading over a limit. Until the clock is low enough, a load can be
-  above a limit for a short time. In two card runs one of two Quadros read up to 192 W on inputs 1 and 2 and needed up
-  to 1.7 s to get below 175 W. With a limit of 200 W on the total, the total of both cards stayed above 200 W for 1.5
-  to 1.9 s. A warm card started higher. The PMU is read about five times a second, so a shorter peak would not be seen.
+  above a limit for a short time. While a reading is over a limit and the clock can go lower, the next tick comes after
+  50 ms, not 200 ms, with the same step for each tick (`TickPace`, `wants_fast_tick`). No start with a lowered clock was
+  found in stock; it reacts sooner and goes down in one step. Before the ticks of 50 ms, in two card runs one of two
+  Quadros read up to 192 W on inputs 1 and 2 and needed up to 1.7 s to get below 175 W. With a limit of 200 W on the
+  total, the total of both cards stayed above 200 W for 1.5 to 1.9 s. A warm card started higher. The PMU was read about
+  five times a second, so a shorter peak would not be seen.
 - **Without a reading:** a reading counts only if it has the total and every input with a limit; if one of them is
   missing, the whole reading has failed. Stock's PMU does the same: one channel without a sample ends its policy pass,
   it keeps its last limits and reads again at the next due time of the rows (`0x15f07`, `0x15fe1`). The driver must have
@@ -3112,8 +3126,8 @@ a new entry starts at SD-26.
   the lowest cap of the governor, the boot clock of 555 MHz, also while it is idle and if the PMU never gave a reading.
   A start that got no reading, including when the PMU is already dead or not ready before its power tables are due, does
   not raise the clock and seeds the governor at that floor. An idle clock set higher (`idle_pstate_gpc_khz` or a clock
-  lock) follows at the next one-second step, in which the governor for idle clocks works. A board whose PMU is not
-  asked, because the driver does not understand its tables, keeps its clock, also when the PMU halts. The clock reason
+  lock) follows at the next one-second step, in which the governor for idle clocks works. If BIT P v2 opens and gives
+  no usable input limits, a board whose PMU is not asked for a reading keeps its clock, even if the PMU halts. The clock reason
   is SW Power Cap. An idle GPU has none, also if the cap lowers its clock. Until the failure is known, the last cap
   stays. No read is sent while any request that timed out has no answer, also one for the voltage or the fan: that
   counts as a failed read at once. The driver reads again after 1, 2, 4 and at most 32 s, but only once all of them are
@@ -3207,10 +3221,10 @@ a new entry starts at SD-26.
   clear). It holds a PMU mutex (`0x24`, waits up to 50 ms for it) and does the accesses in a critical section. A stack
   that does not answer halts the PMU (`0x86f3`, `0x8baf`). A stack without an enabled partition counts as 0 C. In the
   first 300 ms after its start the PMU can report 0 C without asking (`0x8641`, `0x8737`).
-- **nvdriver:** the runtime worker does the same accesses every 200 ms, takes no mutex and can be interrupted between
-  them. When a stack does not answer there is no reading until the next tick. A stack without an enabled partition is
-  left out. Without a reading the reply of `0x2080853b` leaves the memory channel out of its mask, and NVML reports the
-  temperature as not supported.
+- **nvdriver:** the runtime worker does the same accesses once per tick (normally 200 ms, and 50 ms during a power
+  downstep), takes no mutex and can be interrupted between them. When a stack does not answer there is no reading
+  until the next tick. A stack without an enabled partition is left out. Without a reading the reply of `0x2080853b`
+  leaves the memory channel out of its mask, and NVML reports the temperature as not supported.
 - **Why:** nvdriver sends the PMU only the GPU's own thermal device, so nothing in the PMU uses the port.
 - **Stock's likely reason:** guess: the PMU's thermal and fan policies can use the value too.
 - **Suspect it when:** the memory temperature jumps or disappears after the PMU has been given a thermal device for the
@@ -3218,7 +3232,7 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/gpu/hbm_temperature.rs`, `runtime_hbm_temperature` in
   `src/nvidia/kernel/pmu_bringup.rs`. **Status:** open.
 
-### SD-231: the worker holds the memory of a GV100 at its temperature limit, five times a second
+### SD-231: the worker holds the memory of a GV100 at its temperature limit, once per tick
 
 - **Stock:** 580.178.04 parses the VBIOS thermal policy table (`_nv013046rm` `0x2a1070`, `_nv013096rm` `0x2a0ea0`) and
   sends its rows to the PMU (`_nv014583rm` `0x8dc0a0`). Every 100 ms the PMU reads the hottest HBM2 stack and evaluates
@@ -3229,9 +3243,10 @@ a new entry starts at SD-26.
   remembers the memory row's own request (`0x8575`–`0x85d0`). Stock reports `SW_THERMAL` (`0x20`; PMU `0x15b83`, `_nv015017rm` `0x867210`, `_nv050849rm` `0x868b00`).
   The enforced limit query (`0x2080a61f`, semantic row, `_nv051506rm` `0x9979fe`–`0x997a42`) reports the PMU's
   arbitrated output, including reductions from the memory row.
-- **nvdriver:** while active with temperature and power readings, the worker applies the memory row every 200 ms through
-  `PowerCapGovernor` (555 MHz floor, `SW_POWER_CAP` `0x4`). The GPU die keeps its fixed thermal steps.
-  The enforced limit query reports the user or board-default limit. The memory cap is applied inside the governor.
+- **nvdriver:** while active with temperature and power readings, the worker applies the memory row once per tick
+  (normally 200 ms, and 50 ms during a power downstep) through `PowerCapGovernor` (555 MHz floor, `SW_POWER_CAP`
+  `0x4`). The GPU die keeps its fixed thermal steps. The enforced limit query reports the user or board-default limit.
+  The memory cap is applied inside the governor.
 - **Why:** nvdriver sends the PMU neither the HBM2 thermal device (SD-230) nor a thermal policy.
 - **Stock's likely reason:** guess: the PMU keeps regulating even if the host CPU is busy or stalled.
 - **Suspect it when:** hot memory recovers slowly or stays above its limit on copy loads that need GPC below 555 MHz.

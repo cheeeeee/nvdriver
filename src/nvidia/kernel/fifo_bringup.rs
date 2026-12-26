@@ -205,13 +205,9 @@ fn software(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<Software
                 .map_err(|_| -95)?;
             let gpu = view.timeout_key();
             let mut software = view.parent.with_image(|image| {
-                let dword = |at: usize| {
-                    image
-                        .get(at..at + 4)
-                        .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-                };
+                let dword = |at: usize| nv_rs_core::le::get::u32(image, at);
                 let byte = |at: usize| image.get(at).is_some_and(|value| *value != 0);
-                let word_918 = u16::from_le_bytes([image[0x918], image[0x919]]);
+                let word_918 = nv_rs_core::le::idx::u16(image, 0x918);
                 Software {
                     default_us,
                     gpu,

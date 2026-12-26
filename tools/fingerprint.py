@@ -92,7 +92,7 @@ def sanitize(line: str, limit: int | None = MAX_LINE) -> str:
     trusted_name = test and (test["cargo"] or test[0].endswith(f".{name})"))
     line = BLOB.sub(lambda m: m[0] if trusted_name and m.end() <= test.end() and m[0] == name and SNAKE_CASE.fullmatch(m[0])
                     else "[redacted]", line)
-    line = line.replace("```", "'''").replace("@", "@​")
+    line = line.replace("```", "'''").replace("@", "@\u200b")
     return line[:limit]
 
 

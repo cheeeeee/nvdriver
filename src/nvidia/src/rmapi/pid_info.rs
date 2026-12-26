@@ -117,9 +117,7 @@ pub fn pid_info_begin(params: &mut [u8]) -> Result<usize, NvStatus> {
         put(params, entry + PID_INFO_SMC + 4, PARTITION_INVALID);
         let mut result = status::INVALID_ARGUMENT;
         if get(params, entry + 4) == INDEX_VIDEO_MEMORY_USAGE {
-            for b in params[entry + PID_INFO_DATA..entry + PID_INFO_SMC].iter_mut() {
-                *b = core::hint::black_box(0);
-            }
+            crate::le::idx::zero(&mut params[entry + PID_INFO_DATA..entry + PID_INFO_SMC]);
             if get(params, entry) != 0 {
                 result = status::OK;
             }

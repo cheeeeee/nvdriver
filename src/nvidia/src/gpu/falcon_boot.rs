@@ -167,7 +167,7 @@ impl<B: BootIo> Bootstrap<B> {
         let header = metadata
             .get(..16)
             .ok_or(Error::Bootloader(falcon_imem::Error::Bounds))?;
-        let bytes = u32::from_le_bytes(header[12..16].try_into().unwrap());
+        let bytes = crate::le::idx::u32(header, 12);
         if bytes & 255 != 0 {
             return Err(Error::Service(ServiceError::Executed(NvStatus(0x40))));
         }

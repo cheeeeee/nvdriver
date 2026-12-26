@@ -512,9 +512,7 @@ fn root_0104(params: &mut [u8]) -> NvStatus {
     zero_slice(&mut params[16..20]);
     let unk = b"Unknown\0";
     for base in [20usize, 52, 84, 116] {
-        for (i, &c) in unk.iter().enumerate() {
-            params[base + i] = core::hint::black_box(c);
-        }
+        crate::le::idx::copy(&mut params[base..base + unk.len()], unk);
     }
     zero_slice(&mut params[148..152]);
     status::OK

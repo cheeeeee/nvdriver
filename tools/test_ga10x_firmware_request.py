@@ -70,6 +70,10 @@ def extract_item(source: str, pattern: str) -> str:
     raise ValueError("unclosed declaration")
 
 
+def extract_le_get(source: str) -> str:
+    return extract_item(source, r"^pub(?:\(crate\))? mod get\b")
+
+
 FIXTURE = r'''
 #![allow(dead_code)]
 use core::{ffi::c_void, ptr};
@@ -1042,7 +1046,7 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
         "@FW_SPAN@": extract_item(core, r"^pub fn span\("),
         "@ALIGN_UP@": extract_item(core, r"^pub const fn align_up\("),
         "@FW_ERRNO@": extract_item(source, r"^fn fw_errno\("),
-        "@LE_GET@": extract_item(le, r"^pub\(crate\) mod get\b"),
+        "@LE_GET@": extract_le_get(le),
         "@REQUESTED@": extract_item(firmware, r"^pub\(crate\) struct Requested\b"),
         "@REQUEST_ALIAS@": alias.group().replace("use nv_rs_core::", "use crate::nv_rs_core::", 1),
         "@CONTAINER_DECLARATIONS@": "\n".join(containers),

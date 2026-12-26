@@ -49,7 +49,7 @@ impl<'a> Loader<'a> {
     pub fn load<R: RegisterIo>(&self, io: &mut R, descriptor: &[u8; 0x54]) -> Result<(), Error> {
         io.write32(BASE + 0x1c0, 0x0100_0000)?;
         for word in descriptor.as_chunks::<4>().0 {
-            io.write32(BASE + 0x1c4, u32::from_le_bytes(*word))?;
+            io.write32(BASE + 0x1c4, crate::le::idx::u32(word, 0))?;
         }
         let hardware = io.read32(BASE + 0x108)?;
         let (transfer, entry) =
