@@ -5138,6 +5138,27 @@ fn suspend_preserves_pending_reset_and_explicit_policy_and_resolver_fails_closed
                 .map(|&(_, _, p)| p)
         }
     }
+    impl Objects for ConfirmedTree {
+        fn construct(
+            &mut self,
+            _: &ObjectRef,
+            _: &'static ResourceDescriptor,
+            _: &mut [u8],
+            _: &Scope,
+        ) -> NvStatus {
+            status::OK
+        }
+        fn destruct(&mut self, object: &ObjectRef) {
+            self.parents
+                .retain(|&(c, h, _)| !(c == object.client && h == object.handle));
+        }
+        fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn class_parent(&self, client: u32, handle: u32) -> Option<u32> {
+            ConfirmedTree::class_parent(self, client, handle)
+        }
+    }
     let (mut server, _, owner, root, _b, _c, stranger) = share_fixture();
     let mut tree = ConfirmedTree::default();
 
@@ -5155,16 +5176,56 @@ fn suspend_preserves_pending_reset_and_explicit_policy_and_resolver_fails_closed
         .extend([(root, anc24, root), (root, ch24, anc24)]);
     assert!(server.reserve_share_suspended(2));
     server.suspend_share_policy_subtree_with(root, anc24, |c, h| tree.class_parent(c, h));
+    // Confirm same-parent reuse while `anc24` is suspended to create `pending_policy_reset`.
+    server.reset_confirmed_share_policy_with(root, anc24, ch24, |c, h| tree.class_parent(c, h));
+    // Suspend the already-suspended ancestor again, then issue a fresh grant during suspension.
+    server.suspend_share_policy_subtree_with(root, anc24, |c, h| tree.class_parent(c, h));
     assert_eq!(
         server.share_resource_with(&owner, root, ch24, 0, 1, 0, ACCESS_DUP_OBJECT, |c, h| {
             tree.class_parent(c, h)
         }),
         status::OK
     );
-    server.suspend_share_policy_subtree_with(root, anc24, |c, h| tree.class_parent(c, h));
     server.clear_share_suspended_with(root, anc24, |c, h| tree.class_parent(c, h));
     assert!(
         !server.may_dup_from_device_with_parent(&stranger, 0, root, ch24, false, |c, h| tree
+            .class_parent(c, h))
+    );
+
+    // Case 27: A handle with a retained child reused under an unsuspended parent (`pending_policy_reset`
+    // set) must keep that deferred reset across the first ambiguous free of its parent so a grant
+    // added during suspension is still stripped after unsuspension and child removal.
+    let (mut p27, mut h27, mut gc27) = (0x591u32, 0x592u32, 0x593u32);
+    server
+        .import_resource(&owner, root, root, &mut p27, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, p27, &mut h27, 0x2, 0x2, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, h27, &mut gc27, 0x2, 0x2, false)
+        .unwrap();
+    tree.parents
+        .extend([(root, p27, root), (root, h27, p27), (root, gc27, h27)]);
+    assert_eq!(
+        server.share_resource_with(&owner, root, h27, 0, 1, 0, ACCESS_DUP_OBJECT, |c, h| {
+            tree.class_parent(c, h)
+        }),
+        status::OK
+    );
+    server.reset_confirmed_share_policy_with(root, p27, h27, |c, h| tree.class_parent(c, h));
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree_with(root, p27, |c, h| tree.class_parent(c, h));
+    assert_eq!(
+        server.share_resource_with(&owner, root, h27, 0, 1, 0, ACCESS_DUP_OBJECT, |c, h| {
+            tree.class_parent(c, h)
+        }),
+        status::OK
+    );
+    server.clear_share_suspended_with(root, p27, |c, h| tree.class_parent(c, h));
+    assert!(server.free_object(root, gc27, &mut tree));
+    assert!(
+        !server.may_dup_from_device_with_parent(&stranger, 0, root, h27, false, |c, h| tree
             .class_parent(c, h))
     );
 

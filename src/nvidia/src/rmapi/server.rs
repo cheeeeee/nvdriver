@@ -1890,7 +1890,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// When the resource was still inheriting (`!share_modified`), copies `REQUIRE` entries
     /// from its active list first; falls back to client-wide overflow suspension on OOM.
     #[inline(never)]
-    fn suspend_resource_policies(&mut self, client: u32, slot: usize, preserve_explicit: bool) {
+    fn suspend_resource_policies(&mut self, client: u32, slot: usize) {
         let Some(was_modified) = self.resources[slot].as_ref().map(|r| r.share_modified) else {
             return;
         };
@@ -1966,13 +1966,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         if let Some(res) = self.resources[slot].as_mut() {
             res.share_modified = true;
-            // Preserve `pending_policy_reset` across repeated ambiguous frees while already
-            // suspended so deferred resets survive a second ancestor suspend, and preserve
-            // `explicit_share_policy` so pre-suspension REQUIRE/REVOKE restrictions survive
-            // confirmed same-parent reuse.
-            if !preserve_explicit {
-                res.pending_policy_reset = false;
-            }
+            // Preserve `pending_policy_reset` across both first and repeated suspensions so a
+            // deferred reset waiting on retained children or suspension is never lost, and
+            // preserve `explicit_share_policy` so pre-suspension REQUIRE/REVOKE restrictions
+            // survive confirmed same-parent reuse.
         }
     }
 
@@ -2001,11 +1998,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         handle: u32,
         parent_of: Option<&impl Fn(u32, u32) -> Option<u32>>,
     ) {
-        // Capture prior chain suspension before recording `handle` so newly added records
-        // never count as prior suspension for the target or its descendants.
-        let was_suspended = self.is_share_chain_suspended_opt(client, handle, parent_of);
         if let Some(slot) = self.resource_slot(client, handle) {
-            self.suspend_resource_policies(client, slot, was_suspended);
+            self.suspend_resource_policies(client, slot);
         }
         for idx in 0..self.resources.len() {
             let Some((r_client, r_handle)) =
@@ -2035,9 +2029,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 cur = parent;
             }
             if is_descendant {
-                let child_was_suspended =
-                    self.is_share_chain_suspended_opt(client, r_handle, parent_of);
-                self.suspend_resource_policies(client, idx, child_was_suspended);
+                self.suspend_resource_policies(client, idx);
             }
         }
         self.record_share_suspended(client, handle);
@@ -2050,17 +2042,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
 
     fn suspend_client_share_policies_inner(&mut self, client: u32, root_free: bool) {
-        let was_client_suspended = self.is_client_share_suspended(client);
         // Suspend resources before retiring client ShareList grants so unmodified resources
         // still copy any inherited REQUIRE restrictions as retired entries.
         for idx in 0..self.resources.len() {
-            if let Some(r_handle) = self.resources[idx]
+            if self.resources[idx]
                 .as_ref()
-                .filter(|r| r.client == client)
-                .map(|r| r.handle)
+                .is_some_and(|r| r.client == client)
             {
-                let preserve = was_client_suspended || self.is_share_suspended(client, r_handle);
-                self.suspend_resource_policies(client, idx, preserve);
+                self.suspend_resource_policies(client, idx);
             }
         }
         if let Some(slot) = self.client_slot(client) {
