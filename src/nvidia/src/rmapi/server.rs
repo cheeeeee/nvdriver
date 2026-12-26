@@ -1133,7 +1133,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             src_handle,
             right,
             same_device,
-            |_, _| None,
+            None::<&fn(u32, u32) -> Option<u32>>,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -1146,7 +1146,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         src_handle: u32,
         right: u32,
         same_device: bool,
-        parent_of: impl Fn(u32, u32) -> Option<u32>,
+        parent_of: Option<&impl Fn(u32, u32) -> Option<u32>>,
     ) -> bool {
         let src_pid = self.client_pid(src_client).unwrap_or(0);
         let same_process = caller.pid != 0 && src_pid == caller.pid;
@@ -1160,7 +1160,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let source = self.share_source(src_slot);
         let suspended = self.is_client_share_suspended(src_client)
             || (src_handle != 0
-                && self.is_share_chain_suspended_with(src_client, src_handle, parent_of));
+                && self.is_share_chain_suspended_opt(src_client, src_handle, parent_of));
         // otherwise only the object's active list decides (`_rsAccessGetSharedRights`): one list, so a plain share on
         // the object replaces what its client shares, and a COMPOSE on it keeps the client's REQUIRE policies it copied
         self.client_owned_by(src_client, caller)
@@ -1361,13 +1361,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         src_handle: u32,
         same_device: bool,
     ) -> bool {
-        self.may_dup_from_device_with_parent(
+        self.may_dup_from_device_opt(
             caller,
             dst_client,
             src_client,
             src_handle,
             same_device,
-            |_, _| None,
+            None::<&fn(u32, u32) -> Option<u32>>,
         )
     }
     /// [`Self::may_dup_from_device`] resolving ancestor links via `parent_of` when a handle has
@@ -1380,6 +1380,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         src_handle: u32,
         same_device: bool,
         parent_of: impl Fn(u32, u32) -> Option<u32>,
+    ) -> bool {
+        self.may_dup_from_device_opt(
+            caller,
+            dst_client,
+            src_client,
+            src_handle,
+            same_device,
+            Some(&parent_of),
+        )
+    }
+    fn may_dup_from_device_opt(
+        &self,
+        caller: &Caller,
+        dst_client: u32,
+        src_client: u32,
+        src_handle: u32,
+        same_device: bool,
+        parent_of: Option<&impl Fn(u32, u32) -> Option<u32>>,
     ) -> bool {
         let src_slot = self
             .resource_slot(src_client, src_handle)
@@ -1719,12 +1737,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         handle: u32,
         parent_of: &impl Fn(u32, u32) -> Option<u32>,
     ) -> Result<u32, ()> {
-        match self
-            .resource_slot(client, handle)
-            .and_then(|slot| self.resources[slot].as_ref())
-        {
-            Some(res) => Self::effective_resource_parent(res, parent_of),
-            None => parent_of(client, handle).ok_or(()),
+        self.effective_policy_parent_opt(client, handle, Some(parent_of))
+    }
+
+    fn effective_policy_parent_opt(
+        &self,
+        client: u32,
+        handle: u32,
+        parent_of: Option<&impl Fn(u32, u32) -> Option<u32>>,
+    ) -> Result<u32, ()> {
+        match (
+            self.resource_slot(client, handle)
+                .and_then(|slot| self.resources[slot].as_ref()),
+            parent_of,
+        ) {
+            (Some(res), Some(resolver)) => Self::effective_resource_parent(res, resolver),
+            (Some(res), None) if !res.policy_parent_diverged => Ok(res.parent),
+            (None, Some(resolver)) => resolver(client, handle).ok_or(()),
+            _ => Err(()),
         }
     }
 
@@ -1733,6 +1763,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         client: u32,
         handle: u32,
         parent_of: impl Fn(u32, u32) -> Option<u32>,
+    ) -> bool {
+        self.is_share_chain_suspended_opt(client, handle, Some(&parent_of))
+    }
+
+    fn is_share_chain_suspended_opt(
+        &self,
+        client: u32,
+        handle: u32,
+        parent_of: Option<&impl Fn(u32, u32) -> Option<u32>>,
     ) -> bool {
         if self.is_client_share_suspended(client) {
             return true;
@@ -1745,16 +1784,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             if self.is_share_suspended(client, cur) {
                 return true;
             }
-            let Ok(parent) = self.effective_policy_parent(client, cur, &parent_of) else {
-                // At step 0, a plain unmirrored handle queried without `parent_of` (e.g.
-                // `may_dup_from`) terminates once its own suspension record is checked; any
-                // missing diverged resource parent or missing intermediate parent fails closed.
-                let is_plain_unmirrored_leaf = step == 0
+            let Ok(parent) = self.effective_policy_parent_opt(client, cur, parent_of) else {
+                // Only when no ancestry resolver was supplied (e.g. `may_dup_from`) may an
+                // unmirrored handle terminate at step 0; a supplied resolver returning `None`
+                // must fail closed.
+                let unmirrored_without_resolver = step == 0
+                    && parent_of.is_none()
                     && self
                         .resource_slot(client, cur)
                         .and_then(|s| self.resources[s].as_ref())
                         .is_none();
-                return !is_plain_unmirrored_leaf;
+                return !unmirrored_without_resolver;
             };
             if parent == cur {
                 return false;
@@ -1926,12 +1966,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         if let Some(res) = self.resources[slot].as_mut() {
             res.share_modified = true;
-            res.pending_policy_reset = false;
-            // Preserve `explicit_share_policy` across repeated ambiguous frees while already
-            // suspended so an explicit REQUIRE/REVOKE issued during suspension isn't forgotten
-            // before confirmed reuse.
+            // Preserve `pending_policy_reset` across repeated ambiguous frees while already
+            // suspended so deferred resets survive a second ancestor suspend, and preserve
+            // `explicit_share_policy` so pre-suspension REQUIRE/REVOKE restrictions survive
+            // confirmed same-parent reuse.
             if !preserve_explicit {
-                res.explicit_share_policy = false;
+                res.pending_policy_reset = false;
             }
         }
     }
@@ -1940,7 +1980,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// after an ambiguous GSP object free so stale grants and inherited `0xd04` policies
     /// cannot authorize sharing until confirmed free or reallocation.
     pub fn suspend_share_policy_subtree(&mut self, client: u32, handle: u32) {
-        self.suspend_share_policy_subtree_with(client, handle, |_, _| None);
+        self.suspend_share_policy_subtree_opt(client, handle, None::<&fn(u32, u32) -> Option<u32>>);
     }
 
     /// Like [`Self::suspend_share_policy_subtree`], consulting `parent_of` whenever a
@@ -1952,9 +1992,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         handle: u32,
         parent_of: impl Fn(u32, u32) -> Option<u32>,
     ) {
+        self.suspend_share_policy_subtree_opt(client, handle, Some(&parent_of));
+    }
+
+    fn suspend_share_policy_subtree_opt(
+        &mut self,
+        client: u32,
+        handle: u32,
+        parent_of: Option<&impl Fn(u32, u32) -> Option<u32>>,
+    ) {
         // Capture prior chain suspension before recording `handle` so newly added records
         // never count as prior suspension for the target or its descendants.
-        let was_suspended = self.is_share_chain_suspended_with(client, handle, &parent_of);
+        let was_suspended = self.is_share_chain_suspended_opt(client, handle, parent_of);
         if let Some(slot) = self.resource_slot(client, handle) {
             self.suspend_resource_policies(client, slot, was_suspended);
         }
@@ -1973,7 +2022,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 // Unknown or over-deep chains already fail closed in
                 // `is_share_chain_suspended_with`; don't destructively mutate unrelated
                 // resources whose ancestry cannot be linked to `handle`.
-                let Ok(parent) = self.effective_policy_parent(client, cur, &parent_of) else {
+                let Ok(parent) = self.effective_policy_parent_opt(client, cur, parent_of) else {
                     break;
                 };
                 if parent == handle {
@@ -1987,7 +2036,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             if is_descendant {
                 let child_was_suspended =
-                    self.is_share_chain_suspended_with(client, r_handle, &parent_of);
+                    self.is_share_chain_suspended_opt(client, r_handle, parent_of);
                 self.suspend_resource_policies(client, idx, child_was_suspended);
             }
         }

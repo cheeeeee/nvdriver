@@ -4136,8 +4136,17 @@ fn unmirrored_child_under_suspended_ancestor_and_compose_preserves_require() {
     server.clear_share_suspended(root, rev_h);
     server.reset_confirmed_share_policy(root, 0x100, rev_h);
     assert!(!server.may_dup_from(&stranger, b, root, rev_h));
-    // And a plain replace followed by suspend + same-parent reuse (no share during suspension)
-    // still resets back to inherited policy cleanly.
+    // A second suspend + clear + same-parent reuse preserves the explicit REVOKE restriction;
+    // only after a plain grant replaces it does suspend + same-parent reuse revert to inherited.
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree(root, rev_h);
+    server.clear_share_suspended(root, rev_h);
+    server.reset_confirmed_share_policy(root, 0x100, rev_h);
+    assert!(!server.may_dup_from(&stranger, b, root, rev_h));
+    assert_eq!(
+        server.share_resource(&owner, root, rev_h, 0, 1, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
     assert!(server.reserve_share_suspended(1));
     server.suspend_share_policy_subtree(root, rev_h);
     server.clear_share_suspended(root, rev_h);
@@ -5112,4 +5121,90 @@ fn destroy_listed_precomputes_confirmed_subtree_and_preserves_outside_class_link
         "expected a18 before b18, got {:?}",
         tree.destroyed
     );
+}
+
+#[test]
+fn suspend_preserves_pending_reset_and_explicit_policy_and_resolver_fails_closed() {
+    #[derive(Default)]
+    struct ConfirmedTree {
+        parents: std::vec::Vec<(u32, u32, u32)>,
+    }
+    impl ConfirmedTree {
+        fn class_parent(&self, c: u32, h: u32) -> Option<u32> {
+            self.parents
+                .iter()
+                .rev()
+                .find(|(cl, obj, _)| *cl == c && *obj == h)
+                .map(|&(_, _, p)| p)
+        }
+    }
+    let (mut server, _, owner, root, _b, _c, stranger) = share_fixture();
+    let mut tree = ConfirmedTree::default();
+
+    // Case 24: A second ambiguous free on an already-suspended ancestor must preserve a child's
+    // `pending_policy_reset` so transient DUP grants issued during suspension are still stripped
+    // when the ancestor unsuspends.
+    let (mut anc24, mut ch24) = (0x581u32, 0x582u32);
+    server
+        .import_resource(&owner, root, root, &mut anc24, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, anc24, &mut ch24, 0x2, 0x2, false)
+        .unwrap();
+    tree.parents
+        .extend([(root, anc24, root), (root, ch24, anc24)]);
+    assert!(server.reserve_share_suspended(2));
+    server.suspend_share_policy_subtree_with(root, anc24, |c, h| tree.class_parent(c, h));
+    assert_eq!(
+        server.share_resource_with(&owner, root, ch24, 0, 1, 0, ACCESS_DUP_OBJECT, |c, h| {
+            tree.class_parent(c, h)
+        }),
+        status::OK
+    );
+    server.suspend_share_policy_subtree_with(root, anc24, |c, h| tree.class_parent(c, h));
+    server.clear_share_suspended_with(root, anc24, |c, h| tree.class_parent(c, h));
+    assert!(
+        !server.may_dup_from_device_with_parent(&stranger, 0, root, ch24, false, |c, h| tree
+            .class_parent(c, h))
+    );
+
+    // Case 25: Pre-suspension REQUIRE/REVOKE restriction must survive an ambiguous free and
+    // confirmed same-parent reuse instead of falling back to the wider client-root ALL grant.
+    let mut res25 = 0x583u32;
+    server
+        .import_resource(&owner, root, root, &mut res25, 0x2, 0x2, false)
+        .unwrap();
+    tree.parents.push((root, res25, root));
+    assert_eq!(
+        server.share_resource(&owner, root, root, 0, 1, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    assert_eq!(
+        server.share_resource_with(
+            &owner,
+            root,
+            res25,
+            0,
+            1,
+            u16::from(crate::rmapi::client::SHARE_ACTION_REVOKE),
+            ACCESS_DUP_OBJECT,
+            |c, h| tree.class_parent(c, h),
+        ),
+        status::OK
+    );
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree_with(root, res25, |c, h| tree.class_parent(c, h));
+    server.clear_share_suspended_with(root, res25, |c, h| tree.class_parent(c, h));
+    server.reset_confirmed_share_policy_with(root, root, res25, |c, h| tree.class_parent(c, h));
+    assert!(
+        !server.may_dup_from_device_with_parent(&stranger, 0, root, res25, false, |c, h| tree
+            .class_parent(c, h))
+    );
+
+    // Case 26: A supplied `parent_of` resolver returning `None` for an unmirrored handle at
+    // step 0 must fail closed, while queries without a resolver (`may_dup_from`) still return
+    // false once the handle's own suspension record is clear.
+    let unmirrored_missing = 0x5c00_9999u32;
+    assert!(server.is_share_chain_suspended_with(root, unmirrored_missing, |_, _| None));
+    assert!(server.may_dup_from(&stranger, 0, root, unmirrored_missing));
 }
