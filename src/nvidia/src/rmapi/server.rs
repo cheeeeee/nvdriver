@@ -396,6 +396,9 @@ struct Resource {
     /// `GpuClasses::entry_ids` identity captured when a policy-only mirror was imported,
     /// preventing same-class/same-parent handle reuse from inheriting or dropping a replacement.
     class_entry_id: u64,
+    /// GPU id recorded for a firmware-only mirror so GPU retirement still removes orphaned
+    /// mirrors whose `GpuClasses` entry was already removed.
+    mirror_gpu_id: u32,
     /// Number of live direct child resources (`parent == self.handle`), used to skip
     /// scanning the resource slab in `update_pending` for leaf objects.
     child_count: u32,
@@ -423,6 +426,7 @@ impl Resource {
             policy_only: false,
             firmware_only_mirror: false,
             class_entry_id: 0,
+            mirror_gpu_id: 0,
             child_count: 0,
         }
     }
@@ -1228,13 +1232,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             same_device,
         )
     }
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn dup_bypasses_share_policy(&self, caller: &Caller, src_client: u32) -> bool {
         let src_pid = self.client_pid(src_client).unwrap_or(0);
         let same_process = caller.pid != 0 && src_pid == caller.pid;
         self.client_owned_by(src_client, caller) || caller.admin || same_process
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn may_share_from_with_source(
         &self,
         caller: &Caller,
@@ -1723,6 +1727,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             policy_only: false,
             firmware_only_mirror: false,
             class_entry_id: 0,
+            mirror_gpu_id: 0,
             child_count: 0,
         };
         self.insert_resource_at(slot, dup, promote_ancestors);
@@ -2060,6 +2065,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             false,
             true,
             0,
+            0,
         )
     }
 
@@ -2075,6 +2081,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         class: u32,
         internal_class: u32,
         class_entry_id: u64,
+        mirror_gpu_id: u32,
     ) -> Result<ObjectRef, NvStatus> {
         self.import_resource_with_policy_mode(
             caller,
@@ -2087,6 +2094,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             true,
             false,
             class_entry_id,
+            mirror_gpu_id,
         )
     }
 
@@ -2115,6 +2123,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             false,
             false,
             0,
+            0,
         )
     }
 
@@ -2131,6 +2140,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         policy_only: bool,
         promote_ancestors: bool,
         class_entry_id: u64,
+        mirror_gpu_id: u32,
     ) -> Result<ObjectRef, NvStatus> {
         let Some(dst_client_slot) = self.client_slot(dst_client) else {
             return Err(status::INVALID_CLIENT);
@@ -2172,6 +2182,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         dup.policy_only = policy_only;
         dup.firmware_only_mirror = policy_only;
         dup.class_entry_id = if policy_only { class_entry_id } else { 0 };
+        dup.mirror_gpu_id = if policy_only { mirror_gpu_id } else { 0 };
         self.insert_resource_at(slot, dup, promote_ancestors && !policy_only);
         Ok(dup.object())
     }
@@ -2254,6 +2265,33 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// Returns `false` if absent, native, or still has children.
     pub(crate) fn remove_firmware_only_mirror_leaf(&mut self, client: u32, handle: u32) -> bool {
         self.remove_mirror_leaf_if(client, handle, |res| res.firmware_only_mirror)
+    }
+
+    /// Removes all leaf firmware-only mirrors tagged with `gpu_id` for non-skipped clients,
+    /// including orphaned mirrors whose `GpuClasses` entry has already been removed.
+    pub(crate) fn remove_firmware_only_mirror_leaves_on_gpu(
+        &mut self,
+        gpu_id: u32,
+        mut should_skip_client: impl FnMut(u32, Option<u64>) -> bool,
+    ) -> bool {
+        let mut removed = false;
+        for slot in 0..self.resources.len() {
+            let Some((client, _)) = self.resources[slot]
+                .as_ref()
+                .filter(|res| {
+                    res.firmware_only_mirror && res.mirror_gpu_id == gpu_id && res.child_count == 0
+                })
+                .map(|res| (res.client, res.handle))
+            else {
+                continue;
+            };
+            if should_skip_client(client, self.client_owner(client)) {
+                continue;
+            }
+            let _ = self.remove_resource_at(slot);
+            removed = true;
+        }
+        removed
     }
 
     /// Returns `true` when inserting a child under `(client, parent)` keeps the child's
@@ -4009,6 +4047,7 @@ mod dependant_order_tests {
                 policy_only: false,
                 firmware_only_mirror: false,
                 class_entry_id: 0,
+                mirror_gpu_id: 0,
                 child_count: 0,
             };
             if i % 17 == 0 {
