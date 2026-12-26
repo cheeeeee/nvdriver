@@ -393,6 +393,9 @@ struct Resource {
     /// Sticky marker set on policy-only mirrors so promoting them for host-side controls
     /// never makes a firmware-only object eligible for native `dup_object` or FD export.
     firmware_only_mirror: bool,
+    /// Set when a non-leaf firmware-only mirror is kept purely as a structural parent link
+    /// after its GPU session stopped, disabling host share authority from that ended session.
+    mirror_session_retired: bool,
     /// `GpuClasses::entry_ids` identity captured when a policy-only mirror was imported,
     /// preventing same-class/same-parent handle reuse from inheriting or dropping a replacement.
     class_entry_id: u64,
@@ -425,6 +428,7 @@ impl Resource {
             share_modified: false,
             policy_only: false,
             firmware_only_mirror: false,
+            mirror_session_retired: false,
             class_entry_id: 0,
             mirror_gpu_id: 0,
             child_count: 0,
@@ -1723,6 +1727,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             share_modified: false,
             policy_only: false,
             firmware_only_mirror: false,
+            mirror_session_retired: false,
             class_entry_id: 0,
             mirror_gpu_id: 0,
             child_count: 0,
@@ -2230,6 +2235,44 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.live_resource_slot(client, handle)
             .and_then(|slot| self.resources[slot])
             .is_some_and(|res| !res.firmware_only_mirror)
+    }
+
+    /// Returns `true` when `(client, handle)` is a retained non-leaf firmware-only mirror
+    /// whose originating GPU session has stopped.
+    #[inline(never)]
+    pub(crate) fn is_mirror_session_retired(&self, client: u32, handle: u32) -> bool {
+        self.live_resource_slot(client, handle)
+            .and_then(|slot| self.resources[slot])
+            .is_some_and(|res| res.mirror_session_retired)
+    }
+
+    /// Revokes host share authority from a retained non-leaf firmware-only mirror belonging to
+    /// `(gpu_id, entry_id)` while leaving its structural parent link intact for live descendants.
+    #[inline(never)]
+    pub(crate) fn retire_firmware_only_mirror_authority(
+        &mut self,
+        client: u32,
+        handle: u32,
+        gpu_id: u32,
+        entry_id: u64,
+    ) {
+        let Some(slot) = self.live_resource_slot(client, handle) else {
+            return;
+        };
+        let matches = self.resources[slot].as_ref().is_some_and(|res| {
+            res.firmware_only_mirror
+                && res.mirror_gpu_id == gpu_id
+                && entry_id != 0
+                && res.class_entry_id == entry_id
+        });
+        if !matches {
+            return;
+        }
+        self.remove_share_policies(slot, |p| p.action & client::SHARE_ACTION_REQUIRE == 0);
+        if let Some(res) = self.resources[slot].as_mut() {
+            res.share_modified = true;
+            res.mirror_session_retired = true;
+        }
     }
 
     /// Returns `true` when `(client, handle)` is a firmware-only mirror belonging to
@@ -4067,6 +4110,7 @@ mod dependant_order_tests {
                 share_modified: false,
                 policy_only: false,
                 firmware_only_mirror: false,
+                mirror_session_retired: false,
                 class_entry_id: 0,
                 mirror_gpu_id: 0,
                 child_count: 0,

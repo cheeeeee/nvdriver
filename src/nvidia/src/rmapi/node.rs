@@ -745,6 +745,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut policy_handle = src_handle;
         let mut resolved = true;
         if has_server {
+            if is_mirror
+                && self
+                    .server
+                    .is_mirror_session_retired(src_client, src_handle)
+            {
+                return false;
+            }
             if !self.firmware_only_mirror_chain_matches(src_client, src_handle) {
                 return false;
             }
@@ -2079,6 +2086,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return st;
         }
         if handle != 0 && handle != client {
+            if self.server.is_mirror_session_retired(client, handle) {
+                return status::OBJECT_NOT_FOUND;
+            }
             let has_server = self.server.resource_meta(client, handle).is_some();
             let class_entry = self.classes.find(client, handle);
             if has_server || class_entry.is_some() {
@@ -7951,18 +7961,30 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .remove_firmware_only_mirror_leaves_on_gpu(gpu_id, &mut should_skip_client)
         {}
         let mut gpu = self.gpus.facts_mut(gpu_id);
-        let server = &self.server;
+        let server = &mut self.server;
         self.classes.remove_gpu_except_entries_and(
             gpu_id,
             |entry, entry_id| {
-                should_skip_client(entry.client, server.client_owner(entry.client))
-                    || server.is_firmware_only_mirror_matching(
+                if should_skip_client(entry.client, server.client_owner(entry.client)) {
+                    return true;
+                }
+                if server.is_firmware_only_mirror_matching(
+                    entry.client,
+                    entry.handle,
+                    gpu_id,
+                    entry_id,
+                ) {
+                    // Preserve the structural parent link for live descendants while revoking
+                    // host share authority from the ended firmware session.
+                    server.retire_firmware_only_mirror_authority(
                         entry.client,
                         entry.handle,
                         gpu_id,
                         entry_id,
-                    )
-                    || server.is_live_native_resource(entry.client, entry.handle)
+                    );
+                    return true;
+                }
+                server.is_live_native_resource(entry.client, entry.handle)
             },
             |entry| {
                 if entry.kind == Kind::Subdevice {
@@ -14089,6 +14111,23 @@ mod version_negotiation_tests {
             gpu_id,
             0x2,
         );
+        let dev_grant = share_req(
+            src_client,
+            dev,
+            dst_client,
+            client::ACCESS_DUP_OBJECT,
+            client::SHARE_TYPE_CLIENT,
+            0,
+        );
+        assert_eq!(node.share_object(&src_caller, &dev_grant), status::OK);
+        assert!(node.may_dup_source_device(&dst_caller, Some(dst_client), src_client, dev, false));
+        assert!(node.may_dup_source_device(
+            &dst_caller,
+            Some(dst_client),
+            src_client,
+            native_child,
+            false
+        ));
         let mut skip_calls = 0usize;
         node.retire_gsp_gpu_except(gpu_id, |_, _| {
             skip_calls += 1;
@@ -14097,6 +14136,18 @@ mod version_negotiation_tests {
         assert_eq!(skip_calls, 2);
         assert!(node.server.object(src_client, native_child).is_some());
         assert!(node.classes.find(src_client, native_child).is_some());
+        assert!(!node.may_dup_source_device(&dst_caller, Some(dst_client), src_client, dev, false));
+        assert!(!node.may_dup_source_device(
+            &dst_caller,
+            Some(dst_client),
+            src_client,
+            native_child,
+            false
+        ));
+        assert_eq!(
+            node.share_object(&src_caller, &dev_grant),
+            status::OBJECT_NOT_FOUND
+        );
         let mut os = NoOs;
         let mut engine = NoEngine;
         assert_eq!(
@@ -14316,6 +14367,29 @@ mod version_negotiation_tests {
             gpu_id,
             0xc639,
         );
+        assert!(!node.may_dup_source_device(
+            &dst_caller,
+            Some(dst_client),
+            src_client,
+            ctx_native,
+            false
+        ));
+        let ctx_grant = share_req(
+            src_client,
+            ctx_native,
+            dst_client,
+            client::ACCESS_DUP_OBJECT,
+            client::SHARE_TYPE_CLIENT,
+            0,
+        );
+        assert_eq!(node.share_object(&src_caller, &ctx_grant), status::OK);
+        assert!(node.may_dup_source_device(
+            &dst_caller,
+            Some(dst_client),
+            src_client,
+            ctx_native,
+            false
+        ));
         assert!(node.may_dup_source_device(
             &src_caller,
             Some(dst_client),
