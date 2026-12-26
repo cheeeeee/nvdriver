@@ -4666,4 +4666,39 @@ fn destroy_listed_precomputes_confirmed_subtree_and_preserves_outside_class_link
     assert!(server.resource_meta(root, h12).is_none());
     assert_eq!(tree.destroyed.iter().filter(|&&h| h == h12).count(), 1);
     assert!(server.resource_meta(root, p12).is_some());
+
+    // Case 13: Native chain `root -> a13 -> b13 -> c13` and confirmed chain
+    // `root -> c13 -> u13 (class-only) -> a13 -> b13` form a cycle when combined.
+    // Freeing `a13` must not re-enter `a13` through `c13`: `b13` is destroyed before `a13`
+    // and `c13` is retained.
+    let (mut a13, mut b13, mut c13) = (0x11bu32, 0x21bu32, 0x31bu32);
+    let u13 = 0x41bu32;
+    for (h, p, cls) in [
+        (&mut a13, root, 0x80u32),
+        (&mut b13, 0x11b, 0x2),
+        (&mut c13, 0x21b, 0x2),
+    ] {
+        let ic = if cls == 0x80 { 0xe0ac20 } else { cls };
+        server
+            .import_resource(&owner, root, p, h, cls, ic, false)
+            .unwrap();
+    }
+    tree.parents.extend([
+        (root, c13, root),
+        (root, u13, c13),
+        (root, a13, u13),
+        (root, b13, a13),
+    ]);
+    server.reset_confirmed_share_policy_with(root, root, c13, |c, h| tree.class_parent(c, h));
+    server.reset_confirmed_share_policy_with(root, u13, a13, |c, h| tree.class_parent(c, h));
+    tree.destroyed.clear();
+    assert!(server.free_object(root, a13, &mut tree));
+    let pos_b = tree.destroyed.iter().position(|&h| h == b13).unwrap();
+    let pos_a = tree.destroyed.iter().position(|&h| h == a13).unwrap();
+    assert!(
+        pos_b < pos_a,
+        "expected b13 before a13, got {:?}",
+        tree.destroyed
+    );
+    assert!(server.resource_meta(root, c13).is_some());
 }
