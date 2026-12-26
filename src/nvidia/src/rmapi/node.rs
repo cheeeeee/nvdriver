@@ -13582,6 +13582,15 @@ mod version_negotiation_tests {
                 false,
             )
             .unwrap();
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            live_src,
+            src_client,
+            Kind::BinaryApi,
+            gpu_id,
+            0x2,
+        );
         let src_grant = share_req(
             src_client,
             live_src,
@@ -13591,6 +13600,37 @@ mod version_negotiation_tests {
             0,
         );
         assert_eq!(node.share_object(&src_caller, &src_grant), status::OK);
+
+        // First verify duplication succeeds under a live mirrored destination parent.
+        let dst_dev_ok = 0x0080_0547u32;
+        insert_test_class_entry(
+            &mut node,
+            dst_client,
+            dst_dev_ok,
+            dst_client,
+            Kind::Device,
+            gpu_id,
+            0,
+        );
+        assert_eq!(
+            node.ensure_server_device_mode(&dst_caller, dst_client, dst_dev_ok, false),
+            Ok(true)
+        );
+        let mut ok_dup_top = [0u8; 20];
+        let ok_dup_handle = 0x0002_0549u32;
+        ok_dup_top[0..4].copy_from_slice(&dst_client.to_le_bytes());
+        ok_dup_top[4..8].copy_from_slice(&dst_dev_ok.to_le_bytes());
+        ok_dup_top[8..12].copy_from_slice(&ok_dup_handle.to_le_bytes());
+        ok_dup_top[12..16].copy_from_slice(&src_client.to_le_bytes());
+        ok_dup_top[16..20].copy_from_slice(&live_src.to_le_bytes());
+        assert_eq!(
+            node.dup_object(&mut dup_os, &mut dup_engine, &dst_caller, &mut ok_dup_top),
+            status::OK
+        );
+        assert!(node.server.object(dst_client, ok_dup_handle).is_some());
+        assert!(!node.server.is_policy_mirror(dst_client, dst_dev_ok));
+
+        // Now replace `dst_dev` in `self.classes`; dup must fail with OBJECT_NOT_FOUND.
         let dst_dev = 0x0080_0549u32;
         insert_test_class_entry(
             &mut node,
