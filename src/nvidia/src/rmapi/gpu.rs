@@ -11812,7 +11812,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn remove_gpu_except_entries(
         &mut self,
         gpu_id: u32,
+        should_skip: impl FnMut(&Entry, u64) -> bool,
+    ) {
+        self.remove_gpu_except_entries_and(gpu_id, should_skip, |_| {});
+    }
+    /// Removes all `GpuClasses` entries on `gpu_id` except those selected by `should_skip`,
+    /// invoking `on_remove` once for each removed entry.
+    pub fn remove_gpu_except_entries_and(
+        &mut self,
+        gpu_id: u32,
         mut should_skip: impl FnMut(&Entry, u64) -> bool,
+        mut on_remove: impl FnMut(&Entry),
     ) {
         if gpu_id == 0 {
             return;
@@ -11821,6 +11831,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         for idx in 0..self.entries.len() {
             if let Some(entry) = self.entries[idx] {
                 if entry.gpu_id == gpu_id && !should_skip(&entry, self.entry_ids.get(idx)) {
+                    on_remove(&entry);
                     let _ = self.entries.clear_slot(idx);
                     self.unindex_entry(idx, &entry);
                     let (c, h) = (entry.client, entry.handle);
@@ -15511,8 +15522,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     object.parent,
                     object.class,
                     class_entry_id,
-                ) && !matches!(e.kind, Kind::ContextDma | Kind::SemaphoreSurface)
-                    && (object.class != 0 || e.kind == Kind::BinaryApi)
+                )
             })
     }
 

@@ -2224,6 +2224,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             .is_some_and(|res| res.firmware_only_mirror)
     }
 
+    /// Returns `true` when `(client, handle)` is a live non-mirror (host-native) resource.
+    #[inline(never)]
+    pub(crate) fn is_live_native_resource(&self, client: u32, handle: u32) -> bool {
+        self.live_resource_slot(client, handle)
+            .and_then(|slot| self.resources[slot])
+            .is_some_and(|res| !res.firmware_only_mirror)
+    }
+
     /// Returns `true` when `(client, handle)` is a firmware-only mirror belonging to
     /// `(gpu_id, entry_id)` (never matches `entry_id == 0` or a different GPU/entry).
     #[inline(never)]
@@ -3325,10 +3333,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             };
             let object = resource.object();
             let real_free = self.is_freed(slot, target);
-            let nested = if resource.policy_only || resource.firmware_only_mirror {
-                None
-            } else {
+            let nested_allowed = !(resource.policy_only || resource.firmware_only_mirror)
+                || ((!resource.policy_only || real_free)
+                    && objects.matches_firmware_only_mirror(&object, resource.class_entry_id));
+            let nested = if nested_allowed {
                 objects.nested_free(&object)
+            } else {
+                None
             };
             if real_free {
                 let _ = self.remove_resource_at(slot);
