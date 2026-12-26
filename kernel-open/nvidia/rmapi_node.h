@@ -118,6 +118,8 @@ void nv_rs_rmapi_restore_runtime_bar1_seq(u32 gpu_id, u64 expected_seq);
 void nv_rs_rmapi_rollback_runtime_bar1_seq(u32 gpu_id, u64 expected_seq);
 void nv_rs_rmapi_block_pm_bar1_admission(u32 gpu_id);
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
+u64 nv_rs_rmapi_pm_bar1_gen(u32 gpu_id);
+bool nv_rs_rmapi_runtime_userd_ready_pm_gen(u32 gpu_id, u64 expected_pm_gen);
 void nv_rs_rmapi_schedule_revoke_lost(u32 gpu_id);
 void nv_rs_rmapi_dyn_bar1_ready(u32 gpu_id, u64 static_end);
 void nv_rs_rmapi_bar1_static_ready(u32 gpu_id, u64 static_end);

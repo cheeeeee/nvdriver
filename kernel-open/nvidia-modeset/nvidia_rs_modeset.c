@@ -3445,8 +3445,11 @@ static bool kms_restore_mem_bar1_revokers(u32 gpu_id, struct nv_rs_kms_memory *m
 	mutex_unlock(&mem->bar1_lock);
 	if (!keep_revoked) {
 		list_for_each_entry(rev, &mem->bar1_revokers, link) {
-			if (rev->restore)
-				rev->restore(rev);
+			if (rev->restore &&
+			    rev->restore(rev, has_deadline, deadline) != 0) {
+				mutex_unlock(&mem->bar1_revoke_lock);
+				return false;
+			}
 		}
 	}
 	mutex_unlock(&mem->bar1_revoke_lock);

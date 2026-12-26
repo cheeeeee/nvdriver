@@ -200,6 +200,8 @@ int nv_rs_dmabuf_ext_commit_bar1_until(struct dma_buf *dmabuf,
                                        bool permanent,
                                        bool has_deadline,
                                        unsigned long deadline);
+int nv_rs_dmabuf_ext_restore_bar1_until(struct nv_rs_dmabuf_priv *priv,
+                                        bool has_deadline, unsigned long deadline);
 void nv_rs_dmabuf_ext_restore_bar1(struct nv_rs_dmabuf_priv *priv);
 void nv_rs_dmabuf_ext_release(struct nv_rs_dmabuf_priv *priv);
 

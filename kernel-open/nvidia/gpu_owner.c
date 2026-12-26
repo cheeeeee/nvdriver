@@ -47,6 +47,8 @@ extern void nv_rs_rmapi_restore_runtime_bar1(u32 gpu_id);
 extern u64 nv_rs_rmapi_runtime_bar1_seq(u32 gpu_id);
 extern void nv_rs_rmapi_restore_runtime_bar1_seq(u32 gpu_id, u64 expected_seq);
 extern void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
+extern u64 nv_rs_rmapi_pm_bar1_gen(u32 gpu_id);
+extern bool nv_rs_rmapi_runtime_userd_ready_pm_gen(u32 gpu_id, u64 expected_pm_gen);
 extern bool nv_rs_rmapi_pm_lost_latched(u32 gpu_id);
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
@@ -78,6 +80,7 @@ struct nv_rs_gpu_owner {
     bool runtime_stop_req;
     bool runtime_stopping;
     bool aer_recovering;
+    bool aer_drain_ok;
     struct mutex runtime_gr_reset_lock;
     spinlock_t runtime_gr_reset_spin; /* also held while either request is posted */
     atomic_t runtime_gr_reset_state; /* 0=idle, 1=pending, 2=in_flight, 3=preparing */
@@ -2024,13 +2027,21 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         u32 gpu_id = nv_rs_pci_gpu_id(pci);
 
         if (nv_rs_rmapi_pm_lost_latched(gpu_id)) {
+            u64 pm_gen = nv_rs_rmapi_pm_bar1_gen(gpu_id);
+
             if (!nv_rs_gpu_owner_pm_lost_verified(owner, gpu_id)) {
                 mutex_unlock(&owner->runtime_lock);
                 nv_rs_pci_power_put(pci);
                 nv_rs_pci_put(pci);
                 return -EIO;
             }
-            nv_rs_rmapi_runtime_userd_ready(gpu_id, true);
+            if (smp_load_acquire(&owner->aer_recovering) ||
+                !nv_rs_rmapi_runtime_userd_ready_pm_gen(gpu_id, pm_gen)) {
+                mutex_unlock(&owner->runtime_lock);
+                nv_rs_pci_power_put(pci);
+                nv_rs_pci_put(pci);
+                return -EAGAIN;
+            }
         }
     }
     atomic_inc(&owner->runtime_starting);
@@ -2245,6 +2256,18 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
     if (!owner)
         return;
     smp_store_release(&owner->aer_recovering, recovering);
+}
+void nv_rs_gpu_owner_set_aer_drain_ok(struct nv_rs_gpu_owner *owner, bool ok)
+{
+    if (!owner)
+        return;
+    smp_store_release(&owner->aer_drain_ok, ok);
+}
+bool nv_rs_gpu_owner_aer_drain_ok(struct nv_rs_gpu_owner *owner)
+{
+    if (!owner)
+        return false;
+    return smp_load_acquire(&owner->aer_drain_ok);
 }
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {

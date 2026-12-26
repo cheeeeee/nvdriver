@@ -156,7 +156,7 @@ int main(void)
     assert(limit == 0);
 
     assert(nv_rs_rmapi_runtime_userd_ready_until(gpu_id, true, false, 0,
-                                                 false, 0, false, 0) == 0);
+                                                 false, 0, false, 0, NULL) == 0);
     limit = 0;
     assert(nv_rs_rmapi_pdev_bar1_static_limit(&pdev, &limit));
     assert(limit == static_end);
@@ -176,7 +176,7 @@ int main(void)
     assert(nv_rs_rmapi_gpu_nodes[0].dyn_bar1_static_end == 0);
     assert(revoke_dyn_calls == 1);
     assert(nv_rs_rmapi_runtime_userd_ready_until(gpu_id, true, false, 0,
-                                                 false, 0, false, 0) == 0);
+                                                 false, 0, false, 0, NULL) == 0);
     limit = 0xdeadULL;
     assert(nv_rs_rmapi_pdev_bar1_static_limit(&pdev, &limit));
     assert(limit == 0);

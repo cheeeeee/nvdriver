@@ -189,7 +189,8 @@ struct nv_rs_kms_bar1_revoker {
 		      bool permanent);
 	int (*commit)(struct nv_rs_kms_bar1_revoker *rev, bool permanent,
 		      bool has_deadline, unsigned long deadline);
-	void (*restore)(struct nv_rs_kms_bar1_revoker *rev);
+	int (*restore)(struct nv_rs_kms_bar1_revoker *rev, bool has_deadline,
+		       unsigned long deadline);
 };
 
 struct nv_rs_kms_memory {

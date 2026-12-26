@@ -11461,10 +11461,15 @@ int nv_rs_rmapi_quiesce_runtime_bar1(u32 gpu_id)
 static int nv_rs_rmapi_runtime_userd_ready_until(u32 gpu_id, bool verified_pm_resume,
                                                  bool has_deadline, unsigned long deadline,
                                                  bool check_pm_gen, u64 expected_pm_gen,
-                                                 bool check_runtime_seq, u64 expected_runtime_seq)
+                                                 bool check_runtime_seq, u64 expected_runtime_seq,
+                                                 bool *out_matched)
 {
     unsigned long flags;
+    bool matched = false;
     int i;
+
+    if (out_matched)
+        *out_matched = false;
 
     if (has_deadline) {
         if (!time_after(deadline, jiffies) ||
@@ -11488,6 +11493,7 @@ static int nv_rs_rmapi_runtime_userd_ready_until(u32 gpu_id, bool verified_pm_re
             continue;
         if (check_runtime_seq && node->runtime_bar1_seq != expected_runtime_seq)
             continue;
+        matched = true;
         if (verified_pm_resume) {
             node->dyn_bar1_pm_lost = false;
             node->dyn_bar1_runtime_quiescing = false;
@@ -11504,6 +11510,8 @@ static int nv_rs_rmapi_runtime_userd_ready_until(u32 gpu_id, bool verified_pm_re
         }
     }
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (out_matched)
+        *out_matched = matched;
     mutex_unlock(&nv_rs_rmapi_userd_lock);
     mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
     return 0;
@@ -11512,7 +11520,36 @@ static int nv_rs_rmapi_runtime_userd_ready_until(u32 gpu_id, bool verified_pm_re
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume)
 {
     (void)nv_rs_rmapi_runtime_userd_ready_until(gpu_id, verified_pm_resume, false, 0,
-                                                false, 0, false, 0);
+                                                false, 0, false, 0, NULL);
+}
+
+u64 nv_rs_rmapi_pm_bar1_gen(u32 gpu_id)
+{
+    unsigned long flags;
+    u64 gen = 0;
+    int i;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
+
+        if (node->live && node->gpu_id == gpu_id) {
+            gen = node->pm_bar1_gen;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return gen;
+}
+
+bool nv_rs_rmapi_runtime_userd_ready_pm_gen(u32 gpu_id, u64 expected_pm_gen)
+{
+    bool matched = false;
+
+    (void)nv_rs_rmapi_runtime_userd_ready_until(gpu_id, true, false, 0,
+                                                true, expected_pm_gen, false, 0,
+                                                &matched);
+    return matched;
 }
 
 /* Returns the init-namespace TGID (stable across PID namespaces) for TSG nice tracking. */
@@ -13988,7 +14025,7 @@ static void nv_rs_pm_bar1_rollback_work_fn(struct work_struct *work)
     if (ops & NV_RS_PM_ROLLBACK_USERD_READY)
         (void)nv_rs_rmapi_runtime_userd_ready_until(gpu_id, false, false, 0,
                                                     true, expected_pm_gen,
-                                                    true, expected_runtime_seq);
+                                                    true, expected_runtime_seq, NULL);
     if (ops & NV_RS_PM_ROLLBACK_CANCEL_QUIESCE)
         (void)nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(gpu_id, false, 0,
                                                         true, expected_pm_gen,
@@ -14662,7 +14699,7 @@ void nv_rs_rmapi_rollback_pm_bar1_bounded(u32 gpu_id, unsigned long deadline,
         if (restore_runtime) {
             if (nv_rs_rmapi_runtime_userd_ready_until(gpu_id, false, true, deadline,
                                                       true, expected_pm_gen,
-                                                      true, expected_runtime_seq) != 0)
+                                                      true, expected_runtime_seq, NULL) != 0)
                 pending_ops |= NV_RS_PM_ROLLBACK_USERD_READY;
             if (nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(gpu_id, true, deadline,
                                                           true, expected_pm_gen,

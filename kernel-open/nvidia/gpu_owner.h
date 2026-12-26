@@ -143,6 +143,8 @@ bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
  * worker clears it before it drops the lease, so read it after the reference count. */
 const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
+void nv_rs_gpu_owner_set_aer_drain_ok(struct nv_rs_gpu_owner *owner, bool ok);
+bool nv_rs_gpu_owner_aer_drain_ok(struct nv_rs_gpu_owner *owner);
 int nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
 void nv_rs_runtime_set_short_wait(struct nv_rs_pci *pci, bool fast);

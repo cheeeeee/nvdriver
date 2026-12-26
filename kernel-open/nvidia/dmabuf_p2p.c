@@ -3329,14 +3329,29 @@ void nv_rs_dmabuf_ext_commit_bar1(struct nv_rs_dmabuf_priv *priv, bool permanent
 }
 EXPORT_SYMBOL(nv_rs_dmabuf_ext_commit_bar1);
 
-void nv_rs_dmabuf_ext_restore_bar1(struct nv_rs_dmabuf_priv *priv)
+int nv_rs_dmabuf_ext_restore_bar1_until(struct nv_rs_dmabuf_priv *priv,
+                                        bool has_deadline,
+                                        unsigned long deadline)
 {
     if (!priv)
-        return;
-    mutex_lock(&priv->lock);
+        return 0;
+    if (has_deadline) {
+        if (!time_after(deadline, jiffies) ||
+            !nv_rs_dmabuf_mutex_lock_until(&priv->lock, deadline))
+            return -EBUSY;
+    } else {
+        mutex_lock(&priv->lock);
+    }
     if (!priv->revoked)
         WRITE_ONCE(priv->suspended, false);
     mutex_unlock(&priv->lock);
+    return 0;
+}
+EXPORT_SYMBOL(nv_rs_dmabuf_ext_restore_bar1_until);
+
+void nv_rs_dmabuf_ext_restore_bar1(struct nv_rs_dmabuf_priv *priv)
+{
+    (void)nv_rs_dmabuf_ext_restore_bar1_until(priv, false, 0);
 }
 EXPORT_SYMBOL(nv_rs_dmabuf_ext_restore_bar1);
 

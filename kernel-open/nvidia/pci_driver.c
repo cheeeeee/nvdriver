@@ -1629,8 +1629,10 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
      * lightweight spinlocks so early disconnect exits and reversible -EBUSY
      * drain fallbacks cannot reopen a mapping window. */
     pci_clear_master(pdev);
-    if (owner)
+    if (owner) {
+        nv_rs_gpu_owner_set_aer_drain_ok(owner, false);
         nv_rs_gpu_owner_set_aer_recovering(owner, true);
+    }
     nv_rs_dmabuf_block_pdev_reason(pdev, NV_RS_DMABUF_BLOCK_AER, true);
     if (gpu_id)
         nv_rs_rmapi_block_pm_bar1_admission(gpu_id);
@@ -1720,6 +1722,8 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
             return PCI_ERS_RESULT_DISCONNECT;
         }
     }
+    if (owner)
+        nv_rs_gpu_owner_set_aer_drain_ok(owner, true);
     return PCI_ERS_RESULT_NEED_RESET;
 }
 
@@ -1736,8 +1740,16 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
     u32 quarantine_state;
 
+    /* Refuse to restore Bus Master if error_detected did not complete a full
+     * BAR1/native drain and suspend commit for this recovery attempt. */
+    if (!owner || !nv_rs_gpu_owner_aer_drain_ok(owner)) {
+        pci_clear_master(pdev);
+        dev_err(&pdev->dev,
+                "nvidia_rs: AER error_detected did not complete BAR1 drain before slot_reset; disconnecting device\n");
+        goto err_disconnect;
+    }
     /* An admitted diagnostic open can still be on its way to reserving a boot slot. */
-    if (!owner || !nv_rs_gpu_owner_wait_diagnostic_open(owner, 10000)) {
+    if (!nv_rs_gpu_owner_wait_diagnostic_open(owner, 10000)) {
         pci_clear_master(pdev);
         dev_err(&pdev->dev, "nvidia_rs: diagnostic open did not retire during AER slot_reset; disconnecting device\n");
         goto err_disconnect;
@@ -1883,6 +1895,7 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
         nv_rs_dmabuf_restore_aer_pdev(pdev);
         if (gpu_id)
             nv_rs_rmapi_restore_bar1_suspend(gpu_id);
+        nv_rs_gpu_owner_set_aer_drain_ok(owner, false);
         nv_rs_gpu_owner_set_aer_recovering(owner, false);
     } else {
         nv_rs_dmabuf_restore_aer_pdev(pdev);

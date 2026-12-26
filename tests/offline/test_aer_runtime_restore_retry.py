@@ -49,17 +49,31 @@ static int op_lock_timeouts;
 static int rwsem_timeouts;
 static bool bump_seq_on_sleep;
 static bool saw_bad_flags;
+static unsigned long last_deadline;
+static int deadline_checks;
 
 static unsigned long msecs_to_jiffies(unsigned int ms) { return ms / 10; }
 static int nv_rs_bar1_gpu_slot(u32 gpu_id) { (void)gpu_id; return test_slot; }
 static u64 nv_rs_rmapi_runtime_bar1_seq(u32 gpu_id) { (void)gpu_id; return test_seq; }
 
+static void check_fresh_deadline(unsigned long deadline)
+{
+    if (deadline <= jiffies)
+        saw_bad_flags = true;
+    if (deadline_checks > 0 && deadline <= last_deadline)
+        saw_bad_flags = true;
+    last_deadline = deadline;
+    deadline_checks++;
+}
+
 static bool nv_rs_mutex_lock_until(struct mutex *m, unsigned long deadline)
 {
     assert(!m->locked);
-    assert(deadline > jiffies);
+    check_fresh_deadline(deadline);
     if (op_lock_timeouts > 0) {
         op_lock_timeouts--;
+        /* Simulate waiting until the current slice deadline expires. */
+        jiffies = deadline;
         return false;
     }
     m->locked = true;
@@ -71,6 +85,8 @@ static bool nv_rs_down_read_until(struct rw_semaphore *s, unsigned long deadline
     assert(deadline > jiffies);
     if (rwsem_timeouts > 0) {
         rwsem_timeouts--;
+        /* Simulate waiting until the current slice deadline expires. */
+        jiffies = deadline;
         return false;
     }
     s->readers++;
@@ -80,9 +96,9 @@ static void up_read(struct rw_semaphore *s) { assert(s->readers > 0); s->readers
 
 static void msleep(unsigned int ms)
 {
-    (void)ms;
     assert(!nv_rs_bar1_op_locks[0].locked);
     assert(nv_rs_modeset_bar1_revoke_rwsem.readers == 0);
+    jiffies += ms ? ms : 1;
     sleeps++;
     if (bump_seq_on_sleep)
         test_seq++;
@@ -100,6 +116,8 @@ static int fake_revoke(u32 gpu_id, u32 op, bool has_deadline, unsigned long dead
     calls++;
     if (busy_before_ok > 0) {
         busy_before_ok--;
+        /* Simulate blocking until the slice deadline expires inside NVKMS. */
+        jiffies = deadline;
         return -EBUSY;
     }
     return 0;
@@ -111,34 +129,43 @@ int main(void)
 {
     nv_rs_modeset_bar1_revoke_fn = fake_revoke;
 
-    /* 1. Transient -EBUSY yields locks between bounded slices and retries to success. */
-    calls = 0; sleeps = 0; busy_before_ok = 2; bump_seq_on_sleep = false; test_seq = 5;
+    /* 1. Transient -EBUSY advances jiffies past each slice deadline and retries with a fresh one. */
+    jiffies = 10; calls = 0; sleeps = 0; deadline_checks = 0; last_deadline = 0;
+    busy_before_ok = 2; op_lock_timeouts = 0; rwsem_timeouts = 0;
+    bump_seq_on_sleep = false; test_seq = 5;
     nv_rs_rmapi_restore_runtime_bar1_seq(0x101u, 5u);
-    assert(calls == 3 && sleeps == 2);
+    assert(calls == 3 && sleeps == 2 && deadline_checks == 3);
     assert(!saw_bad_flags);
     assert(!nv_rs_bar1_op_locks[0].locked);
     assert(nv_rs_modeset_bar1_revoke_rwsem.readers == 0);
 
     /* 2. If runtime_bar1_seq advances while locks are released after -EBUSY, stop retrying. */
-    calls = 0; sleeps = 0; busy_before_ok = 5; bump_seq_on_sleep = true; test_seq = 5;
+    jiffies = 100; calls = 0; sleeps = 0; deadline_checks = 0; last_deadline = 0;
+    busy_before_ok = 5; op_lock_timeouts = 0; rwsem_timeouts = 0;
+    bump_seq_on_sleep = true; test_seq = 5;
     nv_rs_rmapi_restore_runtime_bar1_seq(0x101u, 5u);
-    assert(calls == 1 && sleeps == 1);
+    assert(calls == 1 && sleeps == 1 && deadline_checks == 2);
+    assert(!saw_bad_flags);
     assert(!nv_rs_bar1_op_locks[0].locked);
     assert(nv_rs_modeset_bar1_revoke_rwsem.readers == 0);
 
-    /* 3. op-lock timeout retries cleanly without calling revoke_fn or holding locks. */
-    calls = 0; sleeps = 0; busy_before_ok = 0; op_lock_timeouts = 2; rwsem_timeouts = 0;
+    /* 3. op-lock timeout advances jiffies past expiry and retries with fresh deadlines. */
+    jiffies = 200; calls = 0; sleeps = 0; deadline_checks = 0; last_deadline = 0;
+    busy_before_ok = 0; op_lock_timeouts = 2; rwsem_timeouts = 0;
     bump_seq_on_sleep = false; test_seq = 5;
     nv_rs_rmapi_restore_runtime_bar1_seq(0x101u, 5u);
-    assert(calls == 1 && sleeps == 2);
+    assert(calls == 1 && sleeps == 2 && deadline_checks == 3);
+    assert(!saw_bad_flags);
     assert(!nv_rs_bar1_op_locks[0].locked);
     assert(nv_rs_modeset_bar1_revoke_rwsem.readers == 0);
 
     /* 4. rwsem timeout releases op-lock and stops if runtime_bar1_seq advances during sleep. */
-    calls = 0; sleeps = 0; busy_before_ok = 0; op_lock_timeouts = 0; rwsem_timeouts = 1;
+    jiffies = 300; calls = 0; sleeps = 0; deadline_checks = 0; last_deadline = 0;
+    busy_before_ok = 0; op_lock_timeouts = 0; rwsem_timeouts = 1;
     bump_seq_on_sleep = true; test_seq = 5;
     nv_rs_rmapi_restore_runtime_bar1_seq(0x101u, 5u);
-    assert(calls == 0 && sleeps == 1);
+    assert(calls == 0 && sleeps == 1 && deadline_checks == 2);
+    assert(!saw_bad_flags);
     assert(!nv_rs_bar1_op_locks[0].locked);
     assert(nv_rs_modeset_bar1_revoke_rwsem.readers == 0);
     return 0;

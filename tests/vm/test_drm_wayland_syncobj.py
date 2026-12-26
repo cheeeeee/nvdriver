@@ -2448,7 +2448,8 @@ struct nv_rs_kms_bar1_revoker {
                   bool permanent);
     int (*commit)(struct nv_rs_kms_bar1_revoker *rev, bool permanent,
                   bool has_deadline, unsigned long deadline);
-    void (*restore)(struct nv_rs_kms_bar1_revoker *rev);
+    int (*restore)(struct nv_rs_kms_bar1_revoker *rev, bool has_deadline,
+                   unsigned long deadline);
 };
 struct nv_rs_kms_memory {
     u64 handle_id; u64 size; u32 page_count;
@@ -2840,7 +2841,7 @@ int run_tests(void) {
                 extract_function(source, "static void nv_rs_fbdev_unmap_bar1("),
                 extract_function(source, "static int nv_rs_fbdev_revoke_bar1("),
                 extract_function(source, "static int nv_rs_fbdev_commit_bar1("),
-                extract_function(source, "static void nv_rs_fbdev_restore_bar1("),
+                extract_function(source, "static int nv_rs_fbdev_restore_bar1("),
                 extract_function(source, "static bool nv_rs_has_c97e_window("),
                 extract_function(source, "static void nv_rs_free_fbdev_sgt("),
                 extract_function(source, "static int nv_rs_gem_vmap_locked("),
@@ -2977,7 +2978,7 @@ static inline void iosys_map_clear(struct iosys_map *m) {
 struct nv_rs_kms_bar1_revoker {
     int (*revoke)(struct nv_rs_kms_bar1_revoker *, unsigned long, bool);
     int (*commit)(struct nv_rs_kms_bar1_revoker *, bool, bool, unsigned long);
-    void (*restore)(struct nv_rs_kms_bar1_revoker *);
+    int (*restore)(struct nv_rs_kms_bar1_revoker *, bool, unsigned long);
 };
 struct page { int dummy; };
 struct device { int dummy; };
@@ -3174,7 +3175,8 @@ static int nv_rs_fbdev_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev,
 static int nv_rs_fbdev_commit_bar1(struct nv_rs_kms_bar1_revoker *rev,
                                    bool permanent, bool has_deadline,
                                    unsigned long deadline);
-static void nv_rs_fbdev_restore_bar1(struct nv_rs_kms_bar1_revoker *rev);
+static int nv_rs_fbdev_restore_bar1(struct nv_rs_kms_bar1_revoker *rev,
+                                    bool has_deadline, unsigned long deadline);
 static void nv_rs_free_fbdev_sgt(struct nv_rs_drm_device *nv_dev, struct sg_table *sgt);
 struct nv_rs_kms_device;
 static void mock_kms_free_memory(struct nv_rs_kms_device *kms,
@@ -3300,11 +3302,18 @@ static void nv_rs_gem_track(struct nv_rs_gem_object *nv_gem) {
     last_created_gem = nv_gem;
 }
 
+static bool nv_rs_drm_mutex_lock_until(struct mutex *lock, bool has_deadline,
+                                       unsigned long deadline) {
+    (void)has_deadline;
+    (void)deadline;
+    mutex_lock(lock);
+    return true;
+}
 static void nv_rs_gem_attach_bar1_revoker_fn(
     struct nv_rs_gem_object *nv_gem,
     int (*revoke_fn)(struct nv_rs_kms_bar1_revoker *, unsigned long, bool),
     int (*commit_fn)(struct nv_rs_kms_bar1_revoker *, bool, bool, unsigned long),
-    void (*restore_fn)(struct nv_rs_kms_bar1_revoker *)) {
+    int (*restore_fn)(struct nv_rs_kms_bar1_revoker *, bool, unsigned long)) {
     if (create_calls > 0 && create_calls <= 4)
         last_create_fbdev[create_calls - 1] = true;
     revoker_calls++;

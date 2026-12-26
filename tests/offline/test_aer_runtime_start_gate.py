@@ -105,6 +105,9 @@ static int power_get_calls;
 static int power_put_calls;
 static int kthread_create_calls;
 static int restore_calls;
+static int userd_ready_pm_gen_calls;
+static u64 test_pm_bar1_gen;
+static bool bump_pm_gen_on_verify;
 static u32 test_gpu_id;
 static u64 test_runtime_bar1_seq;
 static u32 restore_last_gpu_id;
@@ -166,6 +169,11 @@ static bool nv_rs_gpu_owner_pm_lost_verified(struct nv_rs_gpu_owner *owner, u32 
         nv_rs_gpu_owner_set_aer_recovering(owner, true);
         return true;
     }
+    if (bump_pm_gen_on_verify) {
+        bump_pm_gen_on_verify = false;
+        test_pm_bar1_gen++;
+        return true;
+    }
     return false;
 }
 static int nv_rs_gpu_owner_runtime_stop_locked(struct nv_rs_gpu_owner *owner,
@@ -180,10 +188,16 @@ static int nv_rs_gpu_owner_runtime_stop_locked(struct nv_rs_gpu_owner *owner,
         *out_retired = true;
     return 0;
 }
-static void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume)
+static u64 nv_rs_rmapi_pm_bar1_gen(u32 gpu_id)
 {
     (void)gpu_id;
-    (void)verified_pm_resume;
+    return test_pm_bar1_gen;
+}
+static bool nv_rs_rmapi_runtime_userd_ready_pm_gen(u32 gpu_id, u64 expected_pm_gen)
+{
+    (void)gpu_id;
+    userd_ready_pm_gen_calls++;
+    return expected_pm_gen == test_pm_bar1_gen;
 }
 static u64 nv_rs_rmapi_runtime_bar1_seq(u32 gpu_id)
 {
@@ -270,6 +284,9 @@ static void reset_counters(void)
     power_put_calls = 0;
     kthread_create_calls = 0;
     restore_calls = 0;
+    userd_ready_pm_gen_calls = 0;
+    test_pm_bar1_gen = 5u;
+    bump_pm_gen_on_verify = false;
     test_gpu_id = 0;
     test_runtime_bar1_seq = 0;
     restore_last_gpu_id = 0;
@@ -394,6 +411,24 @@ int main(void)
         .runtime_task = &fake_task,
     };
     assert(nv_rs_gpu_owner_runtime_start(&owner) == -EAGAIN);
+    assert(userd_ready_pm_gen_calls == 0);
+    assert(pci_get_calls == 1 && pci_put_calls == 1);
+    assert(power_get_calls == 1 && power_put_calls == 1);
+    assert(kthread_create_calls == 0);
+    assert(!owner.runtime_lock.locked);
+
+    /* 8. If PM BAR1 generation advances during PM-lost verification (even before
+     *    aer_recovering is observed), generation-checked ready rejects the stale
+     *    update and startup returns -EAGAIN without spawning a worker. */
+    reset_counters();
+    bump_pm_gen_on_verify = true;
+    owner = (struct nv_rs_gpu_owner){
+        .pci = &pci,
+        .gpu = &pci,
+        .runtime_started = false,
+    };
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == -EAGAIN);
+    assert(userd_ready_pm_gen_calls == 1);
     assert(pci_get_calls == 1 && pci_put_calls == 1);
     assert(power_get_calls == 1 && power_put_calls == 1);
     assert(kthread_create_calls == 0);
