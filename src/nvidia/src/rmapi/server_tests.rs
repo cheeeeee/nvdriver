@@ -4829,6 +4829,82 @@ fn destroy_listed_precomputes_confirmed_subtree_and_preserves_outside_class_link
         .may_dup_from_device_with_parent(&_stranger, 0, root, res17, false, |c, h| tree
             .class_parent(c, h)));
 
+    // Case 17b: Diverged resource confirmed under a suspended ancestor where the owner replaces
+    // the policy with a non-COMPOSE REQUIRE (then composes a grant while still suspended).
+    // Clearing suspension must strip the transient grant while preserving the replacement's
+    // completeness and explicit REQUIRE so a subsequent COMPOSE succeeds.
+    let mut res17b = 0x534u32;
+    server
+        .import_resource(&owner, root, old_anc17, &mut res17b, 0x2, 0x2, false)
+        .unwrap();
+    tree.parents.push((root, res17b, new_anc17));
+    assert_eq!(
+        server.share_resource(&owner, root, res17b, 0, 1, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    server.suspend_share_policy_subtree_with(root, new_anc17, |c, h| tree.class_parent(c, h));
+    server
+        .reset_confirmed_share_policy_with(root, new_anc17, res17b, |c, h| tree.class_parent(c, h));
+    assert_eq!(
+        server.share_resource_with(
+            &owner,
+            root,
+            res17b,
+            root,
+            3,
+            u16::from(crate::rmapi::client::SHARE_ACTION_REQUIRE),
+            ACCESS_DUP_OBJECT,
+            |c, h| tree.class_parent(c, h),
+        ),
+        status::OK
+    );
+    assert_eq!(
+        server.share_resource_with(
+            &owner,
+            root,
+            res17b,
+            0,
+            1,
+            u16::from(crate::rmapi::client::SHARE_ACTION_COMPOSE),
+            ACCESS_DUP_OBJECT,
+            |c, h| tree.class_parent(c, h),
+        ),
+        status::OK
+    );
+    server.clear_share_suspended_with(root, new_anc17, |c, h| tree.class_parent(c, h));
+    assert!(!server.may_dup_from_device_with_parent(
+        &_stranger,
+        root,
+        root,
+        res17b,
+        false,
+        |c, h| tree.class_parent(c, h)
+    ));
+    assert_eq!(
+        server.share_resource_with(
+            &owner,
+            root,
+            res17b,
+            0,
+            1,
+            u16::from(crate::rmapi::client::SHARE_ACTION_COMPOSE),
+            ACCESS_DUP_OBJECT,
+            |c, h| tree.class_parent(c, h),
+        ),
+        status::OK
+    );
+    assert!(server.may_dup_from_device_with_parent(
+        &_stranger,
+        root,
+        root,
+        res17b,
+        false,
+        |c, h| tree.class_parent(c, h)
+    ));
+    assert!(!server
+        .may_dup_from_device_with_parent(&_stranger, 0, root, res17b, false, |c, h| tree
+            .class_parent(c, h)));
+
     // Case 18: Whole-client teardown with reversed native `root -> a18 -> b18` and confirmed
     // `root -> b18 -> a18` ancestry (with `a18 < b18` and equal `internal_class`). Teardown
     // must follow confirmed parent order and destroy `a18` before `b18`.

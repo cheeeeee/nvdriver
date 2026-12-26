@@ -2070,8 +2070,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 res.share_modified = true;
                 res.pending_policy_reset = defer_full_reset;
                 res.policy_parent_diverged = true;
-                res.policy_list_incomplete = true;
-                res.explicit_share_policy = false;
+                if strip_all_if_diverged {
+                    res.policy_list_incomplete = true;
+                    res.explicit_share_policy = false;
+                }
             }
             return;
         }
