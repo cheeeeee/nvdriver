@@ -616,15 +616,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// aliases (`0xc76f`, `0xcb6f`) through [`Server::lookup_gsp_mirror_descriptor`]. Returns
     /// `(0, 0)` for entries with neither a known `Kind` nor a non-zero `instance`.
     pub fn resolve_class_entry(entry: &crate::rmapi::gpu::Entry) -> (u32, u32) {
+        let resolve_cls = |cls: u32| {
+            let internal =
+                Server::<1, 1>::lookup_gsp_mirror_descriptor(cls).map_or(cls, |d| d.internal_class);
+            (cls, internal)
+        };
         match entry.kind {
             Kind::Device => MIRRORED_DEVICE,
             Kind::Subdevice => MIRRORED_SUBDEVICE,
-            _ if entry.instance != 0 => {
-                let cls = entry.instance;
-                let internal = Server::<1, 1>::lookup_gsp_mirror_descriptor(cls)
-                    .map_or(cls, |d| d.internal_class);
-                (cls, internal)
-            }
+            // `ContextDma` and `SemaphoreSurface` store non-class identifiers in `instance`.
+            Kind::ContextDma => resolve_cls(0x0002),
+            Kind::SemaphoreSurface => resolve_cls(crate::rmapi::gpu::CLASS_SEMAPHORE_SURFACE),
+            _ if entry.instance != 0 => resolve_cls(entry.instance),
             _ => (0, 0),
         }
     }
@@ -14250,8 +14253,10 @@ mod version_negotiation_tests {
                 duped: false,
             })
             .unwrap();
-        let (_, ctx_id) = node.classes.find_with_id(src_client, ctx_h).unwrap();
-        let (_, sem_id) = node.classes.find_with_id(src_client, sem_h).unwrap();
+        let (ctx_entry, ctx_id) = node.classes.find_with_id(src_client, ctx_h).unwrap();
+        let (sem_entry, sem_id) = node.classes.find_with_id(src_client, sem_h).unwrap();
+        let (ctx_cls, ctx_int) = ControlNode::<0, 0>::resolve_class_entry(&ctx_entry);
+        let (sem_cls, sem_int) = ControlNode::<0, 0>::resolve_class_entry(&sem_entry);
         let (mut ctx_mh, mut sem_mh) = (ctx_h, sem_h);
         node.server
             .import_policy_mirror(
@@ -14259,8 +14264,8 @@ mod version_negotiation_tests {
                 src_client,
                 dev,
                 &mut ctx_mh,
-                0,
-                0,
+                ctx_cls,
+                ctx_int,
                 ctx_id,
                 gpu_id,
             )
@@ -14271,8 +14276,8 @@ mod version_negotiation_tests {
                 src_client,
                 dev,
                 &mut sem_mh,
-                0,
-                0,
+                sem_cls,
+                sem_int,
                 sem_id,
                 gpu_id,
             )
@@ -14565,5 +14570,102 @@ mod version_negotiation_tests {
             child2,
             false
         ));
+    }
+
+    #[test]
+    fn share_and_dup_ctxdma_and_semsurf_ignore_instance_field_as_class() {
+        let mut node = ControlNode::<0, 0>::new();
+        let mut gpu = ga102_gpu();
+        let gpu_id = gpu.card.gpu_id;
+        gpu.facts = Some(crate::rmapi::gpu::GpuFacts::new(
+            0x1720_00a1,
+            0x2232_10de,
+            0,
+            0xa1,
+        ));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let (src_owner, dst_owner) = (0x6910u64, 0x6911u64);
+        let (src_client, dst_client) = (0xc1d0_0693u32, 0xc1d0_0694u32);
+        let src_caller = Caller {
+            pid: 80,
+            ..caller_for(src_owner)
+        };
+        let dst_caller = Caller {
+            pid: 81,
+            ..caller_for(dst_owner)
+        };
+        alloc_root(&mut node, src_owner, src_client);
+        alloc_root(&mut node, dst_owner, dst_client);
+
+        let dev = 0x0080_0693u32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            dev,
+            src_client,
+            Kind::Device,
+            gpu_id,
+            0,
+        );
+        // Use non-copyable class id 0xc639 as the non-class `instance` handle/id.
+        let ctx_h = 0x0002_0693u32;
+        let sem_h = 0x00da_0693u32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            ctx_h,
+            dev,
+            Kind::ContextDma,
+            gpu_id,
+            0xc639,
+        );
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            sem_h,
+            dev,
+            Kind::SemaphoreSurface,
+            gpu_id,
+            0xc639,
+        );
+
+        let ctx_entry = node.classes.find(src_client, ctx_h).unwrap();
+        let sem_entry = node.classes.find(src_client, sem_h).unwrap();
+        assert_eq!(
+            ControlNode::<0, 0>::resolve_class_entry(&ctx_entry).0,
+            0x0002
+        );
+        assert_eq!(
+            ControlNode::<0, 0>::resolve_class_entry(&sem_entry).0,
+            crate::rmapi::gpu::CLASS_SEMAPHORE_SURFACE
+        );
+
+        for (h, expected_cls) in [
+            (ctx_h, 0x0002),
+            (sem_h, crate::rmapi::gpu::CLASS_SEMAPHORE_SURFACE),
+        ] {
+            let grant = share_req(
+                src_client,
+                h,
+                dst_client,
+                client::ACCESS_DUP_OBJECT,
+                client::SHARE_TYPE_CLIENT,
+                0,
+            );
+            assert_eq!(node.share_object(&src_caller, &grant), status::OK);
+            assert_eq!(
+                node.server.resource_meta(src_client, h).map(|(c, _, _)| c),
+                Some(expected_cls)
+            );
+            assert!(node.may_dup_source_device(
+                &dst_caller,
+                Some(dst_client),
+                src_client,
+                h,
+                false
+            ));
+        }
     }
 }

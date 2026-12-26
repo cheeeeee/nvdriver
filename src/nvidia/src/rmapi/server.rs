@@ -438,6 +438,13 @@ impl Resource {
     const fn key(&self) -> (u32, u32) {
         (self.internal_class, self.handle)
     }
+    /// Whether this resource is a firmware-only mirror bound to `(gpu_id, entry_id)`.
+    const fn is_firmware_only_mirror_for(&self, gpu_id: u32, entry_id: u64) -> bool {
+        self.firmware_only_mirror
+            && self.mirror_gpu_id == gpu_id
+            && entry_id != 0
+            && self.class_entry_id == entry_id
+    }
 }
 
 /// The neighbours of a resource in the pending-free list being built, as indices of [`Server::links`]: entry 0 is the
@@ -2287,12 +2294,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         };
         let Some(was_modified) = self.resources[slot]
             .as_ref()
-            .filter(|res| {
-                res.firmware_only_mirror
-                    && res.mirror_gpu_id == gpu_id
-                    && entry_id != 0
-                    && res.class_entry_id == entry_id
-            })
+            .filter(|res| res.is_firmware_only_mirror_for(gpu_id, entry_id))
             .map(|res| res.share_modified)
         else {
             return;
@@ -2319,12 +2321,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     ) -> bool {
         self.live_resource_slot(client, handle)
             .and_then(|slot| self.resources[slot])
-            .is_some_and(|res| {
-                res.firmware_only_mirror
-                    && res.mirror_gpu_id == gpu_id
-                    && entry_id != 0
-                    && res.class_entry_id == entry_id
-            })
+            .is_some_and(|res| res.is_firmware_only_mirror_for(gpu_id, entry_id))
     }
 
     /// Returns the captured `GpuClasses::entry_ids` value for a policy mirror (`0` otherwise).
