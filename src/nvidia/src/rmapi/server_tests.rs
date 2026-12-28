@@ -5668,3 +5668,107 @@ fn high_priority_free_roots_follow_confirmed_subtree_and_parent() {
         []
     );
 }
+
+#[test]
+fn grant_added_to_retained_child_under_suspended_ancestor_is_stripped_on_unsuspend() {
+    #[derive(Default)]
+    struct ConfirmedTree {
+        parents: std::vec::Vec<(u32, u32, u32)>,
+    }
+    impl ConfirmedTree {
+        fn class_parent(&self, c: u32, h: u32) -> Option<u32> {
+            self.parents
+                .iter()
+                .rev()
+                .find(|(cl, obj, _)| *cl == c && *obj == h)
+                .map(|&(_, _, p)| p)
+        }
+    }
+    impl Objects for ConfirmedTree {
+        fn construct(
+            &mut self,
+            _: &ObjectRef,
+            _: &'static ResourceDescriptor,
+            _: &mut [u8],
+            _: &Scope,
+        ) -> NvStatus {
+            status::OK
+        }
+        fn destruct(&mut self, object: &ObjectRef) {
+            self.parents
+                .retain(|&(c, h, _)| !(c == object.client && h == object.handle));
+        }
+        fn control(
+            &mut self,
+            _: &Caller,
+            _: &ObjectRef,
+            _: &ControlMethod,
+            _: &mut [u8],
+        ) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn class_parent(&self, client: u32, handle: u32) -> Option<u32> {
+            ConfirmedTree::class_parent(self, client, handle)
+        }
+    }
+    let (mut server, _, owner, root, _b, _c, stranger) = share_fixture();
+    let mut tree = ConfirmedTree::default();
+    let (mut p, mut h, mut h_req) = (0x591u32, 0x592u32, 0x593u32);
+    server
+        .import_resource(&owner, root, root, &mut p, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, p, &mut h, 0x2, 0x2, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, p, &mut h_req, 0x2, 0x2, false)
+        .unwrap();
+    tree.parents
+        .extend([(root, p, root), (root, h, p), (root, h_req, p)]);
+    // Record an explicit REVOKE on `h_req` before suspension.
+    assert_eq!(
+        server.share_resource_with(
+            &owner,
+            root,
+            h_req,
+            0,
+            1,
+            u16::from(crate::rmapi::client::SHARE_ACTION_REVOKE),
+            ACCESS_DUP_OBJECT,
+            |c, obj| tree.class_parent(c, obj),
+        ),
+        status::OK
+    );
+    // Suspend ancestor `p`; neither child has `pending_policy_reset` set yet.
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree_with(root, p, |c, obj| tree.class_parent(c, obj));
+    // Add a grant to `h` and a COMPOSE grant to `h_req` while `p` is suspended.
+    assert_eq!(
+        server.share_resource_with(&owner, root, h, 0, 1, 0, ACCESS_DUP_OBJECT, |c, obj| tree
+            .class_parent(c, obj)),
+        status::OK
+    );
+    assert_eq!(
+        server.share_resource_with(
+            &owner,
+            root,
+            h_req,
+            0,
+            1,
+            u16::from(crate::rmapi::client::SHARE_ACTION_COMPOSE),
+            ACCESS_DUP_OBJECT,
+            |c, obj| tree.class_parent(c, obj),
+        ),
+        status::OK
+    );
+    // Clear `p`'s suspension: both transient grants are stripped, and `h_req`'s explicit REVOKE
+    // remains intact.
+    server.clear_share_suspended_with(root, p, |c, obj| tree.class_parent(c, obj));
+    assert!(
+        !server.may_dup_from_device_with_parent(&stranger, 0, root, h, false, |c, obj| tree
+            .class_parent(c, obj))
+    );
+    assert!(!server
+        .may_dup_from_device_with_parent(&stranger, 0, root, h_req, false, |c, obj| tree
+            .class_parent(c, obj)));
+}

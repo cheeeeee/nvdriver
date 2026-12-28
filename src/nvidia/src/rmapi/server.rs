@@ -407,6 +407,9 @@ struct Resource {
     /// A confirmed GSP-RM reallocation tried to reset `share_modified`, but retained children
     /// or a suspended ancestor kept it fail-closed until those clear.
     pending_policy_reset: bool,
+    /// A grant was added while this resource or an ancestor was explicitly suspended;
+    /// strip non-`REQUIRE` grants once suspension clears while preserving restrictions.
+    strip_grants_on_unsuspend: bool,
     /// A confirmed GSP-RM reallocation moved this handle to a different parent than `self.parent`;
     /// keep automatic parent-policy inheritance disabled for the remainder of this retained slot.
     policy_parent_diverged: bool,
@@ -449,6 +452,7 @@ impl Resource {
             invalidated: false,
             share_modified: false,
             pending_policy_reset: false,
+            strip_grants_on_unsuspend: false,
             policy_parent_diverged: false,
             policy_list_incomplete: false,
             explicit_share_policy: false,
@@ -1744,6 +1748,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             invalidated: false,
             share_modified: false,
             pending_policy_reset: false,
+            strip_grants_on_unsuspend: false,
             policy_parent_diverged: false,
             policy_list_incomplete: false,
             explicit_share_policy: false,
@@ -2376,21 +2381,68 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.apply_policy_reset_outcome(slot, share_modified, defer, parent_diverged, false);
     }
 
+    fn has_explicit_suspended_ancestor(
+        &self,
+        client: u32,
+        handle: u32,
+        parent_of: &impl Fn(u32, u32) -> Option<u32>,
+    ) -> bool {
+        if self.is_client_share_suspended(client) {
+            return true;
+        }
+        let Ok(mut cur) = self.effective_policy_parent(client, handle, parent_of) else {
+            return false;
+        };
+        for _ in 0..=MAX_RESOURCE_DEPTH {
+            if cur == 0 || cur == client {
+                return false;
+            }
+            if self.is_share_suspended(client, cur) {
+                return true;
+            }
+            let Ok(parent) = self.effective_policy_parent(client, cur, parent_of) else {
+                return false;
+            };
+            if parent == cur {
+                return false;
+            }
+            cur = parent;
+        }
+        false
+    }
+
     fn retry_pending_policy_resets_with(
         &mut self,
         client: u32,
         parent_of: &impl Fn(u32, u32) -> Option<u32>,
     ) {
         for idx in 0..self.resources.len() {
-            let Some(handle) = self.resources[idx]
+            let Some((handle, pending_reset, strip_grants)) = self.resources[idx]
                 .as_ref()
-                .filter(|r| r.client == client && r.pending_policy_reset)
-                .map(|r| r.handle)
+                .filter(|r| {
+                    r.client == client && (r.pending_policy_reset || r.strip_grants_on_unsuspend)
+                })
+                .map(|r| {
+                    (
+                        r.handle,
+                        r.pending_policy_reset,
+                        r.strip_grants_on_unsuspend,
+                    )
+                })
             else {
                 continue;
             };
             if !self.is_share_chain_suspended_with(client, handle, parent_of) {
-                self.finish_pending_policy_reset_with(client, handle, parent_of);
+                if pending_reset {
+                    self.finish_pending_policy_reset_with(client, handle, parent_of);
+                } else if strip_grants {
+                    self.remove_share_policies(idx, |p| {
+                        p.action & client::SHARE_ACTION_REQUIRE == 0
+                    });
+                }
+                if let Some(res) = self.resources[idx].as_mut() {
+                    res.strip_grants_on_unsuspend = false;
+                }
             }
         }
     }
@@ -2467,8 +2519,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 None => status::INVALID_CLIENT,
             };
         };
-        let suspended = self.is_share_chain_suspended_with(client, handle, parent_of);
-        self.share_on_resource(client, slot, &policy, suspended)
+        let suspended = self.is_share_chain_suspended_with(client, handle, &parent_of);
+        let explicit_suspended = self.has_explicit_suspended_ancestor(client, handle, &parent_of);
+        self.share_on_resource(client, slot, &policy, suspended, explicit_suspended)
     }
 
     /// `clientShareResource_IMPL` (rs_client.c:200-244) on the resource in `slot` of `client`. The first change of
@@ -2482,6 +2535,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         slot: usize,
         policy: &SharePolicy,
         suspended: bool,
+        explicit_suspended: bool,
     ) -> NvStatus {
         let revoke = policy.action & client::SHARE_ACTION_REVOKE != 0;
         let compose = policy.action & client::SHARE_ACTION_COMPOSE != 0;
@@ -2547,10 +2601,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         // while keeping recorded restrictions intact.
         if let Some(res) = self.resources[slot].as_mut() {
             // Preserve a pending replacement reset across every edit made while an ancestor
-            // is suspended (including COMPOSE REQUIRE/REVOKE) so unsuspension still strips
-            // grants added during suspension.
+            // is suspended (including COMPOSE REQUIRE/REVOKE), and mark grants added during
+            // explicit suspension so unsuspension strips them while preserving restrictions.
             if !suspended {
                 res.pending_policy_reset = false;
+            }
+            if explicit_suspended && is_grant {
+                res.strip_grants_on_unsuspend = true;
             }
             if !compose {
                 res.policy_list_incomplete = false;
@@ -4864,6 +4921,7 @@ mod dependant_order_tests {
                 invalidated: i % 13 == 0,
                 share_modified: false,
                 pending_policy_reset: false,
+                strip_grants_on_unsuspend: false,
                 policy_parent_diverged: false,
                 policy_list_incomplete: false,
                 explicit_share_policy: false,
