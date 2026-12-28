@@ -27,6 +27,7 @@ use nv_rs_core::mmu::{bar2_setup, placement, pramin};
 
 unsafe extern "C" {
     fn nv_rs_rm_api_lock();
+    fn nv_rs_rm_api_trylock() -> bool;
     fn nv_rs_rm_api_unlock();
     fn nv_rs_hardware_inventory() -> bool;
     fn nv_rs_bringup_level() -> u32;
@@ -36,6 +37,8 @@ unsafe extern "C" {
     fn nv_rs_gp100_cold_post() -> bool;
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
     fn nv_rs_legacy_fw_log(pci: *mut core::ffi::c_void, what: *const u8, err: i32);
     fn nv_rs_legacy_no_compute_log(
         pci: *mut core::ffi::c_void,
@@ -70,7 +73,7 @@ unsafe extern "C" {
         func: *mut u8,
     ) -> bool;
     fn nv_rs_pci_upstream_max_gen(pci: *mut core::ffi::c_void) -> u32;
-    fn nv_rs_pci_upstream_get_target_gen(pci: *mut core::ffi::c_void) -> u32;
+    fn nv_rs_pci_upstream_get_target_gen(pci: *mut core::ffi::c_void) -> i32;
     fn nv_rs_pci_upstream_set_target_gen(pci: *mut core::ffi::c_void, target_gen: u32) -> i32;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
@@ -119,6 +122,18 @@ unsafe extern "C" {
     fn fixture_gpu_owner_lock(owner: *mut core::ffi::c_void) -> i32;
     #[cfg(test)]
     fn fixture_gpu_owner_unlock(owner: *mut core::ffi::c_void);
+    fn nv_rs_clock_store_alloc(bytes: usize) -> *mut core::ffi::c_void;
+    fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
+    fn nv_rs_gpu_registry_lock() -> usize;
+    fn nv_rs_gpu_registry_unlock(flags: usize);
+    fn nv_rs_pci_quiesce_dma(pci: *mut core::ffi::c_void) -> i32;
+    fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enable: bool) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
     #[cfg(nv_rs_edu_guest)]
     fn vm_verify_open_irq(pci: *mut core::ffi::c_void, mode: u32) -> i32;
 }
@@ -127,11 +142,35 @@ struct ApiGuard;
 
 impl ApiGuard {
     unsafe fn acquire() -> Self {
+        // SAFETY: Caller ensures `rm_api` is not already held on this thread and lock order is respected.
         unsafe {
             nv_rs_rm_api_lock();
             Self
         }
     }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe fn try_acquire() -> Option<Self> {
+        // SAFETY: Caller ensures `rm_api` is not already held on this thread; `Drop` releases it.
+        if unsafe { nv_rs_rm_api_trylock() } {
+            Some(Self)
+        } else {
+            None
+        }
+    }
+}
+
+/// Runs a parked LS PMU power poll while holding a non-blocking `rm_api` guard so PRAMIN
+/// window (`0x1700`) moves cannot race with concurrent `rmapi_engine` accesses. Returns
+/// `None` when the lock is busy so the caller skips telemetry update on that tick rather
+/// than clobbering the previous power reading, and drops the guard before returning.
+#[cfg(not(nv_rs_edu_guest))]
+fn poll_parked_pmu_power_with<G>(
+    try_lock: impl FnOnce() -> Option<G>,
+    poll: impl FnOnce() -> Option<u32>,
+) -> Option<Option<u32>> {
+    let _guard = try_lock()?;
+    Some(poll())
 }
 
 impl Drop for ApiGuard {
@@ -380,13 +419,33 @@ const NOTE_RESTORE_FAILED: u32 = 0x4d43_00fe;
 /// Services of the first-open engine reset _nv043609rm for the unified
 /// first-open stage path. The full reset reaches only the register, delay
 /// and bus methods; the partial-reset callees have no provider here.
-pub(crate) struct McReset<'a>(pub(crate) &'a mut LockedGpuRegisters);
-impl McReset<'_> {
-    fn note(&mut self, value: u32) {
-        unsafe { nv_rs_bringup_note(self.0.pci_token(), NOTE_RESET_DIAGNOSTIC, value) };
+/// Register I/O + PCI token surface shared by `McReset` across live `LockedGpuRegisters`
+/// and deferred post-unload `PciCheckedIo` teardown (`fifo_bringup::PciFifoRegs`).
+pub(crate) trait McResetIo: nv_rs_core::gpu::registers::RegisterIo {
+    fn reset_pci_token(&self) -> *mut core::ffi::c_void;
+}
+
+impl McResetIo for LockedGpuRegisters {
+    fn reset_pci_token(&self) -> *mut core::ffi::c_void {
+        self.pci_token()
     }
 }
-impl nv_rs_core::gpu::registers::RegisterIo for McReset<'_> {
+
+#[cfg(not(nv_rs_edu_guest))]
+impl McResetIo for crate::rmapi_engine::PciCheckedIo {
+    fn reset_pci_token(&self) -> *mut core::ffi::c_void {
+        self.0
+    }
+}
+
+pub(crate) struct McReset<'a, R = LockedGpuRegisters>(pub(crate) &'a mut R);
+impl<R: McResetIo> McReset<'_, R> {
+    fn note(&mut self, value: u32) {
+        // SAFETY: `reset_pci_token()` returns the live PCI token owned by the caller.
+        unsafe { nv_rs_bringup_note(self.0.reset_pci_token(), NOTE_RESET_DIAGNOSTIC, value) };
+    }
+}
+impl<R: McResetIo> nv_rs_core::gpu::registers::RegisterIo for McReset<'_, R> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         self.0.read32(offset)
     }
@@ -394,7 +453,7 @@ impl nv_rs_core::gpu::registers::RegisterIo for McReset<'_> {
         self.0.write32(offset, value)
     }
 }
-impl bus_stage::Diagnostics for McReset<'_> {
+impl<R: McResetIo> bus_stage::Diagnostics for McReset<'_, R> {
     fn log(&mut self, _module: u32, location: u32) -> Result<(), NvStatus> {
         self.note(location);
         Ok(())
@@ -437,7 +496,7 @@ impl bus_stage::Diagnostics for McReset<'_> {
 /// The function at OBJBUS+220 uses none of these; StateLoad proper does, and
 /// its providers (BAR2 instance block, system-memory flush, GPU+22c8 object)
 /// do not exist yet.
-impl bus_stage::LoadServices for McReset<'_> {
+impl<R: McResetIo> bus_stage::LoadServices for McReset<'_, R> {
     fn nv030976(&mut self, _region: u32) -> Result<ExecutedStatus, NvStatus> {
         Err(NvStatus::NOT_SUPPORTED)
     }
@@ -469,8 +528,9 @@ impl bus_stage::LoadServices for McReset<'_> {
         Err(NvStatus::NOT_SUPPORTED)
     }
 }
-impl mc_reset::Services for McReset<'_> {
+impl<R: McResetIo> mc_reset::Services for McReset<'_, R> {
     fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
+        // SAFETY: bounded kernel busy-wait helper (`udelay`).
         unsafe { nv_rs_os_busy_us(microseconds) };
         Ok(())
     }
@@ -987,7 +1047,23 @@ fn upper_levels(
         };
         let fifo = fifo_bringup::run(lease, guard, heap, Some(&mut level));
         upper.fifo = Some(fifo.map(|_| ()));
-        level.post_unload(guard);
+        if !fifo_bringup::Between::defer_fifo_unload(&level) {
+            level.post_unload(guard);
+        } else {
+            #[cfg(not(nv_rs_edu_guest))]
+            if let (Some(retirement), Some(skip_reset)) = (
+                level.runtime_retirement,
+                level.deferred_post_unload_skip_reset(),
+            ) {
+                // SAFETY: `retirement.slot` owns the deferred `RuntimeHoldState` in `LIVE_ENGINES`.
+                unsafe {
+                    crate::rmapi_node::set_runtime_deferred_post_unload(
+                        retirement.slot,
+                        skip_reset,
+                    );
+                }
+            }
+        }
         // Without a completed host load neither level was called.
         upper.acr = Some(level.acr.unwrap_or_else(|| {
             acr_bringup::not_run(pci);
@@ -1218,7 +1294,13 @@ fn teardown_bar2(
         default_us,
         deadline_ns: 0,
     };
-    let torn_down = if runtime_retirement.is_some() {
+    let torn_down = if runtime_retirement.is_some_and(bar1_bringup::RuntimeRetirement::retains_hardware) {
+        // RMAPI refused engine retirement (for example IRQ quiescence failed):
+        // keep hardware BAR2 bound so retained channels/runlists do not lose
+        // BAR2 access. `DeferredRuntimeHold` retains `bar2_disable_pending` and
+        // unbinds BAR2 only after `retire_engine` confirms teardown.
+        Err(bar2_setup::Error::Register(nv_rs_core::rmapi::status::BUSY_RETRY))
+    } else if runtime_retirement.is_some() {
         bar2_setup::unbind_checked(&mut io)
     } else {
         bar2_setup::teardown(&mut io, window, plan)
@@ -2059,12 +2141,44 @@ const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
 /// known to have stopped (`-EBUSY`).
 const NOTE_LEGACY_GR_UNLOAD_FAIL: u32 = 0x4c47_000b;
 const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_LEGACY_IRQ_FAIL: u32 = 0x4c47_0025;
 /// Kepler (GK10x) diagnostic VRAM size, measured by `read_kepler_fb_bytes`
 /// and logged on the first-open refusal (low/high 32-bit halves; 0/0 = refused).
 const NOTE_KEPLER_VRAM_LO: u32 = 0x4c47_0009;
 const NOTE_KEPLER_VRAM_HI: u32 = 0x4c47_000a;
 /// `0x100ce0` on a legacy board that is refused because no memory size was measured.
 const NOTE_LEGACY_NO_VRAM: u32 = 0x4c47_0020;
+
+#[cfg(not(nv_rs_edu_guest))]
+struct ColdIrqPublish(*mut core::ffi::c_void);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for ColdIrqPublish {
+    fn drop(&mut self) {
+        crate::rmapi_engine::set_cold_irq_handle(self.0, core::ptr::null_mut());
+    }
+}
+
+/// Owns a cold PCI IRQ registration and its published `COLD_IRQ_HANDLE` slot.
+/// Struct field drop order guarantees `_publish` clears the global slot before
+/// `_irq` closes and frees the underlying C IRQ owner.
+#[cfg(not(nv_rs_edu_guest))]
+struct PublishedColdIrq {
+    _publish: ColdIrqPublish,
+    _irq: ColdRegistration,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl PublishedColdIrq {
+    fn new(pci: *mut core::ffi::c_void, irq: ColdRegistration) -> Self {
+        crate::rmapi_engine::set_cold_irq_handle(pci, irq.raw_ptr());
+        Self {
+            _publish: ColdIrqPublish(pci),
+            _irq: irq,
+        }
+    }
+}
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -2086,16 +2200,13 @@ fn run_legacy_acr_hs_falcon(
 ) -> Result<u32, i32> {
     use nv_rs_core::gpu::firmware_unpack::{self, Limits};
 
-    unsafe extern "C" {
-        fn nv_rs_clock_store_alloc(bytes: usize) -> *mut core::ffi::c_void;
-    }
-
     let Some((acr_bundle, sig_bundle)) = chip_id.acr_firmware_bundles() else {
         return Ok(0);
     };
 
     let img_rec = pack.tagged(acr_bundle, 0x23).ok_or(-2)?;
     let hdr_rec = pack.tagged(acr_bundle, 0x18).ok_or(-2)?;
+    // SAFETY: `nv_rs_clock_store_alloc` returns a zero-initialized or null heap buffer of the requested size.
     let ptr = unsafe { nv_rs_clock_store_alloc(core::mem::size_of::<LegacyAcrScratch>()) };
     if ptr.is_null() {
         return Err(-12);
@@ -2103,9 +2214,7 @@ fn run_legacy_acr_hs_falcon(
     struct ScratchGuard(*mut core::ffi::c_void);
     impl Drop for ScratchGuard {
         fn drop(&mut self) {
-            unsafe extern "C" {
-                fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
-            }
+            // SAFETY: `self.0` was allocated by `nv_rs_clock_store_alloc` above and is freed once on drop.
             let _ = unsafe { nv_rs_clock_store_free(self.0) };
         }
     }
@@ -2373,16 +2482,12 @@ static PASCAL_FLUSH_OWNERS: PascalFlushOwnerStore = PascalFlushOwnerStore(
 
 impl PascalFlushOwnerStore {
     fn lock() -> usize {
-        unsafe extern "C" {
-            fn nv_rs_gpu_registry_lock() -> usize;
-        }
+        // SAFETY: `nv_rs_gpu_registry_lock` acquires the registry spinlock and returns saved IRQ flags.
         unsafe { nv_rs_gpu_registry_lock() }
     }
 
     fn unlock(flags: usize) {
-        unsafe extern "C" {
-            fn nv_rs_gpu_registry_unlock(flags: usize);
-        }
+        // SAFETY: `flags` was returned by `PascalFlushOwnerStore::lock` on this thread.
         unsafe { nv_rs_gpu_registry_unlock(flags) }
     }
 
@@ -2594,9 +2699,7 @@ impl PascalFlushPage {
         guard: &mut LockedGpuRegisters,
     ) -> Result<(), PascalFlushRetireFailure> {
         use nv_rs_core::gpu::acr_inputs::FLUSH_ADDRESS_REGISTER;
-        unsafe extern "C" {
-            fn nv_rs_pci_quiesce_dma(pci: *mut core::ffi::c_void) -> i32;
-        }
+        // SAFETY: `guard` holds the device register lock and its `pci_token()` is live for the duration of this call.
         let status = unsafe { nv_rs_pci_quiesce_dma(guard.pci_token()) };
         if status != 0 {
             return Err(PascalFlushRetireFailure { error: status, owner: Some(self) });
@@ -2696,8 +2799,7 @@ fn poll_legacy_ina3221(
                     retryable: false,
                 };
             }
-            let mw = (100..=450_000)
-                .contains(&reading.total_mw)
+            let mw = nv_rs_core::gpu::thermal_power::is_valid_power_mw(reading.total_mw)
                 .then_some(reading.total_mw);
             LegacyIna3221Poll::Identified(mw)
         }
@@ -2965,6 +3067,25 @@ unsafe fn poll_and_publish_legacy_fbpa_ecc(
 }
 
 #[inline(never)]
+#[cfg(any(not(nv_rs_edu_guest), test))]
+fn probe_gp104_fb_for_startup<F>(
+    runtime: bool,
+    chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    probed_vram_present: bool,
+    probe: F,
+) -> Result<Option<crate::devinit_bringup::Gp104FramebufferFacts>, i32>
+where
+    F: FnOnce() -> Result<crate::devinit_bringup::Gp104FramebufferFacts, i32>,
+{
+    if runtime && chip_id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 && probed_vram_present
+    {
+        probe().map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+#[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
@@ -2999,10 +3120,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
 
     let pci = lease.pci_token();
+    // SAFETY: `lease` keeps `pci` live for the duration of these C shim calls.
     unsafe {
-        unsafe extern "C" {
-            fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enable: bool) -> i32;
-        }
         let _ = nv_rs_pci_bus_master(pci, true);
         open_trace_note(pci, 0x06);
         nv_rs_bringup_note(pci, NOTE_LEGACY_CHIP, profile.hal_index);
@@ -3034,14 +3153,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         Err(error) => {
             // The pack is the ACR/HS image. RM queries still run without it, so
             // the open continues; GSP firmware aborts because that image is the RM.
-            let errno = match error {
-                firmware_pack::Error::Request(code) => *code,
-                firmware_pack::Error::Format(_) => -22,
-            };
             let what = profile.id.missing_firmware_log();
+            // SAFETY: the lease keeps `pci` alive, and `what` is a static C string.
             unsafe {
                 nv_rs_bringup_note(pci, NOTE_LEGACY_FW, 0);
-                nv_rs_legacy_fw_log(pci, what.as_ptr(), errno);
+                nv_rs_legacy_fw_log(pci, what.as_ptr(), error.errno());
             }
         }
     }
@@ -3055,6 +3171,29 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     #[cfg(not(nv_rs_edu_guest))]
     if pascal_pmu_i2c_chip(profile.id) {
         crate::gp104_pmu_i2c::reconcile_recovery(lease, gp104_runtime_fw.as_ref())?;
+    }
+
+    // The firmware of a GP100's signed graphics start (`gp100_signed_gr`) is requested here for the
+    // same reason; a missing or damaged file fails the open. On a board nobody has tested it on, and
+    // so far also with good files, the start goes on as without the parameter.
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime
+        && profile.id == ChipId::Gp100
+        && crate::gp100_signed_gr::enabled()
+        && crate::gp100_signed_gr::board_tested(pci, lease.device()?)
+    {
+        let pack = legacy_fw.as_ref().map_err(|error| error.errno());
+        // SAFETY: the lease keeps `pci` alive and no spinlock is held here.
+        if let Err(error) = unsafe { crate::gp100_signed_gr::request(pci, pack) } {
+            // As at the refusal without a memory size below: a memory clock that an earlier session
+            // left changed must not stay so because every open fails here.
+            // SAFETY: sleepable first-open context, and no register lock is held yet.
+            if let Ok(mut guard) = unsafe { lease.lock_register_io() } {
+                restore_retained_memory_baselines(lease, pci, &mut guard);
+            }
+            return Err(error);
+        }
+        crate::gp100_signed_gr::log_not_started(pci);
     }
 
     let mut guard = unsafe { lease.lock_register_io() }?;
@@ -3099,6 +3238,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         None
     };
     let probed_vram_bytes = posted_vram.or_else(|| {
+        // Devinit sets up the memory of a P100. While `0x2240c` does not say that it ran, a size
+        // in `0x100ce0` is no reason to use that memory.
+        if profile.id == ChipId::Gp100 {
+            return nv_rs_core::gpu::vbios_devinit::gp104_posted_vram_bytes(&mut guard);
+        }
         nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok())
     });
     // Capacity admission precedes every dependent hardware setup (PCIe and HBM
@@ -3162,6 +3306,19 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     );
     let userd_eligible =
         nv_rs_core::mmu::vram::legacy_userd_eligible(probed_vram_bytes.is_some(), eligible_bytes);
+    #[cfg(not(nv_rs_edu_guest))]
+    let gp104_fb = match probe_gp104_fb_for_startup(
+        runtime,
+        profile.id,
+        probed_vram_bytes.is_some(),
+        || crate::devinit_bringup::gp104_framebuffer_facts(&mut guard),
+    ) {
+        Ok(facts) => facts,
+        Err(errno) => {
+            restore_retained_memory_baselines(lease, pci, &mut guard);
+            return Err(errno);
+        }
+    };
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
     let _ = apply_opt_in_pcie_gen_override(
         pci,
@@ -3357,13 +3514,83 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     if runtime {
         let vram_bytes = vram_bytes.ok_or(-5)?;
         unsafe extern "C" {
-            fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
-            fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
-            fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
+            fn nv_rs_pci_is_removed(pci: *mut core::ffi::c_void) -> bool;
         }
         // SAFETY: `lease` keeps `pci` live. ApiGuard holds the RM API lock for activation,
         // initial telemetry and retirement. Parked ticks use the non-blocking node lock.
         unsafe {
+            // Register and publish a storm-guarded cold PCI IRQ owner for Pascal
+            // (`GP100`..`GP108` share `NV_PMC_INTR_EN_{SET,CLEAR}_0` `0x160`/`0x180`
+            // and `XVE_EOI` `0x88704` with GV100) before `activate_legacy_runtime()`
+            // runs. `ColdRegistration::register_with_slot` verifies all PMC enable
+            // banks (including `PMC_BIT_HUB`) are masked before Linux registers the
+            // vector; `PMC_BIT_HUB` stays masked until HUB interrupt servicing is
+            // wired and tested so no unserviced hardware source can fire on shared
+            // INTx or remain armed across quiesce. `LiveEngine::activate_legacy`
+            // immediately binds and arms the storm-guarded `PFIFO | PGRAPH` servicer
+            // (scheduling a bounded delayed retry on transient failure). Declared
+            // before `_api` so teardown runs `deactivate_runtime` -> drop `_api` ->
+            // clear `COLD_IRQ_HANDLE` -> `nv_rs_irq_close_notify`.
+            let _pascal_irq = if profile.id.is_pascal() {
+                // Reserve the deferred-close slot OUTSIDE `LockedGpuRegisters` so any
+                // table-full reclamation runs without violating the register-lock order.
+                let reserved_slot = crate::irq::reserve_deferred_close_slot(pci);
+                match lease.lock_register_io() {
+                    Ok(mut g) => {
+                        let reg_res = match reserved_slot {
+                            Ok(slot) => ColdRegistration::register_with_slot(&mut g, slot),
+                            Err(err) => Err(err),
+                        };
+                        match reg_res {
+                            Ok(irq) => {
+                                drop(g);
+                                Some(PublishedColdIrq::new(pci, irq))
+                            }
+                            Err(err) => {
+                                nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32);
+                                // Verify ALL PMC interrupt enable banks (bank 0 including
+                                // PFIFO/PGRAPH/HUB AND bank 1) are masked before entering
+                                // degraded polled-only fallback without a cold IRQ owner.
+                                if let Err(mask_status) =
+                                    nv_rs_core::gpu::gv100_irq_service::StormGuardedServicer::mask_all(
+                                        &mut g,
+                                    )
+                                {
+                                    // Cannot confirm all PMC interrupt banks are masked: fail
+                                    // closed instead of entering degraded polled-only mode.
+                                    restore_retained_memory_baselines(lease, pci, &mut g);
+                                    drop(g);
+                                    return Err(if mask_status == NvStatus(0xf) {
+                                        -19
+                                    } else {
+                                        status_errno(mask_status)
+                                    });
+                                }
+                                // Degraded polled-only fallback: `NOTE_LEGACY_IRQ_FAIL` is recorded,
+                                // all PMC enable banks (`0x140 == 0 && 0x144 == 0`) are verified
+                                // masked so no unowned interrupt can fire, no cold IRQ owner is
+                                // published, and activation continues with polled PFIFO/PGRAPH
+                                // servicing (`0x2080_1702` / deferred poll).
+                                drop(g);
+                                None
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        // Cannot lock register IO to confirm Pascal's replayable-fault
+                        // interrupt is masked: fail closed instead of activating runtime.
+                        // Because register IO is unavailable here (e.g. `-ENODEV` on device
+                        // removal), any opt-in HBM/GDDR5X tuning baseline cannot be restored
+                        // on this open and remains retained in `lease` /
+                        // `RETAINED_GDDR5X_BASELINES` so the next open retries restoration
+                        // before applying any new tuning.
+                        nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32);
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            };
             // `nv_rs_runtime_park_wait` drops the RM API lock while parked and takes it
             // again at stop, so the caller must own it across activate, park and
             // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
@@ -3375,6 +3602,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 main_ctx_size,
                 vram_bytes,
                 userd_eligible,
+                gp104_fb,
             ) {
                 // The runtime stop below never runs, so take back here what this start changed,
                 // in the same order.
@@ -3433,7 +3661,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             } else {
                 0
             };
+            #[cfg(not(nv_rs_edu_guest))]
+            let mut gp102_events_started = false;
             if park_err.is_none() {
+                #[cfg(not(nv_rs_edu_guest))]
+                let energy_gpu_id = nv_rs_pci_gpu_id(pci);
+                #[cfg(not(nv_rs_edu_guest))]
+                let energy_start_ns = crate::clock::LinuxClock.monotonic_ns();
+                #[cfg(not(nv_rs_edu_guest))]
+                // Integrated energy resets to 0 on a new runtime worker (stock divergence SD-3278).
+                crate::rmapi_node::reset_live_energy_mj(energy_gpu_id);
                 let init_power_mw = match legacy_ina3221 {
                     None => {
                         nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, 0xff00_0000);
@@ -3456,12 +3693,33 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 };
                 crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None, true);
+                #[cfg(not(nv_rs_edu_guest))]
+                let mut energy = nv_rs_core::gpu::thermal_power::EnergyAccumulator::new(
+                    energy_start_ns,
+                    init_power_mw,
+                );
                 if pascal_ecc_mask != 0 {
                     poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
                 }
                 nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
                 if let Some(what) = profile.id.no_compute_log() {
                     nv_rs_legacy_fw_log(pci, what.as_ptr(), -95);
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102 {
+                    crate::gp102_events::start(pci, &mut |op| {
+                        // SAFETY: `_api` holds `nv_rs_rm_api_lock` and no other locks are held here.
+                        unsafe { crate::rmapi_node::with_rmapi_node_lock_from_api(op) };
+                    });
+                    gp102_events_started = true;
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                {
+                    let now_ns = crate::clock::LinuxClock.monotonic_ns();
+                    crate::rmapi_node::add_live_energy_mj(
+                        energy_gpu_id,
+                        energy.record_startup_interval(now_ns),
+                    );
                 }
                 loop {
                     match nv_rs_runtime_park_wait(pci) {
@@ -3471,21 +3729,50 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             crate::rmapi_engine::notify_gr_reset_complete(pci);
                         }
                         2 => {
-                            let hw_power_mw = if let Some(session) = pmu_i2c.as_mut() {
-                                legacy_ina3221.and_then(|cfg| session.poll_power_mw(lease, cfg))
+                            let telemetry_power = if let Some(session) = pmu_i2c.as_mut() {
+                                if let Some(cfg) = legacy_ina3221 {
+                                    // Serialize PRAMIN window (`0x1700`) access against
+                                    // `rmapi_engine.rs`, which moves `0x1700` under `rm_api`
+                                    // without `lock_register_io()`. Skip this tick when `rm_api`
+                                    // is busy instead of racing or clearing the last reading.
+                                    poll_parked_pmu_power_with(
+                                        // SAFETY: `nv_rs_runtime_park_wait` released `rm_api`
+                                        // while parked; `ApiGuard` releases it on drop.
+                                        || ApiGuard::try_acquire(),
+                                        || session.poll_power_mw(lease, cfg),
+                                    )
+                                } else {
+                                    Some(None)
+                                }
                             } else {
-                                poll_cpu_board_power(
+                                Some(poll_cpu_board_power(
                                     lease,
                                     profile.id,
                                     &mut legacy_ina3221,
                                     false,
-                                )
+                                ))
                             };
-                            crate::rmapi_node::update_live_telemetry(
-                                pci, 0, None, hw_power_mw, None, false,
-                            );
+                            if let Some(hw_power_mw) = telemetry_power {
+                                crate::rmapi_node::update_live_telemetry(
+                                    pci, 0, None, hw_power_mw, None, false,
+                                );
+                                #[cfg(not(nv_rs_edu_guest))]
+                                {
+                                    // Integrate board energy from worker power readings
+                                    // (stock divergence SD-3278).
+                                    let now_ns = crate::clock::LinuxClock.monotonic_ns();
+                                    crate::rmapi_node::add_live_energy_mj(
+                                        energy_gpu_id,
+                                        energy.record(now_ns, hw_power_mw),
+                                    );
+                                }
+                            }
                             if pascal_ecc_mask != 0 {
                                 poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
+                            }
+                            #[cfg(not(nv_rs_edu_guest))]
+                            if gp102_events_started {
+                                crate::gp102_events::recheck_parked_stall(pci);
                             }
                         }
                         3 => nv_rs_runtime_hshub_complete(pci, -95),
@@ -3498,6 +3785,17 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             }
+            #[cfg(not(nv_rs_edu_guest))]
+            let events_stop_err = if gp102_events_started {
+                let abandoned = nv_rs_pci_is_removed(pci);
+                crate::gp102_events::stop(pci, abandoned, &mut |op| {
+                    // SAFETY: `_api` holds `nv_rs_rm_api_lock` and no other locks are held here.
+                    unsafe { crate::rmapi_node::with_rmapi_node_lock_from_api(op) };
+                })
+                .err()
+            } else {
+                None
+            };
             let stop_err = if let Some(session) = pmu_i2c.take() {
                 let pack_ref = gp104_runtime_fw
                     .as_ref()
@@ -3507,9 +3805,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             } else {
                 None
             };
+            #[cfg(not(nv_rs_edu_guest))]
+            let stop_err = events_stop_err.or(stop_err);
             // Invalidate live power and volatile ECC telemetry on legacy runtime retirement so a
             // stopped producer never leaves stale readings or baselines in RMAPI GPU facts.
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true);
+            #[cfg(not(nv_rs_edu_guest))]
+            crate::rmapi_node::reset_live_energy_mj(nv_rs_pci_gpu_id(pci));
             if pascal_ecc_mask != 0 {
                 crate::rmapi_node::clear_live_ecc(pci);
             }
@@ -3921,6 +4223,8 @@ fn open_trace_note(pci: *mut core::ffi::c_void, step: u32) {
 /// the key storage. This entry runs in sleepable VFS context.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> i32 {
+    // SAFETY: Caller upholds the `# Safety` contract of `nv_rs_gpu_first_open`;
+    // `key` null/alignment checks guard `key.read()` below.
     unsafe {
         if key.is_null()
             || !(key as usize).is_multiple_of(core::mem::align_of::<gpu_registry::Key>())
@@ -3973,12 +4277,23 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                         }
                     }
                     let (runtime, level) = resolve_bringup_mode();
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if legacy_profile.id.is_pascal() {
+                        crate::irq::retry_deferred_cold_irq_closes_for_pci(lease.pci_token())?;
+                    }
                     return boot_maxwell_pascal_pre_gsp(&lease, legacy_profile, level, runtime);
                 }
+                #[cfg(not(nv_rs_edu_guest))]
+                crate::irq::retry_deferred_cold_irq_closes_for_pci(lease.pci_token())?;
+                #[cfg(not(nv_rs_edu_guest))]
+                let reserved_slot = crate::irq::reserve_deferred_close_slot(lease.pci_token())?;
                 let (pci_token, _irq) = {
                     let mut guard = lease.lock_register_io()?;
                     let pci_token = guard.pci_token();
                     device_software::admit_cold_irq(&lease, &mut guard)?;
+                    #[cfg(not(nv_rs_edu_guest))]
+                    let irq = ColdRegistration::register_with_slot(&mut guard, reserved_slot)?;
+                    #[cfg(nv_rs_edu_guest)]
                     let irq = ColdRegistration::register(&mut guard)?;
                     #[cfg(nv_rs_edu_guest)]
                     if vm_verify_open_irq(guard.pci_token(), irq.mode()) != 0 {
@@ -3989,17 +4304,7 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                 #[cfg(nv_rs_edu_guest)]
                 let _ = pci_token;
                 #[cfg(not(nv_rs_edu_guest))]
-                struct ColdIrqPublish(*mut core::ffi::c_void);
-                #[cfg(not(nv_rs_edu_guest))]
-                impl Drop for ColdIrqPublish {
-                    fn drop(&mut self) {
-                        crate::rmapi_engine::set_cold_irq_handle(self.0, core::ptr::null_mut());
-                    }
-                }
-                #[cfg(not(nv_rs_edu_guest))]
-                crate::rmapi_engine::set_cold_irq_handle(pci_token, _irq.raw_ptr());
-                #[cfg(not(nv_rs_edu_guest))]
-                let _irq_pub = ColdIrqPublish(pci_token);
+                let _irq_pub = PublishedColdIrq::new(pci_token, _irq);
                 runtime_threads::with(|registry| {
                     let mut services = ThreadServices::new(UnavailableDiagnostics);
                     let mut current = registry
@@ -4229,6 +4534,9 @@ mod pm_verify_tests {
             Self::new_with_boot(progress, posted, 0x1370_0000)
         }
         fn new_with_boot(progress: DevinitProgress, posted: u32, boot_family: u32) -> Self {
+            Self::new_board(progress, posted, boot_family, 0x1c81)
+        }
+        fn new_board(progress: DevinitProgress, posted: u32, boot_family: u32, device: u16) -> Self {
             // SAFETY: this fixture owns fresh PCI and pinned GPU test storage.
             unsafe {
                 fixture_mmio_enable();
@@ -4246,7 +4554,7 @@ mod pm_verify_tests {
                 let storage = Box::into_raw(Box::new(MaybeUninit::<gpu::KernelGpu>::uninit()));
                 let info = ProbeInfo {
                     vendor: 0x10de,
-                    device: 0x1c81,
+                    device,
                     subvendor: 0x10de,
                     subdevice: 0,
                     boot0,
@@ -4395,6 +4703,35 @@ mod pm_verify_tests {
         }
     }
 
+    /// A P100 that reads a memory size, but not as initialized, is refused before the start writes a
+    /// register.
+    #[test]
+    fn a_gp100_with_a_memory_size_but_without_devinit_does_not_start() {
+        use nv_rs_core::gpu::legacy_hal::chip::profile_for_chip;
+
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let start = |posted| {
+            let gpu = GpuFixture::new_with_boot(DevinitProgress::Fresh, posted, 0x1300_0000);
+            let before = gpu.writes();
+            let result = super::boot_maxwell_pascal_pre_gsp_inner(
+                &gpu.lease(),
+                profile_for_chip(ChipId::Gp100),
+                1,
+                true,
+            );
+            (result, gpu.writes() - before)
+        };
+
+        for posted in [0, u32::MAX, 0xbadf_5040] {
+            assert_eq!(start(posted), (Err(-5), 0), "{posted:#x}");
+        }
+        // Control: an initialized card gets as far as the activation, which this fixture has no RM
+        // node for.
+        let (control, writes) = start(2);
+        assert_eq!(control, Err(-19));
+        assert_ne!(writes, 0);
+    }
+
     /// A fixture GPU at bus 0x7a and `slot` that `gp100_cold_post` started, with its latch.
     fn started_p100(slot: u32) -> (GpuFixture, nv_rs_core::gpu::gp100_cold_post::DeviceLatch) {
         use nv_rs_core::gpu::gp100_cold_post::{DeviceLatch, Latch};
@@ -4466,6 +4803,118 @@ mod pm_verify_tests {
         }
     }
 
+    /// Stands for the function of `pci_adapter.c`, which also waits for the transactions.
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn nv_rs_pci_quiesce_dma(pci: *mut c_void) -> i32 {
+        unsafe extern "C" {
+            fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
+        }
+        // SAFETY: the caller passes the PCI token of its fixture.
+        unsafe { nv_rs_pci_bus_master(pci, false) }
+    }
+
+    /// What `start` returns on a GP100 with this PCI device id, and the register writes it made.
+    fn with_gp100(
+        device: u16,
+        start: impl FnOnce(&GpuFixture) -> Result<(), i32>,
+    ) -> (Result<(), i32>, u32) {
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1300_0000, device);
+        let before = gpu.writes();
+        let result = start(&gpu);
+        (result, gpu.writes() - before)
+    }
+
+    /// The runtime start without the flush page.
+    fn start_inner(gpu: &GpuFixture) -> Result<(), i32> {
+        use nv_rs_core::gpu::legacy_hal::chip::profile_for_chip;
+        let gp100 = profile_for_chip(ChipId::Gp100);
+        super::boot_maxwell_pascal_pre_gsp_inner(&gpu.lease(), gp100, 1, true)
+    }
+
+    fn start_gp100(device: u16) -> (Result<(), i32>, u32) {
+        with_gp100(device, start_inner)
+    }
+
+    const PCIE_16GB: u16 = 0x15f8;
+
+    /// With `gp100_signed_gr=1` a missing file ends the start before its first register write; only
+    /// `boot_maxwell_pascal_pre_gsp` has written the flush page by then, and it takes that back. On
+    /// another board, and with every file there, the start is the one of the parameter's value 0.
+    #[test]
+    fn a_missing_file_of_the_signed_start_ends_it_before_the_card_is_set_up() {
+        use crate::gp100_signed_gr::tests::Files;
+        const SXM2: u16 = 0x15f9;
+        let without = start_gp100(PCIE_16GB);
+        assert_ne!(without.1, 0);
+
+        let missing = Files::without_unload_image();
+        assert_eq!(missing.installed(|| start_gp100(PCIE_16GB)), (Err(-2), 0));
+        assert_ne!(missing.installed(|| start_gp100(SXM2)).1, 0);
+        assert_eq!(Files::good().installed(|| start_gp100(PCIE_16GB)), without);
+    }
+
+    /// The two writes are the address of the flush page and the 0 that takes it back.
+    #[test]
+    fn a_missing_file_of_the_signed_start_leaves_no_flush_page() {
+        use crate::{
+            gp100_signed_gr::tests::{Files, Restore},
+            gpu_registry,
+        };
+        use nv_rs_core::gpu::{
+            acr_inputs::FLUSH_ADDRESS_REGISTER, legacy_hal::chip::profile_for_chip,
+        };
+        let start = |gpu: &GpuFixture| {
+            let mut key = gpu_registry::Key::invalid();
+            // SAFETY: the fixture's GPU and PCI token outlive the entry, which `_entry` ends.
+            let published =
+                unsafe { gpu_registry::nv_rs_gpu_registry_publish(gpu.raw, gpu.pci, &mut key) };
+            assert_eq!(published, 0);
+            let _entry = Restore(|| {
+                // SAFETY: the start has given its lease back.
+                let retired = unsafe { gpu_registry::nv_rs_gpu_registry_retire(gpu.raw, &key) };
+                assert!(retired == 0 || std::thread::panicking());
+            });
+            let pages = gpu.live_dma();
+            let gp100 = profile_for_chip(ChipId::Gp100);
+            let result = super::boot_maxwell_pascal_pre_gsp(&gpu.lease(), gp100, 1, true);
+            assert_eq!(gpu.live_dma(), pages);
+            // SAFETY: the fixture exclusively owns this test register map.
+            assert_eq!(unsafe { fixture_mmio_get(FLUSH_ADDRESS_REGISTER.into()) }, 0);
+            result
+        };
+        let missing = Files::without_unload_image();
+        assert_eq!(missing.installed(|| with_gp100(PCIE_16GB, start)), (Err(-2), 2));
+    }
+
+    /// A start that a missing file ends still puts back the memory clock that an earlier session
+    /// left changed.
+    #[test]
+    fn a_missing_file_of_the_signed_start_does_not_keep_the_memory_clock_changed() {
+        use crate::gp100_signed_gr::tests::Files;
+        use nv_rs_core::gpu::hbm_clock::{HbmCoeff, CFG_PLL_LOCK, PROFILE_GP100};
+        const STOCK: HbmCoeff = HbmCoeff(0x0001_3502);
+        let start = |gpu: &GpuFixture| {
+            for &site in PROFILE_GP100.sites {
+                // SAFETY: the fixture exclusively owns this test register map.
+                unsafe {
+                    fixture_mmio_set(PROFILE_GP100.site_cfg(site).into(), CFG_PLL_LOCK);
+                    // What the write to all sites leaves in each of them.
+                    fixture_mmio_set(PROFILE_GP100.site_coeff(site).into(), STOCK.0);
+                }
+            }
+            gpu.lease().record_gp100_hbm_baseline(STOCK);
+            let result = start_inner(gpu);
+            // SAFETY: as above.
+            let written = unsafe { fixture_mmio_get(PROFILE_GP100.coeff_write_reg.into()) };
+            assert_eq!(written, STOCK.0);
+            assert_eq!(gpu.lease().gp100_hbm_baseline(), None);
+            result
+        };
+        let missing = Files::without_unload_image();
+        assert_eq!(missing.installed(|| with_gp100(PCIE_16GB, start)), (Err(-2), 1));
+    }
+
     fn fail_cold_post() -> Result<(), i32> {
         Err(-5)
     }
@@ -4492,7 +4941,12 @@ mod pm_verify_tests {
             (Err(-19), Err(-5), Err(-19)),
         ] {
             let mut torn_down = false;
-            let retirement = super::bar1_bringup::RuntimeRetirement { startup, error: -16, slot: 0 };
+            let retirement = super::bar1_bringup::RuntimeRetirement {
+                startup,
+                error: -16,
+                slot: 0,
+                engine_retired: false,
+            };
             let result = super::finish_stage_teardown(Some(retirement), || {
                 torn_down = true;
                 teardown
@@ -5000,5 +5454,110 @@ mod pm_verify_tests {
         ] {
             assert!(!pascal_cold_post_chip(chip), "{chip:?}");
         }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn parked_pmu_power_poll_skips_when_rm_api_busy_and_releases_before_return() {
+        use super::poll_parked_pmu_power_with;
+        use core::cell::Cell;
+
+        struct MockGuard<'a>(&'a Cell<bool>);
+        impl Drop for MockGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+
+        // Busy lock: poll is never invoked and caller gets `None` (skip telemetry update).
+        let polled = Cell::new(false);
+        let busy = poll_parked_pmu_power_with::<MockGuard<'_>>(
+            || None,
+            || {
+                polled.set(true);
+                Some(25_000)
+            },
+        );
+        assert_eq!(busy, None);
+        assert!(!polled.get());
+
+        // Free lock: poll executes with lock held and guard is dropped before returning.
+        let held = Cell::new(false);
+        let observed_held = Cell::new(false);
+        let ok = poll_parked_pmu_power_with(
+            || {
+                held.set(true);
+                Some(MockGuard(&held))
+            },
+            || {
+                observed_held.set(held.get());
+                Some(27_500)
+            },
+        );
+        assert_eq!(ok, Some(Some(27_500)));
+        assert!(observed_held.get());
+        assert!(!held.get());
+
+        // Free lock with hardware poll failure: returns `Some(None)` so fail-safe clears power.
+        let failed = poll_parked_pmu_power_with(
+            || {
+                held.set(true);
+                Some(MockGuard(&held))
+            },
+            || None,
+        );
+        assert_eq!(failed, Some(None));
+        assert!(!held.get());
+    }
+
+    #[test]
+    fn gp104_fb_startup_probe_propagates_errors_and_skips_ineligible_paths() {
+        use super::probe_gp104_fb_for_startup;
+        use crate::devinit_bringup::Gp104FramebufferFacts;
+        use nv_rs_core::gpu::gp104_framebuffer::Gp104FramebufferGeometry;
+        use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+
+        let sample = Gp104FramebufferFacts {
+            ram_type: 8,
+            geometry: Gp104FramebufferGeometry {
+                bus_width_bits: 256,
+                fbp_count: 4,
+                fbp_mask: 0xf,
+                l2_bytes: 2 * 1024 * 1024,
+                ltc_count: 8,
+                lts_count: 16,
+            },
+        };
+        let mut called = false;
+        assert_eq!(
+            probe_gp104_fb_for_startup(false, ChipId::Gp104, true, || {
+                called = true;
+                Ok(sample)
+            }),
+            Ok(None)
+        );
+        assert_eq!(
+            probe_gp104_fb_for_startup(true, ChipId::Gp106, true, || {
+                called = true;
+                Ok(sample)
+            }),
+            Ok(None)
+        );
+        assert_eq!(
+            probe_gp104_fb_for_startup(true, ChipId::Gp104, false, || {
+                called = true;
+                Ok(sample)
+            }),
+            Ok(None)
+        );
+        assert!(!called);
+        assert_eq!(
+            probe_gp104_fb_for_startup(true, ChipId::Gp104, true, || Ok(sample)),
+            Ok(Some(sample))
+        );
+        assert_eq!(
+            probe_gp104_fb_for_startup(true, ChipId::Gp104, true, || Err(-5)),
+            Err(-5)
+        );
     }
 }

@@ -70,6 +70,11 @@ pub const CMD_P2P_UNREGISTER_VIDMEM: u32 = 0x503c_0105;
 pub const CMD_MEM_SURFACE_INFO: u32 = 0x0041_0110;
 /// 0x410118 `NV0041_CTRL_CMD_GET_MEM_PAGE_SIZE` (8 bytes; `_nv043651rm`).
 pub const CMD_MEM_PAGE_SIZE: u32 = 0x0041_0118;
+/// 0x410103 `NV0041_CTRL_CMD_GET_SURFACE_PHYS_ATTR` (48 bytes; `memCtrlCmdGetSurfacePhysAttrLvm`). Exported by the
+/// GMCAPI releases' tables, not by 580.178.04's; nvidia-modeset's EVO4 (Blackwell display) surface descriptors use it.
+pub const CMD_MEM_SURFACE_PHYS_ATTR: u32 = 0x0041_0103;
+/// Its parameter block's size (`NV0041_CTRL_GET_SURFACE_PHYS_ATTR_PARAMS`).
+pub const SURFACE_PHYS_ATTR_PARAMS: u32 = 48;
 pub const ADDR_SPACE_SYSMEM: u32 = 1;
 pub const ADDR_SPACE_FBMEM: u32 = 2;
 pub const ADDR_SPACE_REGMEM: u32 = 3;
@@ -149,10 +154,10 @@ fn quad(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
 fn put(bytes: &mut [u8], offset: usize, value: u32) {
-    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(bytes, offset, value);
 }
 fn put_quad(bytes: &mut [u8], offset: usize, value: u64) {
-    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u64(bytes, offset, value);
 }
 
 /// The fields of `NV_MEMORY_ALLOCATION_PARAMS` the constructors read or write. The other
@@ -1308,6 +1313,21 @@ fn collect_backing_extent_or_scatter<A: RmAlloc>(
         }
     }
     Ok(())
+}
+
+/// Calls `f` for each 28-bit PFN in `lists`, in order. A PFN that came earlier is left out.
+fn for_each_unique_pfn(lists: &[&[u32]], mut f: impl FnMut(u32)) {
+    const PFN_MASK: u32 = 0x0fff_ffff;
+    for (list_idx, list) in lists.iter().enumerate() {
+        for (elem_idx, &raw_pfn) in list.iter().enumerate() {
+            let pfn = raw_pfn & PFN_MASK;
+            let earlier_lists = lists[..list_idx].iter().copied().flatten();
+            let mut earlier = earlier_lists.chain(&list[..elem_idx]);
+            if !earlier.any(|&prev| prev & PFN_MASK == pfn) {
+                f(pfn);
+            }
+        }
+    }
 }
 
 fn push_scatter_chain_extents<A: RmAlloc>(
@@ -2893,6 +2913,15 @@ const _: () = {
     assert!(offset_of!(OsDescPin, created_id) == 32);
 };
 
+/// [`os_desc_prepin`] for a user ioctl: a request the dispatcher refuses (wrong node or
+/// size) never pins, as stock's `rm_ioctl` refuses it before `RmAllocOsDescriptor`.
+pub fn os_desc_prepin_ioctl(escape: u32, top: &[u8], control_node: bool) -> Option<OsDescriptor> {
+    match super::escape::route(escape, top.len(), control_node, 0) {
+        super::escape::Route::Fail(_) => None,
+        super::escape::Route::Accept { .. } => os_desc_prepin(escape, top),
+    }
+}
+
 /// Decodes the user range from the copied ioctl packet before the node mutex is acquired.
 pub fn os_desc_prepin(escape: u32, top: &[u8]) -> Option<OsDescriptor> {
     // NVOS32 AllocOsDesc carries an application VA, not an OS page token.
@@ -3100,6 +3129,11 @@ pub trait OsMemory {
     fn caller_ns_pid(&self, pid: u32) -> u32 {
         pid
     }
+    /// The calling task is in the init PID namespace (`os_is_init_ns`: `task_active_pid_ns(current) ==
+    /// &init_pid_ns`).
+    fn caller_in_init_pid_ns(&self) -> bool {
+        true
+    }
     /// Validates and retains a `/dev/nvidia-caps` file descriptor for `minor`
     /// (`osRmCapAcquire` / `nv_cap_validate_and_dup_fd`, `os.c:4992-5073`, `nv-caps.c:506-559`).
     /// Returns `Err(status::NOT_SUPPORTED)` when `nvidia-caps` is not registered so callers can
@@ -3232,12 +3266,6 @@ pub trait OsMemory {
     }
     /// Hardware: the end of a BAR0 register-window mapping.
     fn unmap_register(&mut self, _gpu: u32, _address: u64) {}
-    /// Returns `true` when [`Self::kernel_write`] already performs bounded timed retries on
-    /// `BUSY_RETRY` (as in production `KernelOs`), so callers make a single attempt instead of
-    /// multiplying retry loops while holding the RMAPI node mutex.
-    fn kernel_write_retries_busy(&self) -> bool {
-        false
-    }
     /// Stores `bytes` at byte `offset` of a page allocation through its kernel mapping
     /// (`memdescGetKernelMapping`, else `memmgrMemBeginTransfer`/`EndTransfer`): how the
     /// channel code writes a notification record into a client's notifier (0xc36f0108,
@@ -3713,7 +3741,8 @@ pub struct Object {
     /// Bytes of the object (`Memory::Length`).
     pub size: u64,
     pub backing: Backing,
-    /// The ThirdPartyP2P object the video memory is registered with (0x503c0104).
+    /// The ThirdPartyP2P object the video memory is registered with (0x503c0104), 0 for none. A copy of the object
+    /// starts without a registration. The registered address is not kept (stock divergence SD-273).
     pub p2p: u32,
     /// True when allocated with `NVOS32_ATTR2_PROTECTION_DEVICE_READ_ONLY`.
     pub device_read_only: bool,
@@ -4364,6 +4393,7 @@ impl<A: RmAlloc> Table<A> {
             self.export_pin_index.insert(k0, k1, idx);
             self.export_pins_live += 1;
         }
+        self.end_return(backing);
         self.video_cache_on_add(gpu, backing);
         true
     }
@@ -4379,6 +4409,7 @@ impl<A: RmAlloc> Table<A> {
     pub fn commit_cpu_map_pin(&mut self, slot: usize, owner: u64, gpu: u32, backing: Backing) {
         if let Some(entry) = self.cpu_map_pins.get_mut(slot) {
             *entry = Some((owner, gpu, backing));
+            self.end_return(backing);
             self.video_cache_on_add(gpu, backing);
         }
     }
@@ -4581,11 +4612,15 @@ impl<A: RmAlloc> Table<A> {
         Some((offset, bytes, scatter_id))
     }
 
-    fn video_cache_on_add(&mut self, gpu: u32, backing: Backing) {
-        // A system alias, export or CPU pin may outlive its RM handle.
+    /// A new user of `backing` other than the kernel's own pins ends the return of that memory: a system alias, export
+    /// or CPU pin may outlive its RM handle.
+    fn end_return(&mut self, backing: Backing) {
         if let Backing::System { pages, .. } = backing {
             self.forget_promotion(|_, token| token == pages);
         }
+    }
+
+    fn video_cache_on_add(&mut self, gpu: u32, backing: Backing) {
         let Some((offset, bytes, scatter_id)) = self.video_change(backing) else {
             return;
         };
@@ -4664,6 +4699,13 @@ impl<A: RmAlloc> Table<A> {
     /// Reserves storage before mutating the ledger so an OOM error leaves both the
     /// existing retired-page list and `video_cache` coherent.
     pub fn set_retired_pfns(&mut self, gpu: u32, pfns: &[u32]) -> Result<(), NvStatus> {
+        self.set_retired_pfn_lists(gpu, &[pfns])
+    }
+
+    /// Replaces the retired-page ledger for `gpu` with the deduplicated union of one or
+    /// more PFN slices (used when ECC mode is unknown and both ECC-on and ECC-off PFNs
+    /// must be excluded, stock divergence SD-237).
+    pub fn set_retired_pfn_lists(&mut self, gpu: u32, lists: &[&[u32]]) -> Result<(), NvStatus> {
         let mut kept = 0usize;
         for &(rgpu, _) in self.retired_pages.as_slice() {
             if rgpu != gpu {
@@ -4671,19 +4713,7 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         let mut add_count = 0usize;
-        for (idx, &raw_pfn) in pfns.iter().enumerate() {
-            let pfn = raw_pfn & 0x0fff_ffff;
-            let mut dup = false;
-            for &prev in &pfns[..idx] {
-                if (prev & 0x0fff_ffff) == pfn {
-                    dup = true;
-                    break;
-                }
-            }
-            if !dup {
-                add_count += 1;
-            }
-        }
+        for_each_unique_pfn(lists, |_| add_count += 1);
         if !self
             .retired_pages
             .reserve_total(kept.saturating_add(add_count))
@@ -4706,20 +4736,10 @@ impl<A: RmAlloc> Table<A> {
         while self.retired_pages.len() > write {
             let _ = self.retired_pages.pop();
         }
-        for (idx, &raw_pfn) in pfns.iter().enumerate() {
-            let pfn = raw_pfn & 0x0fff_ffff;
-            let mut dup = false;
-            for &prev in &pfns[..idx] {
-                if (prev & 0x0fff_ffff) == pfn {
-                    dup = true;
-                    break;
-                }
-            }
-            if !dup {
-                let base = u64::from(pfn) << 12;
-                let _ = self.retired_pages.try_push((gpu, base));
-            }
-        }
+        for_each_unique_pfn(lists, |pfn| {
+            let base = u64::from(pfn) << 12;
+            let _ = self.retired_pages.try_push((gpu, base));
+        });
         Ok(())
     }
 
@@ -5000,9 +5020,10 @@ impl<A: RmAlloc> Table<A> {
         !self.promotions.is_empty()
     }
 
-    /// An object that [`Table::retarget_mapped`] took from video memory and whose place there is free again: the
-    /// object, that place, and in `pins` its mappings' pins. Any other user it got since then has ended its note.
-    /// `exclude` sees the object as it would be there.
+    /// A mapped object that [`Table::retarget_mapped`], or [`Table::commit_eviction`] before it was mapped, took from
+    /// video memory and whose place there is free again: the object, that place, and in `pins` its mappings' pins. Any
+    /// other user it got since then has ended its note. `exclude` sees the object as it would be there and refuses pins
+    /// that are not of mappings.
     pub(super) fn select_return(
         &mut self,
         engine: &dyn super::channel::Engine,
@@ -5094,6 +5115,16 @@ impl<A: RmAlloc> Table<A> {
         }
         self.video_use[slot] = 1;
         self.touch_video(slot);
+    }
+
+    /// The memory of `backing` stays where it is from now on: page table entries point to it that have no record.
+    /// `pin_export` has already ended its return to video memory.
+    pub(super) fn keep_in_place(&mut self, gpu: u32, backing: Backing) {
+        for (object, stamp) in self.objects.iter().zip(self.video_use.iter_mut()) {
+            if object.is_some_and(|o| backing_shares_resource(o.gpu, o.backing, gpu, backing)) {
+                *stamp = 0;
+            }
+        }
     }
 
     fn forget_promotion(&mut self, matches: impl Fn(usize, OsToken) -> bool) {
@@ -8273,6 +8304,15 @@ impl<A: RmAlloc> Table<A> {
         let slot = self.obj_slot(client, handle)?;
         self.objects[slot].as_mut()
     }
+    /// Ends every registration with the ThirdPartyP2P object `p2p` of `client`, which is being freed
+    /// (`thirdpartyp2pDestruct_IMPL`, 580.178.04 `third_party_p2p.c`).
+    pub(super) fn end_p2p_registrations(&mut self, client: u32, p2p: u32) {
+        for object in self.objects.iter_mut().flatten() {
+            if object.client == client && object.p2p == p2p {
+                object.p2p = 0;
+            }
+        }
+    }
     pub(super) fn object_id(&self, client: u32, handle: u32) -> Option<u64> {
         self.obj_slot(client, handle)
             .map(|slot| self.object_ids.get(slot))
@@ -8317,6 +8357,11 @@ impl<A: RmAlloc> Table<A> {
             if !self.dma_refs_disabled {
                 self.dma_refs[slot] = 0;
             }
+        }
+        // The pins of UVM mappings move with the memory; any other pin of the kernel keeps it in place while it exists
+        // (`exclude` of [`Table::select_return`]).
+        if object.client != 0 {
+            self.end_return(object.backing);
         }
         self.video_cache_on_add(object.gpu, object.backing);
         match object.backing {
@@ -11102,6 +11147,64 @@ mod tests {
             assert_eq!(return_target(&mut table, host), None, "{case}");
             assert_eq!(return_target(&mut table, other), Some(b.backing), "{case}");
         }
+    }
+
+    /// CUDA maps through UVM, which holds the memory by its own reference and not by an RM map.
+    #[test]
+    fn memory_that_moved_unmapped_can_return_after_uvm_maps_it() {
+        let (mut table, a, _) = displaced_pair();
+        let host = table.find(a.client, a.handle).unwrap();
+        let heap = VideoRegion {
+            base: 0,
+            last: 0xffff,
+        };
+        let select = |table: &mut Table| {
+            let mut pins = DynVec::new();
+            let found = table
+                .select_return(
+                    &crate::rmapi::channel::NoEngine,
+                    7,
+                    heap,
+                    &mut pins,
+                    |_, _| false,
+                )
+                .unwrap();
+            let mut pins = pins.as_slice().to_vec();
+            pins.sort_unstable();
+            found.map(|(source, target)| (source, target, pins))
+        };
+        assert_eq!(select(&mut table), None, "nothing is mapped");
+        let first = table.pin_object(a.client, a.handle).unwrap();
+        assert_eq!(
+            select(&mut table),
+            Some((host, a.backing, std::vec![first]))
+        );
+        let second = table.pin_object(0, first).unwrap();
+        let found = Some((host, a.backing, std::vec![first, second]));
+        assert_eq!(select(&mut table), found, "with every mapping");
+        assert_eq!(
+            return_target(&mut table, host),
+            None,
+            "not without the entries of the mappings"
+        );
+        table.remove(0, first).unwrap();
+        table.remove(0, second).unwrap();
+        assert_eq!(select(&mut table), None, "unmapped again");
+        assert_eq!(
+            return_target(&mut table, host),
+            Some(a.backing),
+            "an RM map brings it back then"
+        );
+        table.pin_object(a.client, a.handle).unwrap();
+        assert!(select(&mut table).is_some());
+        let alias = Object {
+            handle: 11,
+            duped: true,
+            ..host
+        };
+        table.insert(alias).unwrap();
+        table.remove(alias.client, alias.handle).unwrap();
+        assert_eq!(select(&mut table), None, "another user ends it");
     }
 
     #[test]

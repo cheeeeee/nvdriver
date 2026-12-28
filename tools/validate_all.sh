@@ -112,13 +112,14 @@ skip_step() {
 #   needs="A B"  start after A and B ended, whatever their result: this step uses files they write, or they use its files
 #   gate=A       like needs, and skip this step if A failed or was skipped
 #   lock=NAME    never run together with another step that has the same lock
-#   cpus=N gib=N what it uses at its peak (default 1 CPU, 0 GiB); cpus=0 for one that mostly waits
+#   cpus=N       CPUs it keeps busy on average (default 1); 0 for one that mostly waits
+#   gib=N        its peak memory in GiB (default 0)
 #   secs=N       roughly how long it takes; only decides which step starts first
 # Each run leaves the start and end of its steps, in seconds, in $LOGS/times.txt: `sort -n` shows what to improve next.
 # A step may only refer to steps listed before it, so there are no cycles.
 unset needs gate lock cpus gib secs # not from the caller's environment
 NAME=() KIND=() CMD=() DEPS=() GATE=() LOCK=() CPUS=() GIB=() SECS=()
-declare -A INDEX=() PID_STEP=()
+declare -A INDEX=() PID_STEP=() PID_START=()
 list_step() {
     local kind=$1 name=$2 dep i=${#NAME[@]}
     shift 2
@@ -134,15 +135,30 @@ list_step() {
 }
 for kind in step skip77_step warn_step optional_step prepare; do eval "$kind() { list_step $kind \"\$@\"; }"; done
 
-# Stop every running step with the process group it was started in: SIGINT first, as Ctrl-C in a terminal does, because the
-# Python tests remove their temporary files on it; SIGTERM after 5 s; SIGKILL after 40 s.
+# Sets STARTED to the time process $1 started, in clock ticks since boot, or to nothing if there is no such process.
+start_time() {
+    STARTED=
+    read -r STARTED 2>/dev/null <"/proc/$1/stat" || return 1
+    set -- ${STARTED##*) }
+    STARTED=${20}
+}
+
+# Is process group $1 still the one whose first process started at PID_START[$1]? The number stays taken as long as the
+# group has a process, so a first process with another start time means that the group is gone and its number was reused.
+same_group() {
+    start_time "$1" || return 0 # only later processes of the group are left, or nothing
+    [ "$STARTED" = "${PID_START[$1]:-}" ]
+}
+
+# Stop these process groups (each step has its own, numbered like its first process): SIGINT first, as Ctrl-C in a
+# terminal does, because the Python tests remove their temporary files on it; SIGTERM after 5 s; SIGKILL after 40 s.
 stop_steps() {
-    local pid sig=INT n=0 left=("${!PID_STEP[@]}")
+    local pid sig=INT n=0 left=("$@")
     while [ "${#left[@]}" -gt 0 ]; do
         case $n in 0) sig=INT ;; 50) sig=TERM ;; 400) sig=KILL ;; 410) break ;; *) sig=0 ;; esac
         for pid in "${!left[@]}"; do
             # a group that is gone is never signalled again: its number may be reused
-            kill "-$sig" -- "-${left[pid]}" 2>/dev/null || unset "left[pid]"
+            { same_group "${left[pid]}" && kill "-$sig" -- "-${left[pid]}" 2>/dev/null; } || unset "left[pid]"
         done
         sleep 0.1
         n=$((n + 1))
@@ -151,8 +167,8 @@ stop_steps() {
 
 STATUS=() # exit status of each step that ended; "skipped" when its gate did not pass
 run_steps() {
-    local n=${#NAME[@]} i dep best pid status shown=0 cpus_free=$JOBS gib_free=0 key value
-    local -a rank=() state=() why=() began=() gone=() STEP_PID=()
+    local n=${#NAME[@]} i dep best pid candidate status shown=0 cpus_free=$JOBS gib_free=0 key value
+    local -a rank=() state=() why=() began=() STEP_PID=()
     local t0=${EPOCHREALTIME/[.,]/}
     local -A held=()
     while read -r key value _; do [ "$key" != MemAvailable: ] || gib_free=$((value / 1048576 - 1)); done 2>/dev/null </proc/meminfo
@@ -166,9 +182,9 @@ run_steps() {
     exec 3>"$LOGS/times.txt" || exit 2
     mkfifo "$RUN_DIR/pipe" && exec 4<>"$RUN_DIR/pipe" || exit 2
     while :; do
-        # asked to stop, or the script itself was killed
-        if [ -e "$RUN_DIR/stop" ] || ! kill -0 "$$" 2>/dev/null; then
-            stop_steps
+        # asked to stop, the script itself was killed, or its directory was deleted, where a request could not arrive
+        if [ -e "$RUN_DIR/stop" ] || [ ! -p "$RUN_DIR/pipe" ] || ! kill -0 "$$" 2>/dev/null; then
+            stop_steps "${!PID_STEP[@]}"
             rm -rf "$RUN_DIR"
             exit 1
         fi
@@ -194,10 +210,16 @@ run_steps() {
             set -m
             (
                 exec 5>&4 3>&- 4>&-
+                # Registered before it does any work, so that `supervise` can stop it if the scheduler is killed. If the
+                # list is still open after the write, `supervise` will read a complete record; if not, do not start.
+                start_time "$BASHPID" && echo "$STARTED" >"$RUN_DIR/groups/$BASHPID" && [ -d "$RUN_DIR/groups" ] || exit 1
                 eval "run_${KIND[i]} ${NAME[i]} ${CMD[i]}" 5>&-
-                echo "$i $?" >&5
+                printf '%s\n' "$?" >"$RUN_DIR/$i.status" || exit 1
+                printf '\n' >&5
             ) >"$RUN_DIR/$i" </dev/null &
             PID_STEP[$!]=$i STEP_PID[i]=$!
+            start_time "$!"
+            PID_START[$!]=$STARTED
             set +m
             state[i]=running began[i]=$(((${EPOCHREALTIME/[.,]/} - t0) / 100000))
             cpus_free=$((cpus_free - CPUS[i])) gib_free=$((gib_free - GIB[i]))
@@ -205,25 +227,25 @@ run_steps() {
             continue
         fi
         ((${#PID_STEP[@]})) || break
-        # Each step writes its number and status to the pipe. `read` gives up after a second to look for a request to
-        # stop, and for a step that was killed before it could write.
-        if read -r -t 1 i status <&4; then
-            [ "${state[i]}" = running ] || continue
-        else
-            i= dep=" $(jobs -rp | tr '\n' ' ')"
-            for pid in "${!PID_STEP[@]}"; do
+        # The pipe only wakes the scheduler. A timed read can consume a notification without reporting it.
+        read -r -t 1 <&4 || :
+        # Look for dead workers before reading statuses so a worker that just finished has a chance to report.
+        i= dep=" $(jobs -rp | tr '\n' ' ')"
+        for pid in "${!PID_STEP[@]}"; do
+            candidate=${PID_STEP[$pid]}
+            if ! read -r status 2>/dev/null <"$RUN_DIR/$candidate.status"; then
                 [[ $dep != *" $pid "* ]] || continue
-                # it wrote before it ended, so only a second empty read in a row proves that there is no message
-                [ -n "${gone[PID_STEP[$pid]]:-}" ] || { gone[PID_STEP[$pid]]=1; continue; }
-                i=${PID_STEP[$pid]}
                 wait "$pid"
                 status=$?
                 [ "$status" -ne 0 ] || status=1
-                break
-            done
-            [ -n "$i" ] || continue
-        fi
+                stop_steps "$pid" # what it started may still run, and its lock is released below
+            fi
+            i=$candidate
+            break
+        done
+        [ -n "$i" ] || continue
         unset "PID_STEP[${STEP_PID[i]}]"
+        echo ended >"$RUN_DIR/groups/${STEP_PID[i]}"
         STATUS[i]=$status state[i]=ended value=$(((${EPOCHREALTIME/[.,]/} - t0) / 100000))
         printf '%d.%d %d.%d %s\n' $((began[i] / 10)) $((began[i] % 10)) $((value / 10)) $((value % 10)) "${NAME[i]}" >&3
         cpus_free=$((cpus_free + CPUS[i])) gib_free=$((gib_free + GIB[i]))
@@ -239,14 +261,23 @@ run_steps() {
 # Runs run_steps in a child and only waits for it. While bash is busy starting processes it can lose a signal, trap or
 # not (seen with 5.3, about one in twenty), so the scheduler takes no signals: it looks for the file `stop` instead.
 supervise() {
-    local stop= pid
-    RUN_DIR=$(mktemp -d "$LOGS/.run.XXXXXX") && mkfifo "$RUN_DIR/idle" && exec 6<>"$RUN_DIR/idle" || exit 2
+    local stop= pid file
+    RUN_DIR=$(mktemp -d "$LOGS/.run.XXXXXX") && mkfifo "$RUN_DIR/idle" && mkdir "$RUN_DIR/groups" && exec 6<>"$RUN_DIR/idle" || exit 2
     set -m
     run_steps 6>&- &
     pid=$!
     set +m
     trap 'stop=129; : >"$RUN_DIR/stop"' HUP; trap 'stop=130; : >"$RUN_DIR/stop"' INT; trap 'stop=143; : >"$RUN_DIR/stop"' TERM
     while kill -0 "$pid" 2>/dev/null; do read -r -t 0.2 <&6; done
+    # If the scheduler was killed, stop what it left running. The rename closes the list: no step can start after it.
+    mv "$RUN_DIR/groups" "$RUN_DIR/left" 2>/dev/null
+    for file in "$RUN_DIR"/left/*; do
+        [ -s "$file" ] || continue # none left, or a step that was still registering: it will find the list closed
+        pid=${file##*/}
+        read -r PID_START[$pid] <"$file"
+        [ "${PID_START[$pid]}" = ended ] || PID_STEP[$pid]=0
+    done
+    [ "${#PID_STEP[@]}" -eq 0 ] || stop_steps "${!PID_STEP[@]}"
     trap - INT TERM HUP
     exec 6>&-
     [ -z "$stop" ] || { rm -rf "$RUN_DIR"; exit "$stop"; }
@@ -303,6 +334,10 @@ step test_bind_dev_nodes python3 tests/offline/test_dev_loop_and_fw_extractor.py
 step ga10x_firmware_request python3 tools/test_ga10x_firmware_request.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/gsp_image.rs
 step ga10x_parity_cleanup python3 tests/vm/test_ga10x_core_parity_cleanup.py
 step gsp_radix3_adapter python3 tests/offline/test_gsp_radix3_adapter.py
+step sleep_buffer_adapter python3 tests/offline/test_sleep_buffer.py
+step nano_timer_adapter python3 tests/offline/test_nano_timer_adapter.py
+step sriov_reveal_adapter python3 tests/offline/test_sriov_reveal.py
+step thread_state_adapter python3 tests/offline/test_thread_state_adapter.py
 step ga10x_cmdq_push python3 tools/test_ga10x_cmdq_push.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/ga10x_gsp.rs
 secs=15 step test_dev_reload python3 tests/offline/test_dev_loop_and_fw_extractor.py TestDevLoopScripts
 cpus=0 secs=100 skip77_step ac_unplug_helpers bash tests/vm/test_ac_unplug_log_helpers.sh # exit 77 = parts skipped (no user systemd 254, noexec tmp); a syntax error (2) is a FAIL
@@ -313,6 +348,7 @@ needs=kernel_rlibs secs=7 step test_capture_verdict_tools python3 tests/offline/
 step desktop_output_route python3 tests/vm/test_desktop_output_route.py
 step connector_edid python3 tests/vm/test_connector_edid.py
 step drm_imported_framebuffer python3 tests/vm/test_drm_imported_framebuffer.py
+step drm_prime_after_removal python3 tests/vm/test_drm_prime_after_removal.py
 step nvkms_boot_displays python3 tests/vm/test_nvkms_boot_displays.py
 step gl_vk_probe_args python3 tests/vm/test_gl_vk_probe_args.py
 step gl_vk_probe_egl_device python3 tests/vm/test_gl_vk_probe_egl_device.py
@@ -327,7 +363,7 @@ for t in device_software entry_gate software_manager timeout_runtime pf_software
     esac
 done
 needs=host_rlibs optional_step test_native_compute sh tools/test_native_compute.sh
-needs=host_rlibs gib=2 secs=60 step test_kernel_unit sh tools/test_kernel_unit.sh
+needs=host_rlibs cpus=2 gib=2 secs=60 step test_kernel_unit sh tools/test_kernel_unit.sh
 secs=5 step test_kernel_make_flags python3 tests/offline/test_kernel_make_flags.py
 step test_kernel_module_gate python3 tests/kernel-module-gate/test_gate_cases.py
 step test_symbol_conformance python3 tests/kernel-module-gate/test_symbol_conformance.py

@@ -83,20 +83,55 @@ bool nv_rs_uvm_kchan_enabled(void)
     return uvm_kchan;
 }
 
-/* The UVM kernel channel's producer mutex (uvm_kchan.rs): held for each push's submit and wait, and while a channel's
- * push port is published or withdrawn. A leaf: nothing holding it takes another lock that may wait. */
-static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex);
+/* Off by default. probe: after GSP-RM is up, send only the read-only internal NVLink queries stock's CPU-RM sends
+ * (device and IOCTRL info, ARE_LINKS_TRAINED, link and clock info) and log the answers (nvlink_gsp.rs). */
+static char *ga10x_nvlink = "off";
+module_param(ga10x_nvlink, charp, 0444);
+MODULE_PARM_DESC(ga10x_nvlink, "GA10x path on GSP-RM: probe = after GSP-RM is up, send only the read-only internal "
+                 "NVLink queries (discovery, IOCTRL info, links trained, link state and clocks) and log what GSP-RM "
+                 "answers; nothing is trained or kept. status = discover NVLink as stock does and answer the "
+                 "NVLINK_GET_NVLINK_CAPS/STATUS controls from it on the kernel side (GA102-GA107). off (default) "
+                 "sends none. See docs/MODULE_PARAMETERS.md");
 
-void nv_rs_uvm_kchan_lock(void);
-void nv_rs_uvm_kchan_lock(void)
+const char *nv_rs_ga10x_nvlink(void);
+const char *nv_rs_ga10x_nvlink(void)
 {
-    mutex_lock(&nv_rs_uvm_kchan_mutex);
+    return ga10x_nvlink ? ga10x_nvlink : "off";
 }
 
-void nv_rs_uvm_kchan_unlock(void);
-void nv_rs_uvm_kchan_unlock(void)
+/* The UVM kernel channel's producer mutexes (uvm_kchan.rs), one per push port (MAX_GPUS in ga10x.rs), as stock has one
+ * lock per channel pool: held for each push's submit and wait on that port, and while the port is claimed, published
+ * or withdrawn. Leaves: nothing holding one takes another lock that may wait, another port's included. One entry per
+ * port: tests/offline/test_uvm_kchan_ports.py checks the table against MAX_GPUS. */
+static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex0);
+static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex1);
+static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex2);
+static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex3);
+static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex4);
+static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex5);
+static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex6);
+static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex7);
+
+static struct mutex *const nv_rs_uvm_kchan_mutex[] = {
+    &nv_rs_uvm_kchan_mutex0, &nv_rs_uvm_kchan_mutex1, &nv_rs_uvm_kchan_mutex2, &nv_rs_uvm_kchan_mutex3,
+    &nv_rs_uvm_kchan_mutex4, &nv_rs_uvm_kchan_mutex5, &nv_rs_uvm_kchan_mutex6, &nv_rs_uvm_kchan_mutex7,
+};
+
+/* False, and nothing taken, for a port without a mutex here: that port takes no push. */
+bool nv_rs_uvm_kchan_lock(u32 port);
+bool nv_rs_uvm_kchan_lock(u32 port)
 {
-    mutex_unlock(&nv_rs_uvm_kchan_mutex);
+    if (port >= ARRAY_SIZE(nv_rs_uvm_kchan_mutex))
+        return false;
+    mutex_lock(nv_rs_uvm_kchan_mutex[port]);
+    return true;
+}
+
+void nv_rs_uvm_kchan_unlock(u32 port);
+void nv_rs_uvm_kchan_unlock(u32 port)
+{
+    if (port < ARRAY_SIZE(nv_rs_uvm_kchan_mutex))
+        mutex_unlock(nv_rs_uvm_kchan_mutex[port]);
 }
 
 bool nv_rs_ga10x_gsp_enabled(void);

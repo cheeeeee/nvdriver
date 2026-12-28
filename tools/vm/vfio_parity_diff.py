@@ -5,8 +5,9 @@ Runs the exact same workload inside disposable QEMU/KVM VFIO VMs on the same GPU
 under `--driver stock` and `--driver rust` via `tools/vm/run_vfio_guest.py`,
 collects `nvidia-smi -q -x`, `/sys/class/hwmon`, VRAM overhead, power, and workload
 results, and diffs the fields into a JSON report. `gsp_init_ms` is read from the
-Rust driver's `ga10x: GSP-RM up` line only (first GPU, and only on the code path
-that prints it); no stock figure is compared.
+Rust driver's first GSP-RM result line only if the initialization status
+is zero. `gsp_init_status` carries the numeric status even on failure. Neither
+metric is compared to stock.
 
 Supports `--compare-only` to diff previously captured VFIO guest logs/reports
 offline without touching any GPU.
@@ -41,7 +42,8 @@ HWMON_END = "NV_PARITY_HWMON_END"
 # Custom workloads can also report `NAME: FAIL ...`.
 SMOKE_LINE_RE = re.compile(r"^(?:([A-Z][A-Z0-9_]*):\s+(OK|FAIL)\b|(GA10X_CUDA_SMOKE_PASS)$|(GA10X_CUDA_SMOKE_FAIL)\b:?)\s*(.*)$")
 BASELINE_STOCK_VERSION = "580.178.04"  # the only stock driver this parity baseline is defined against
-GSP_UP_RE = re.compile(r"ga10x:\s*GSP-RM up:.*?result\s+([0-9a-fA-F]+)\s+")
+GSP_INIT_RE = re.compile(r"ga10x:[ \t]*GSP-RM (up|init failed):[^\r\n]*")
+GSP_RESULT_RE = re.compile(r"\bresult[ \t]+([0-9a-fA-F]{1,16})[ \t]+([0-9a-fA-F]{1,8})(?=[ \t]|$)")
 DEVICE_LINE_RE = re.compile(r"^DEVICE:\s+(.+)$")  # name, compute capability, VRAM: must be the same device
 PARITY_LINE_RE = re.compile(r"^\s*(PASS|FAIL|SKIP)\s+([A-Za-z0-9_.:-]+)(?:\s+(.*))?$")
 
@@ -201,8 +203,12 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
             n = occurrences[name] = occurrences.get(name, 0) + 1
             key = name if n == 1 else f"{name}#{n}"
             checks[key] = {"status": status, "detail": detail}
-    gsp_match = GSP_UP_RE.search(log_text)
-    gsp_init_ms = int(gsp_match.group(1), 16) if gsp_match else None
+    gsp_match = GSP_INIT_RE.search(log_text)
+    # Older logs used "up" even on failure. Require both the success label
+    # and a zero GSP_INIT_DONE status, without falling through to another GPU.
+    result = GSP_RESULT_RE.search(gsp_match.group()) if gsp_match else None
+    gsp_status = int(result.group(2), 16) if result else None
+    gsp_init_ms = int(result.group(1), 16) if gsp_match and gsp_match[1] == "up" and result and gsp_status == 0 else None
     return {
         "suite_json": suite_json,
         "suite_jsons": suite_jsons,
@@ -211,6 +217,7 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
         "suite_failed": not rvg.suites_passed(suite_jsons),
         "checks": checks,
         "gsp_init_ms": gsp_init_ms,
+        "gsp_init_status": gsp_status,
         "counts": {
             "pass": sum(1 for v in checks.values() if v["status"] == "PASS"),
             "fail": sum(1 for v in checks.values() if v["status"] == "FAIL"),
@@ -335,6 +342,7 @@ def extract_telemetry_metrics(
     return {
         "elapsed_ms": report.get("elapsed_ms"),
         "gsp_init_ms": summary["gsp_init_ms"],
+        "gsp_init_status": summary["gsp_init_status"],
         "reserved_vram_mib": _parse_num_unit(fb.get("reserved")),
         "total_vram_mib": _parse_num_unit(fb.get("total")),
         "power_draw_w": _power_w(pwr),
@@ -706,16 +714,20 @@ def compare_artifacts(
     stock_hwmon = parse_hwmon_block(block("stock", stock_log, "hwmon", HWMON_START, HWMON_END, True))
     rust_hwmon = parse_hwmon_block(block("rust", rust_log, "hwmon", HWMON_START, HWMON_END, True))
     for arm, log in (("stock", stock_log), ("rust", rust_log)):
-        h = next(iter(HWMON_TO_RE.findall(log[log.rfind(HWMON_END) + 1:] if HWMON_END in log else "")[-1:]), None)  # the record after the probe block, never one the workload printed  # the probe runs after the workload: its record is the last
-        if h is None:  # the probe always prints it: a missing or garbled record is not "no timeouts"
-            block_strict.append({"field": f"hwmon.timeouts.{arm}", "problem": "the NV_PARITY_HWMON_TIMEOUTS record is missing or malformed"})
-        elif int(h) != 0:  # a hung read is dropped from the block: name it, never read it as a missing channel
-            block_strict.append({"field": f"hwmon.timeouts.{arm}", "problem": f"{h} hwmon read(s) timed out in the guest"})
-        m = next(iter(SMI_RC_RE.findall(log[log.rfind(SMI_XML_END) + 1:] if SMI_XML_END in log else "")[-1:]), None)
-        if m is None:
-            block_strict.append({"field": f"smi.rc.{arm}", "problem": "the NV_PARITY_SMI_RC record is missing or malformed"})
-        elif int(m) != 0:  # nvidia-smi failed or timed out in the guest: say why the XML is empty
-            block_strict.append({"field": f"smi.rc.{arm}", "problem": f"nvidia-smi -q -x exited {m} in the guest"})
+        for field, marker, regex, label, nonzero_fmt in (
+            ("hwmon.timeouts", HWMON_END, HWMON_TO_RE, "NV_PARITY_HWMON_TIMEOUTS",
+             "{val} hwmon read(s) timed out in the guest"),
+            ("smi.rc", SMI_XML_END, SMI_RC_RE, "NV_PARITY_SMI_RC",
+             "nvidia-smi -q -x exited {val} in the guest"),
+        ):
+            tail = log[log.rfind(marker) + len(marker):] if marker in log else ""
+            matches = regex.findall(tail)
+            if not matches:  # the probe always prints it: a missing or garbled record is not a zero
+                block_strict.append({"field": f"{field}.{arm}", "problem": f"the {label} record is missing or malformed"})
+            elif len(matches) > 1:  # a later matching line must not overwrite an earlier probe record
+                block_strict.append({"field": f"{field}.{arm}", "problem": f"duplicate {label} records after the probe block"})
+            elif int(matches[0]) != 0:
+                block_strict.append({"field": f"{field}.{arm}", "problem": nonzero_fmt.format(val=matches[0])})
 
     stock_wl = parse_workload_summary(stock_log)
     rust_wl = parse_workload_summary(rust_log)
@@ -825,10 +837,11 @@ def compare_artifacts(
     if odd:  # a numeric channel that reads as text or N/A in one arm is a difference, not telemetry
         hwmon_strict.append({"field": "hwmon.value_class", "channels": odd})
 
-    if len(stock_report.get("bdfs") or []) > 1:  # several GPUs: an untagged reading cannot be tied to one of them
+    if len(stock_report.get("bdfs") or []) > 1:  # several GPUs: every reading must carry a PCI BDF tag (not bare or @hwmon0)
+        bdf_re = _rvg()._BDF_RE
         for arm, gh in (("stock", stock_gpu_hw), ("rust", rust_gpu_hw)):
-            if any("@" not in k for k in gh):
-                hwmon_strict.append({"field": f"hwmon.identity.{arm}", "problem": "hwmon readings carry no GPU id with several GPUs selected"})
+            if any("@" not in k or bdf_re.fullmatch(k.split("@", 1)[1]) is None for k in gh):
+                hwmon_strict.append({"field": f"hwmon.identity.{arm}", "problem": "hwmon readings carry no PCI BDF GPU id with several GPUs selected"})
 
     same_first_gpu = stock_metrics["gpu_id"] == rust_metrics["gpu_id"]
     verdict_strict = [{"field": f"report.{arm}", "problem": why} for arm, rep in (("stock", stock_report), ("rust", rust_report))
@@ -1056,8 +1069,9 @@ def run_vfio_arm(
     # The child publishes "started" before its first unbind and a final state last, each atomically;
     # the parent reads only its own fresh per-arm directory (the runner refuses an existing one), so a stale
     # or foreign report never counts.
-    if driver == "stock" and not allow_stock_version:
-        cmd += ["--expect-stock-version", BASELINE_STOCK_VERSION]  # refused in the runner's host phase
+    if driver == "stock":
+        # Even an overridden baseline must identify the staged module in check_report_binding.
+        cmd += ["--require-stock-version"] if allow_stock_version else ["--expect-stock-version", BASELINE_STOCK_VERSION]
     report_out = arm_dir / "report.json"
     # Own session: a terminal Ctrl-C then reaches only this parent, which forwards the first signal and
     # gives the runner its full stop time (it stops QEMU and publishes its own state); it never KILLs the runner.
@@ -1231,6 +1245,9 @@ def _main(argv: list[str] | None, flag: Any) -> int:
         if args.cmd is None and _rvg().USERSPACE_DIR in workload_cmd and not (ROOT / _rvg().USERSPACE_DIR).is_dir():
             ap.error(f"the default workload needs {ROOT / _rvg().USERSPACE_DIR} (the stock 580.178.04 userspace libraries), "
                      "which is missing; install it there or pass --cmd")
+        rust_ko = ROOT / _rvg().LIVE_RUST_MODULE
+        if not rust_ko.is_file():
+            ap.error(f"missing Rust driver module {rust_ko}; build it (`make modules`) before running live parity")
 
         def do_run() -> dict[str, Any]:
             arms = {}
@@ -1242,10 +1259,13 @@ def _main(argv: list[str] | None, flag: Any) -> int:
                     with_companions=args.with_companions, modparams=args.modparams, pass_audio=args.pass_audio, arm_dir=run_dir / driver,
                     allow_stock_version=args.allow_stock_version if driver == "stock" else False, flag=flag, phase=phase,
                     require_uvm=args.cmd is None)
+                if driver == "stock" and not arms[driver][0]["passed"]:
+                    raise RuntimeError("stock workload failed; see stock/report.json in the parity directory")
             (s_rep, s_log), (r_rep, r_log) = arms["stock"], arms["rust"]
             return {**compare_artifacts(s_rep, s_log, r_rep, r_log, same_invocation=True), **stock_fields(s_rep)}
 
     tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs)
+    flag.check()  # before any directory exists: an early signal leaves nothing on disk
     try:
         run_dir = _rvg().make_out_dir(args.out_dir, f"parity-{tag}")
     except ValueError as exc:
@@ -1253,12 +1273,16 @@ def _main(argv: list[str] | None, flag: Any) -> int:
     print(f"run directory: {run_dir}", flush=True)
     out_path = run_dir / "parity.json"
     run_id = uuid.uuid4().hex
-    flag.check()
     phase_name = "compare_only" if args.compare_only else "hardware"  # a comparison of recorded runs touches no hardware
     _rvg().publish_json(out_path, {"run_id": run_id, "bdfs": bdfs, "phase": phase_name, "state": "started",
                                    "passed": False, "live_children": []})
+
+    def _run_checked() -> dict[str, Any]:
+        flag.check()
+        return {**do_run(), "bdfs": bdfs}
+
     diff_report = _rvg().run_lifecycle(
-        out_path, run_id, {"bdfs": bdfs}, lambda: {**do_run(), "bdfs": bdfs},
+        out_path, run_id, {"bdfs": bdfs}, _run_checked,
         flag=flag, phase=phase, tool="vfio_parity_diff", phase_name=phase_name)
     print(json.dumps(diff_report, indent=2, allow_nan=False))
     return 0 if diff_report["passed"] else 1

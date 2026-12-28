@@ -517,16 +517,20 @@ pub const fn gv100_vram_window_with_reserve(vram_usable: u64, reserve_mb: u32) -
     (cursor, floor, floor.saturating_sub(1))
 }
 
+/// Maximum number of retired 4 KiB pages tracked per GPU in the runtime window: up to two
+/// distinct PFNs (ECC-on and ECC-off) per InfoROM PBL entry (stock divergence SD-237).
+pub const RETIRED_PAGES_MAX: usize = INFOROM_PBL_MAX_ENTRIES * 2;
+
 /// The retired 4 KiB pages of one GPU, which the runtime window goes around (stock divergence SD-125).
 pub struct RetiredPages {
     count: usize,
-    pages: [u64; INFOROM_PBL_MAX_ENTRIES],
+    pages: [u64; RETIRED_PAGES_MAX],
 }
 
 impl RetiredPages {
     pub const EMPTY: Self = Self {
         count: 0,
-        pages: [0; INFOROM_PBL_MAX_ENTRIES],
+        pages: [0; RETIRED_PAGES_MAX],
     };
 
     /// Takes the pages of `gpu` from the `(gpu, address)` list of the client heap
@@ -1187,6 +1191,26 @@ mod tests {
                 assert_eq!(block, expected.map(at), "{cursor:#x} {bytes} {align}");
             }
         }
+    }
+
+    #[test]
+    fn retired_pages_tracks_128_union_entries_in_runtime_window() {
+        let mut retired = RetiredPages::EMPTY;
+        let at = |page: u64| page << 12;
+        let mut pages = std::vec::Vec::new();
+        for i in 0..128u64 {
+            pages.push((7u32, at(0x100 + i)));
+        }
+        retired.load(7, &pages);
+        // Entry 65 (0x140) and entry 128 (0x17f) must both be avoided, not silently dropped.
+        assert_eq!(
+            retired.block_below(at(0x141), at(1), at(1), at(0)),
+            Some(at(0xff))
+        );
+        assert_eq!(
+            retired.block_below(at(0x180), at(1), at(1), at(0)),
+            Some(at(0xff))
+        );
     }
 
     #[test]

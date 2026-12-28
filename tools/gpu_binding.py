@@ -93,7 +93,8 @@ def lock_host(restore=()):
     """Take HOST_LOCK until this process and the rmmod that inherits it are over, or refuse.
 
     `restore`, the GPUs to restore, waits for the lock: they can be without a driver, and the tool that
-    released them does not try again."""
+    released them does not try again. A GPU that got a driver during the wait belongs to somebody else now."""
+    before = functions() if restore else {}
     lock = os.open(HOST_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     busy = f"dual_gpu_parity.py, dev_reload.sh or this tool is already running ({HOST_LOCK})"
     give_up = None
@@ -101,6 +102,13 @@ def lock_host(restore=()):
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # Another tool can finish between the first snapshot and our first flock.
+                now = functions() if restore else {}
+                taken = [f"{bdf} is now bound to {now[bdf]}" for bdf in restore
+                         if now.get(bdf) and now[bdf] != before.get(bdf)]
+                if taken:
+                    raise SystemExit(f"{', '.join(taken)}: another tool took it while this restore waited for "
+                                     f"{HOST_LOCK}; nothing was changed")
                 os.set_inheritable(lock, True)
                 return lock
             except BlockingIOError:
@@ -129,7 +137,7 @@ def no_interrupt():
 
 
 def blocked_nvidia_task():
-    result = subprocess.run(["ps", "-eo", "stat,comm"], capture_output=True, text=True, timeout=15)
+    result = subprocess.run(["ps", "-eo", "stat,comm"], check=False, capture_output=True, text=True, timeout=15)
     if result.returncode != 0:
         detail = result.stderr.strip() or f"exit status {result.returncode}"
         raise SystemExit(f"failed to inspect process list via ps ({detail}); refusing to touch /dev/nvidia*")
@@ -147,7 +155,7 @@ def check_no_d_state():
 
 
 def smi(*query):
-    result = subprocess.run(["nvidia-smi", *query], capture_output=True, text=True, timeout=120)
+    result = subprocess.run(["nvidia-smi", *query], check=False, capture_output=True, text=True, timeout=120)
     return result.returncode, result.stdout.strip(), result.stderr.strip()
 
 
@@ -329,7 +337,7 @@ def restore(bdf, report):
                     raise SystemExit(f"could not unbind {bdf} from nvidia_rs: {error}") from error
                 steps.append("unbound from nvidia_rs")
             with no_interrupt():  # Else rmmod could go on after this process and its lock.
-                result = subprocess.run(["rmmod", "nvidia_rs"], capture_output=True, text=True, timeout=120,
+                result = subprocess.run(["rmmod", "nvidia_rs"], check=False, capture_output=True, text=True, timeout=120,
                                         close_fds=False)
             steps.append({"rmmod_nvidia_rs": result.returncode, "stderr": result.stderr.strip()})
             if result.returncode != 0:

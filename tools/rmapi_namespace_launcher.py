@@ -256,10 +256,34 @@ def render_params(host_text: Optional[str]) -> str:
     return "\n".join(out) + "\n"
 
 
+LINUX_DEV_MAJOR_LIMIT = 1 << 12
+LINUX_DEV_MINOR_LIMIT = 1 << 20
+LINUX_ID_LIMIT = (1 << 32) - 1
+
+
+def _is_ascii_digits(text: str) -> bool:
+    return bool(text) and text.isascii() and text.isdigit()
+
+
+def _parse_ascii_uint(text: str, *, limit: int) -> Optional[int]:
+    if not _is_ascii_digits(text):
+        return None
+    try:
+        value = int(text)
+    except ValueError:
+        return None
+    if value >= limit:
+        return None
+    return value
+
+
 def forbidden_majors(facts: HostFacts) -> List[int]:
     """Majors owned by the original driver stack; no such node may be presented. The Rust driver
     registers "nvidia-uvm" itself when it stands in for that module, and that major is its own."""
-    rust_uvm = int((facts.rust_uvm_rdev or "-1:").partition(":")[0])
+    major_text, sep, minor_text = (facts.rust_uvm_rdev or "").strip().partition(":")
+    major = _parse_ascii_uint(major_text, limit=LINUX_DEV_MAJOR_LIMIT) if sep else None
+    minor = _parse_ascii_uint(minor_text, limit=LINUX_DEV_MINOR_LIMIT) if sep else None
+    rust_uvm = major if major is not None and minor is not None else -1
     majors = {NVIDIA_MAJOR}
     majors.update(major for name, major in facts.chrdev_majors.items()
                   if name in ORIGINAL_CHRDEV_NAMES and major != rust_uvm)
@@ -697,21 +721,24 @@ def parse_indexed(values: Sequence[str], option: str) -> Dict[int, str]:
     result: Dict[int, str] = {}
     for value in values:
         index, sep, rest = value.partition("=")
-        if not sep or not index.isdigit() or not rest or int(index) >= CTL_MINOR:
+        minor = _parse_ascii_uint(index, limit=CTL_MINOR) if sep else None
+        if minor is None or not rest:
             raise LauncherError("%s expects N=VALUE with N in 0..254, got %r" % (option, value))
-        if int(index) in result:
+        if minor in result:
             raise LauncherError("%s given twice for minor %s" % (option, index))
-        result[int(index)] = rest
+        result[minor] = rest
     return result
 
 
 def parse_user(value: Optional[str]) -> Optional[Tuple[int, int]]:
     if value is None:
         return None
-    uid, sep, gid = value.partition(":")
-    if not sep or not uid.isdigit() or not gid.isdigit():
+    uid_text, sep, gid_text = value.partition(":")
+    uid = _parse_ascii_uint(uid_text, limit=LINUX_ID_LIMIT) if sep else None
+    gid = _parse_ascii_uint(gid_text, limit=LINUX_ID_LIMIT) if sep else None
+    if uid is None or gid is None:
         raise LauncherError("--user expects numeric UID:GID, got %r" % value)
-    return int(uid), int(gid)
+    return uid, gid
 
 
 def make_config(args: argparse.Namespace) -> Config:
@@ -944,17 +971,27 @@ def self_check() -> None:
             continue
         raise AssertionError("check_mount_target accepted " + bad)
     assert parse_indexed(["0=/a", "3=/b"], "--gpu-node") == {0: "/a", 3: "/b"}
-    for bad in (["x=/a"], ["255=/a"], ["0"], ["0=/a", "0=/b"]):
+    for bad in (["x=/a"], ["²=/a"], ["255=/a"], ["9" * 5000 + "=/a"], ["0"], ["0=/a", "0=/b"]):
         try:
             parse_indexed(bad, "--gpu-node")
         except LauncherError:
             continue
         raise AssertionError("parse_indexed accepted %r" % bad)
     assert parse_user("1000:1000") == (1000, 1000) and parse_user(None) is None
+    assert parse_user("4294967294:4294967294") == (4294967294, 4294967294)
+    for bad in ("²:0", "0:²", "abc:0", "4294967295:0", "0:4294967295", "9" * 5000 + ":0", "0"):
+        try:
+            parse_user(bad)
+        except LauncherError:
+            continue
+        raise AssertionError("parse_user accepted %r" % bad)
     assert parse_chrdev_majors("Character devices:\n 10 misc\n195 nvidia\n\nBlock devices:\n"
                                "  8 sd\n") == {"misc": 10, "nvidia": 195}
     assert render_params("A: 1\n") == "ModifyDeviceFiles: 0\nA: 1\n"
     assert forbidden_majors(facts()) == [195, 510]
+    for bad_rdev in ("", "bad\n", "510\n", "510:bad\n", "²:0\n", "510:1048576\n", "4096:0\n", "9" * 5000 + ":0\n"):
+        assert forbidden_majors(facts(rust_uvm_rdev=bad_rdev)) == [195, 510], bad_rdev
+    assert forbidden_majors(facts(rust_uvm_rdev="510:1048575\n")) == [195]
     # The Rust driver stands in for nvidia-uvm: the same node is presented.
     stand_in = facts(nodes=uvm_original, rust_uvm_rdev="510:0\n")
     assert forbidden_majors(stand_in) == [195]

@@ -6,9 +6,9 @@ import tempfile
 import unittest
 
 if __package__:
-    from .cc_helper import cc_cmd
+    from .cc_helper import cc_cmd, run_probe
 else:
-    from cc_helper import cc_cmd
+    from cc_helper import cc_cmd, run_probe
 
 
 DRM_SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
@@ -218,7 +218,7 @@ class ConnectorEdidTest(unittest.TestCase):
                     subprocess.run([*cc_cmd(), "-std=c11", "-Wall", "-Werror", *flags,
                                     "-x", "c", "-", "-o", str(probe)],
                                    input=MOCK + source[start:end] + CASES, text=True, check=True)
-                    subprocess.run([probe], cwd=tmp, check=True)
+                    run_probe(probe, f"connector_edid ({' '.join(flags) or 'legacy'})", cwd=tmp)
 
 
 if __name__ == "__main__":

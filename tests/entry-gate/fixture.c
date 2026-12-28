@@ -34,6 +34,14 @@ struct mutex { pthread_mutex_t m; };
 #define DEFINE_MUTEX(name) struct mutex name = { PTHREAD_MUTEX_INITIALIZER }
 static atomic_long clock_skip; /* ms by which a test moved the gate's clock forward */
 static atomic_int lock_calls;
+static atomic_int warn_calls;
+__attribute__((format(printf, 1, 2)))
+static void nv_rs_fixture_pr_warn_ratelimited(const char *fmt, ...)
+{
+    (void)fmt;
+    warn_calls++;
+}
+#define pr_warn_ratelimited(...) nv_rs_fixture_pr_warn_ratelimited(__VA_ARGS__)
 static void mutex_lock(struct mutex *m) { lock_calls++; pthread_mutex_lock(&m->m); }
 static void mutex_unlock(struct mutex *m) { pthread_mutex_unlock(&m->m); }
 
@@ -249,18 +257,22 @@ static void test_late_closer(void)
     pthread_t first, t;
     void *result;
     unsigned before = nv_rs_gate_timeouts();
+    int warns_before = warn_calls;
     int slept = drains; /* no closer runs */
     CHECK(nv_rs_gate_enter() == 0);
     CHECK(!pthread_create(&first, NULL, one_close, &gpu_a));
     until_drains(slept + 1);
     CHECK(!pthread_create(&t, NULL, patient_close, &gpu_b));
     CHECK(!pthread_join(first, &result) && (long)result == -EBUSY);
+    CHECK(warn_calls == warns_before + 1);
     until_drains(slept + 2);
     CHECK(!patient_done); /* it waits for the task inside */
     nv_rs_gate_exit();
     CHECK(!pthread_join(t, &result) && (long)result == 0 && nv_rs_gate_timeouts() == before + 1);
+    CHECK(warn_calls == warns_before + 1);
     nv_rs_gate_open(&gpu_b);
     CHECK(nv_rs_gate_close(&gpu_a, 1000) == 0 && nv_rs_gate_timeouts() == before + 1);
+    CHECK(warn_calls == warns_before + 1);
     nv_rs_gate_open(&gpu_a);
 }
 /* Two closers at once with somebody inside: a closer's timeout runs from its call on, also while it waits for the

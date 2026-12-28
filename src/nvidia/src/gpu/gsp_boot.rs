@@ -124,12 +124,7 @@ impl GspFwWprMeta {
         if out.len() < 256 {
             return None;
         }
-        let put64 = |buf: &mut [u8], off: usize, v: u64| {
-            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
-        };
-        let put32 = |buf: &mut [u8], off: usize, v: u32| {
-            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-        };
+        use crate::le::idx::{put_u16, put_u32 as put32, put_u64 as put64};
         put64(out, 0x00, self.magic);
         put64(out, 0x08, self.revision);
         put64(out, 0x10, self.sysmem_addr_of_radix3_elf);
@@ -165,7 +160,7 @@ impl GspFwWprMeta {
         put32(out, 0xec, self.ls_ucode_version);
         out[0xf0] = self.gsp_fw_heap_vf_partition_count;
         out[0xf1] = self.flags;
-        out[0xf2..0xf4].copy_from_slice(&self.paging_config.to_le_bytes());
+        put_u16(out, 0xf2, self.paging_config);
         put32(out, 0xf4, self.pmu_reserved_size);
         put64(out, 0xf8, self.verified);
         Some(256)
@@ -941,7 +936,7 @@ impl GspRadix3Layout {
                     .checked_add((first + i) * 0x1000)?
             };
             let at = (i as usize) * 8;
-            out[at..at + 8].copy_from_slice(&addr.to_le_bytes());
+            crate::le::idx::put_u64(out, at, addr);
         }
         Some(())
     }
