@@ -4111,6 +4111,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return self.free_roots.as_slice();
         };
         self.build_free_order(client, target, objects);
+        let parent_of = |c, h| objects.class_parent(c, h);
         for position in 0..self.order.len() {
             let slot = self.order[position];
             if target == Some(slot) {
@@ -4119,11 +4120,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             let Some(resource) = self.resources[slot] else {
                 continue;
             };
-            if !resource.high_priority || !self.is_freed(slot, target) {
+            if !resource.high_priority || !self.in_confirmed_subtree(slot, target, &parent_of) {
                 continue;
             }
+            let confirmed_parent = if resource.policy_parent_diverged {
+                Self::first_server_confirmed_ancestor(
+                    &self.resources,
+                    &self.res_index,
+                    &resource,
+                    objects,
+                )
+                .unwrap_or(resource.parent)
+            } else {
+                resource.parent
+            };
             let parent_high = self
-                .resource_meta(resource.client, resource.parent)
+                .resource_meta(resource.client, confirmed_parent)
                 .is_some_and(|(_, _, high)| high);
             // never short: the selection has the room of the list it is taken from
             if !parent_high && !self.free_roots.try_push(resource.handle) {

@@ -5269,3 +5269,76 @@ fn suspend_preserves_pending_reset_and_explicit_policy_and_resolver_fails_closed
     assert!(server.is_share_chain_suspended_with(root, unmirrored_missing, |_, _| None));
     assert!(server.may_dup_from(&stranger, 0, root, unmirrored_missing));
 }
+
+#[test]
+fn high_priority_free_roots_follow_confirmed_subtree_and_parent() {
+    #[derive(Default)]
+    struct ConfirmedTree {
+        parents: std::vec::Vec<(u32, u32, u32)>,
+    }
+    impl Objects for ConfirmedTree {
+        fn construct(
+            &mut self,
+            _: &ObjectRef,
+            _: &'static ResourceDescriptor,
+            _: &mut [u8],
+            _: &Scope,
+        ) -> NvStatus {
+            status::OK
+        }
+        fn destruct(&mut self, object: &ObjectRef) {
+            self.parents
+                .retain(|&(c, h, _)| !(c == object.client && h == object.handle));
+        }
+        fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn class_parent(&self, client: u32, handle: u32) -> Option<u32> {
+            self.parents
+                .iter()
+                .rev()
+                .find(|&&(c, h, _)| c == client && h == handle)
+                .map(|&(_, _, p)| p)
+        }
+    }
+    let mut server = std::boxed::Box::new(Server::<4, 64>::new());
+    let mut tree = ConfirmedTree::default();
+    let root = client(&mut server, &mut tree);
+    let q = 0x100u32;
+    let dev2 = 0x180u32;
+    let p = 0x200u32; // high-priority TSG outside Q
+    let h = 0x300u32; // high-priority channel: native parent P, confirmed parent Q
+    for (parent, handle, class) in [
+        (root, q, 0x0080),
+        (root, dev2, 0x0080),
+        (dev2, p, 0xa06c),
+        (p, h, 0xc36f),
+    ] {
+        assert_eq!(
+            child(&mut server, &mut tree, root, parent, handle, class),
+            status::OK
+        );
+    }
+    tree.parents.extend([
+        (root, q, root),
+        (root, dev2, root),
+        (root, p, dev2),
+        (root, h, q),
+    ]);
+    server.reset_confirmed_share_policy_with(root, q, h, |c, obj| tree.class_parent(c, obj));
+
+    // Freeing Q destroys confirmed child H; P is high-priority only on the obsolete native edge,
+    // so H must be selected as a root under Q and excluded from P's subtree (where teardown keeps H).
+    assert_eq!(
+        server
+            .high_priority_free_roots(Some(CALLER.owner), root, q, &tree)
+            .to_vec(),
+        [h]
+    );
+    assert_eq!(
+        server
+            .high_priority_free_roots(Some(CALLER.owner), root, p, &tree)
+            .to_vec(),
+        []
+    );
+}
