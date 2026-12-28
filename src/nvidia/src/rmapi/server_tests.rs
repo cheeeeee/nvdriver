@@ -5772,3 +5772,66 @@ fn grant_added_to_retained_child_under_suspended_ancestor_is_stripped_on_unsuspe
         .may_dup_from_device_with_parent(&stranger, 0, root, h_req, false, |c, obj| tree
             .class_parent(c, obj)));
 }
+
+#[test]
+fn stale_strip_grants_marker_is_cleared_by_reset_and_replacement() {
+    let (mut server, _, owner, root, _b, _c, stranger) = share_fixture();
+    let mut parents: std::vec::Vec<(u32, u32, u32)> = std::vec::Vec::new();
+    let lookup = |ps: &[(u32, u32, u32)], c: u32, h: u32| {
+        ps.iter()
+            .rev()
+            .find(|(cl, obj, _)| *cl == c && *obj == h)
+            .map(|&(_, _, p)| p)
+    };
+    let (mut p, mut q, mut h) = (0x5a1u32, 0x5a2u32, 0x5a3u32);
+    server
+        .import_resource(&owner, root, root, &mut p, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, root, &mut q, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, p, &mut h, 0x2, 0x2, false)
+        .unwrap();
+    parents.extend([(root, p, root), (root, q, root), (root, h, p)]);
+    // Suspend parent `p`, then add a transient grant on `h` (sets `strip_grants_on_unsuspend`).
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree_with(root, p, |c, obj| lookup(&parents, c, obj));
+    assert_eq!(
+        server.share_resource_with(&owner, root, h, 0, 1, 0, ACCESS_DUP_OBJECT, |c, obj| {
+            lookup(&parents, c, obj)
+        }),
+        status::OK
+    );
+    // Confirm reuse of `h` under unsuspended parent `q`; clear `h`'s own suspension first
+    // (mirroring `on_gsp_object_alloc_confirmed`), then reset strips the transient grant and
+    // must consume `strip_grants_on_unsuspend`.
+    parents.push((root, h, q));
+    server.clear_share_suspended_with(root, h, |c, obj| lookup(&parents, c, obj));
+    server.reset_confirmed_share_policy_with(root, q, h, |c, obj| lookup(&parents, c, obj));
+    assert!(
+        !server.may_dup_from_device_with_parent(&stranger, 0, root, h, false, |c, obj| {
+            lookup(&parents, c, obj)
+        })
+    );
+    // Install a fresh unsuspended grant on `h` under `q`.
+    assert_eq!(
+        server.share_resource_with(&owner, root, h, 0, 1, 0, ACCESS_DUP_OBJECT, |c, obj| {
+            lookup(&parents, c, obj)
+        }),
+        status::OK
+    );
+    assert!(
+        server.may_dup_from_device_with_parent(&stranger, 0, root, h, false, |c, obj| {
+            lookup(&parents, c, obj)
+        })
+    );
+    // Clearing `p`'s suspension (or an unrelated confirmation retry) must not strip the fresh
+    // unsuspended grant.
+    server.clear_share_suspended_with(root, p, |c, obj| lookup(&parents, c, obj));
+    assert!(
+        server.may_dup_from_device_with_parent(&stranger, 0, root, h, false, |c, obj| {
+            lookup(&parents, c, obj)
+        })
+    );
+}

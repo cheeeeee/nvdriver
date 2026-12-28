@@ -2257,6 +2257,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             self.remove_share_policies(slot, |p| p.action & client::SHARE_ACTION_REQUIRE == 0);
             if let Some(res) = self.resources[slot].as_mut() {
                 res.pending_policy_reset = false;
+                res.strip_grants_on_unsuspend = false;
             }
             return;
         }
@@ -2264,6 +2265,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if let Some(res) = self.resources[slot].as_mut() {
             res.share_modified = false;
             res.pending_policy_reset = false;
+            res.strip_grants_on_unsuspend = false;
             res.policy_list_incomplete = false;
             res.explicit_share_policy = false;
         }
@@ -2286,6 +2288,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             if let Some(res) = self.resources[slot].as_mut() {
                 res.share_modified = true;
                 res.pending_policy_reset = defer_full_reset;
+                res.strip_grants_on_unsuspend = false;
                 res.policy_parent_diverged = true;
                 if strip_all_if_diverged {
                     res.policy_list_incomplete = true;
@@ -2297,6 +2300,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !share_modified {
             if let Some(res) = self.resources[slot].as_mut() {
                 res.pending_policy_reset = defer_full_reset;
+                res.strip_grants_on_unsuspend = false;
             }
             return;
         }
@@ -2307,6 +2311,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             self.remove_share_policies(slot, |p| p.action & client::SHARE_ACTION_REQUIRE == 0);
             if let Some(res) = self.resources[slot].as_mut() {
                 res.pending_policy_reset = true;
+                res.strip_grants_on_unsuspend = false;
             }
             return;
         }
@@ -2605,6 +2610,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             // explicit suspension so unsuspension strips them while preserving restrictions.
             if !suspended {
                 res.pending_policy_reset = false;
+            }
+            if !compose {
+                res.strip_grants_on_unsuspend = false;
             }
             if explicit_suspended && is_grant {
                 res.strip_grants_on_unsuspend = true;

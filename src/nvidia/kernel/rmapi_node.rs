@@ -3529,6 +3529,7 @@ pub(crate) unsafe fn on_gsp_object_alloc_confirmed(client: u32, parent: u32, obj
         if !ptr.is_null() {
             let node = &mut *ptr;
             node.classes.set_entry_parent(client, object, parent);
+            node.gpu_nice.remove_object(client, object);
             node.server
                 .clear_share_suspended_with(client, object, |c, h| {
                     node.classes.find(c, h).map(|e| e.parent)
