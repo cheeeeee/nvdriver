@@ -3810,6 +3810,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         depth: u8,
         has_diverged: bool,
         confirmed_edge: bool,
+        free_target: Option<usize>,
         active_path: &mut [u32; WALK_LEVELS as usize],
     ) {
         if depth >= WALK_LEVELS {
@@ -3830,10 +3831,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             active_path[usize::from(depth)] = slot;
             self.move_to_front(slot_usize);
         }
+        let collect_dependants = match target {
+            WalkTarget::Client(_) => false,
+            WalkTarget::Resource(slot) => {
+                confirmed_edge
+                    || !self.is_retained_native_fallback(slot as usize, free_target, &|c, h| {
+                        objects.class_parent(c, h)
+                    })
+            }
+        };
         let start = self.order.len();
         // A retention-only native fallback edge walks only native children so `destroy_listed`
         // still detaches retained native descendants without reaching unrelated confirmed
-        // descendants or invalidating dependants of resources staying alive.
+        // descendants or invalidating dependants of resources staying alive. Unresolved native
+        // fallbacks that teardown destroys still collect dependants before destruction.
         let mut pass = if confirmed_edge {
             WalkPass::Confirmed
         } else {
@@ -3851,7 +3862,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 confirmed_edge,
             );
             let mut index = start;
-            let child_confirmed = confirmed_edge && pass != WalkPass::NativeFallback;
+            let child_confirmed = pass != WalkPass::NativeFallback;
             while index < self.order.len() {
                 let child_slot = self.order[index];
                 let related = WalkTarget::Resource(child_slot as u32);
@@ -3861,6 +3872,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     depth + 1,
                     has_diverged,
                     child_confirmed,
+                    free_target,
                     active_path,
                 );
                 index += 1;
@@ -3872,7 +3884,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 pass = match pass {
                     WalkPass::Confirmed if has_diverged => WalkPass::NativeFallback,
                     WalkPass::Confirmed => WalkPass::Dependants,
-                    WalkPass::NativeFallback if confirmed_edge => WalkPass::Dependants,
+                    WalkPass::NativeFallback if collect_dependants => WalkPass::Dependants,
                     WalkPass::NativeFallback | WalkPass::Dependants => return,
                 };
             }
@@ -3913,6 +3925,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 1,
                 has_diverged,
                 true,
+                target,
                 &mut active_path,
             ),
             None => self.update_pending(
@@ -3921,6 +3934,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 0,
                 has_diverged,
                 true,
+                None,
                 &mut active_path,
             ),
         }
@@ -3933,7 +3947,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 break;
             }
             entry = self.links[entry].next as usize;
-            if self.resources[slot].is_some_and(|resource| resource.high_priority) {
+            if self.resources[slot].is_some_and(|resource| resource.high_priority)
+                && !self
+                    .is_retained_native_fallback(slot, target, &|c, h| objects.class_parent(c, h))
+            {
                 active_path[0] = u32::MAX;
                 self.update_pending(
                     WalkTarget::Resource(slot as u32),
@@ -3941,6 +3958,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     1,
                     has_diverged,
                     true,
+                    target,
                     &mut active_path,
                 );
             }
@@ -4057,6 +4075,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             cur = parent;
         }
         false
+    }
+
+    /// Whether `slot` is reached only for native-parent detachment during a free of `target`
+    /// and will be retained rather than destroyed or invalidated.
+    #[inline(never)]
+    fn is_retained_native_fallback(
+        &self,
+        slot: usize,
+        target: Option<usize>,
+        parent_of: &impl Fn(u32, u32) -> Option<u32>,
+    ) -> bool {
+        self.is_freed(slot, target) && !self.in_confirmed_subtree(slot, target, parent_of)
     }
 
     /// Retains a resource whose obsolete native `Server` parent lies inside `target`'s subtree
