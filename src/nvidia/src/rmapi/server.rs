@@ -431,6 +431,10 @@ struct Resource {
     /// Scratch flag set by `destroy_listed` before teardown mutates or detaches any parent
     /// entries, recording whether this resource lies inside `target`'s native `Server` subtree.
     pending_real_free: bool,
+    /// Scratch flag set by `update_pending` when a resource is reached via `WalkPass::Dependants`,
+    /// so `destroy_listed` still invalidates and destructs a true dependant whose obsolete native
+    /// link would otherwise qualify it for retention.
+    pending_dependant_hit: bool,
     /// Number of live direct child resources (`parent == self.handle`), used to skip
     /// scanning the resource slab in `update_pending` for leaf objects.
     child_count: u32,
@@ -462,6 +466,7 @@ impl Resource {
             explicit_share_policy: false,
             pending_confirmed_subtree: false,
             pending_real_free: false,
+            pending_dependant_hit: false,
             child_count: 0,
         }
     }
@@ -1799,6 +1804,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             explicit_share_policy: false,
             pending_confirmed_subtree: false,
             pending_real_free: false,
+            pending_dependant_hit: false,
             child_count: 0,
         };
         self.insert_resource_at(slot, dup);
@@ -3831,6 +3837,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             active_path[usize::from(depth)] = slot;
             self.move_to_front(slot_usize);
         }
+        let native_scope = match target {
+            WalkTarget::Resource(slot) => self.is_freed(slot as usize, free_target),
+            WalkTarget::Client(_) => true,
+        };
         let collect_dependants = match target {
             WalkTarget::Client(_) => false,
             WalkTarget::Resource(slot) => {
@@ -3865,6 +3875,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             let child_confirmed = pass != WalkPass::NativeFallback;
             while index < self.order.len() {
                 let child_slot = self.order[index];
+                if pass == WalkPass::Dependants {
+                    if let Some(res) = self.resources[child_slot].as_mut() {
+                        res.pending_dependant_hit = true;
+                    }
+                }
                 let related = WalkTarget::Resource(child_slot as u32);
                 self.update_pending(
                     related,
@@ -3882,7 +3897,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             if after.is_none() {
                 pass = match pass {
-                    WalkPass::Confirmed if has_diverged => WalkPass::NativeFallback,
+                    WalkPass::Confirmed if has_diverged && native_scope => WalkPass::NativeFallback,
                     WalkPass::Confirmed => WalkPass::Dependants,
                     WalkPass::NativeFallback if collect_dependants => WalkPass::Dependants,
                     WalkPass::NativeFallback | WalkPass::Dependants => return,
@@ -3912,11 +3927,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 return;
             }
         }
-        let has_diverged = self
-            .resources
-            .iter()
-            .flatten()
-            .any(|r| r.client == client && r.policy_parent_diverged);
+        let mut has_diverged = false;
+        for res in self.resources.iter_mut().flatten() {
+            if res.client == client {
+                res.pending_dependant_hit = false;
+                has_diverged |= res.policy_parent_diverged;
+            }
+        }
         let mut active_path = [u32::MAX; WALK_LEVELS as usize];
         match target {
             Some(slot) => self.update_pending(
@@ -3948,8 +3965,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             entry = self.links[entry].next as usize;
             if self.resources[slot].is_some_and(|resource| resource.high_priority)
-                && !self
+                && (!self
                     .is_retained_native_fallback(slot, target, &|c, h| objects.class_parent(c, h))
+                    || self.resources[slot].is_some_and(|r| r.pending_dependant_hit))
             {
                 active_path[0] = u32::MAX;
                 self.update_pending(
@@ -4174,7 +4192,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             let object = resource.object();
             let real_free = resource.pending_real_free;
             let confirmed = resource.pending_confirmed_subtree;
-            if real_free && !confirmed {
+            let dependant_hit = resource.pending_dependant_hit;
+            if real_free && !confirmed && !dependant_hit {
                 // Keep the Server mirror (policy/divergence state and destructor obligation) and
                 // GpuClasses link intact for a handle whose confirmed firmware parent lies outside
                 // `target`'s subtree; only detach it from a removed native parent.
@@ -4182,10 +4201,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 continue;
             }
             let nested = objects.nested_free(&object);
-            if real_free {
+            if real_free && confirmed {
                 let _ = self.remove_resource_at(slot, true, &|c, h| objects.class_parent(c, h));
-            } else if let Some(entry) = self.resources[slot].as_mut() {
-                entry.invalidated = true;
+            } else {
+                if real_free {
+                    // Detach an invalidated true dependant from its removed native parent so
+                    // its retained invalidated mirror does not keep a dangling parent link.
+                    self.retain_outside_resource(slot, &|c, h| objects.class_parent(c, h));
+                }
+                if let Some(entry) = self.resources[slot].as_mut() {
+                    entry.invalidated = true;
+                }
             }
             objects.destruct(&object);
             if let Some(nested_handle) = nested {
@@ -4195,11 +4221,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     // destroy and remove it right here so it is gone on later frees.
                     let in_list = self.order.as_slice()[position + 1..].contains(&nested_slot);
                     if in_list {
-                        let (nested_real_free, nested_confirmed) = self.resources[nested_slot]
-                            .map_or((false, false), |r| {
-                                (r.pending_real_free, r.pending_confirmed_subtree)
+                        let (nested_real_free, nested_confirmed, nested_dependant) =
+                            self.resources[nested_slot].map_or((false, false, false), |r| {
+                                (
+                                    r.pending_real_free,
+                                    r.pending_confirmed_subtree,
+                                    r.pending_dependant_hit,
+                                )
                             });
-                        if nested_real_free && !nested_confirmed {
+                        if nested_real_free && !nested_confirmed && !nested_dependant {
                             self.retain_outside_resource(nested_slot, &|c, h| {
                                 objects.class_parent(c, h)
                             });
@@ -5057,6 +5087,7 @@ mod dependant_order_tests {
                 explicit_share_policy: false,
                 pending_confirmed_subtree: false,
                 pending_real_free: false,
+                pending_dependant_hit: false,
                 child_count: 0,
             };
             if i % 17 == 0 {

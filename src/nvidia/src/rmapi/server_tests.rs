@@ -6061,7 +6061,7 @@ fn unresolved_native_fallback_collects_dependants_before_destruction() {
         .import_resource(&owner, root, root, &mut b, 0x80, 0xe0ac20, false)
         .unwrap();
     server
-        .import_resource(&owner, root, b, &mut c, 0x80, 0xe0ac20, false)
+        .import_resource(&owner, root, root, &mut c, 0x80, 0xe0ac20, false)
         .unwrap();
     tree.dep_child = b;
     tree.dep_on = x;
@@ -6072,9 +6072,10 @@ fn unresolved_native_fallback_collects_dependants_before_destruction() {
         .retain(|&(cl, obj, _)| !(cl == root && obj == x));
     tree.set_parent(root, b, root);
     tree.set_parent(root, c, b);
+    server.reset_confirmed_share_policy_with(root, b, c, |cl, obj| tree.class_parent(cl, obj));
 
     assert!(server.free_object(root, a, &mut tree));
-    // `B` (and its confirmed child `C`) must be invalidated and destructed before `X`.
+    // `B` (and its confirmed-only child `C`) must be invalidated and destructed before `X`.
     let pos_c = tree.destroyed.iter().position(|&h| h == c).unwrap();
     let pos_b = tree.destroyed.iter().position(|&h| h == b).unwrap();
     let pos_x = tree.destroyed.iter().position(|&h| h == x).unwrap();
@@ -6086,4 +6087,134 @@ fn unresolved_native_fallback_collects_dependants_before_destruction() {
     assert!(server.resource_meta(root, x).is_none());
     assert!(server.resource_instance_id(root, b).is_none());
     assert!(server.resource_instance_id(root, c).is_none());
+}
+
+#[test]
+fn native_fallback_is_gated_to_freed_native_subtree_and_true_dependants_invalidate() {
+    #[derive(Default)]
+    struct Tree {
+        parents: std::vec::Vec<(u32, u32, u32)>,
+        destroyed: std::vec::Vec<u32>,
+        dep_child: u32,
+        dep_on: u32,
+    }
+    impl Tree {
+        fn set_parent(&mut self, c: u32, h: u32, p: u32) {
+            self.parents.retain(|&(cl, obj, _)| !(cl == c && obj == h));
+            self.parents.push((c, h, p));
+        }
+    }
+    impl Objects for Tree {
+        fn construct(
+            &mut self,
+            _: &ObjectRef,
+            _: &'static ResourceDescriptor,
+            _: &mut [u8],
+            _: &Scope,
+        ) -> NvStatus {
+            status::OK
+        }
+        fn destruct(&mut self, object: &ObjectRef) {
+            self.destroyed.push(object.handle);
+        }
+        fn control(
+            &mut self,
+            _: &Caller,
+            _: &ObjectRef,
+            _: &ControlMethod,
+            _: &mut [u8],
+        ) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn class_parent(&self, c: u32, h: u32) -> Option<u32> {
+            self.parents
+                .iter()
+                .find(|(cl, obj, _)| *cl == c && *obj == h)
+                .map(|&(_, _, p)| p)
+        }
+        fn depends_on(&self, object: &ObjectRef, target: &ObjectRef) -> bool {
+            object.handle == self.dep_child && target.handle == self.dep_on
+        }
+    }
+
+    // 1. Outside dependant `D` has confirmed child `Z` (outside `A`'s native subtree) with
+    //    native-only child `C` (confirmed parent `root`). Freeing `A` must keep `C` live.
+    let (mut server, _, owner, root, _, _, _) = share_fixture();
+    let mut tree = Tree::default();
+    let (mut a, mut d, mut z, mut c) = (0x5d1u32, 0x5d2u32, 0x5d3u32, 0x5d4u32);
+    server
+        .import_resource(&owner, root, root, &mut a, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, root, &mut d, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, root, &mut z, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, z, &mut c, 0x80, 0xe0ac20, false)
+        .unwrap();
+    tree.dep_child = d;
+    tree.dep_on = a;
+    tree.set_parent(root, a, root);
+    tree.set_parent(root, d, root);
+    tree.set_parent(root, z, d);
+    tree.set_parent(root, c, root);
+    server.reset_confirmed_share_policy_with(root, d, z, |cl, obj| tree.class_parent(cl, obj));
+    server.reset_confirmed_share_policy_with(root, root, c, |cl, obj| tree.class_parent(cl, obj));
+    assert!(server.free_object(root, a, &mut tree));
+    assert!(server.resource_instance_id(root, c).is_some());
+    assert!(!tree.destroyed.contains(&c));
+    assert!(server.resource_instance_id(root, d).is_none());
+    assert!(server.resource_instance_id(root, z).is_none());
+
+    // 2. When `Z` lies inside `A`'s native subtree, `C` is still detached to `root` and retained.
+    let (mut server, _, owner, root, _, _, _) = share_fixture();
+    let mut tree = Tree::default();
+    let (mut a, mut d, mut z, mut c) = (0x5e1u32, 0x5e2u32, 0x5e3u32, 0x5e4u32);
+    server
+        .import_resource(&owner, root, root, &mut a, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, root, &mut d, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, a, &mut z, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, z, &mut c, 0x80, 0xe0ac20, false)
+        .unwrap();
+    tree.dep_child = d;
+    tree.dep_on = a;
+    tree.set_parent(root, a, root);
+    tree.set_parent(root, d, root);
+    tree.set_parent(root, z, d);
+    tree.set_parent(root, c, root);
+    server.reset_confirmed_share_policy_with(root, d, z, |cl, obj| tree.class_parent(cl, obj));
+    server.reset_confirmed_share_policy_with(root, root, c, |cl, obj| tree.class_parent(cl, obj));
+    assert!(server.free_object(root, a, &mut tree));
+    assert!(server.resource_instance_id(root, c).is_some());
+    assert_eq!(server.object(root, c).map(|o| o.parent), Some(root));
+    assert!(!tree.destroyed.contains(&c));
+
+    // 3. True dependant `H` (native `A -> H`, confirmed `root -> H`, `depends_on(H, A)`) must be
+    //    invalidated, destructed, and detached from removed native parent `A`.
+    let (mut server, _, owner, root, _, _, _) = share_fixture();
+    let mut tree = Tree::default();
+    let (mut a, mut h) = (0x5f1u32, 0x5f2u32);
+    server
+        .import_resource(&owner, root, root, &mut a, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, a, &mut h, 0x80, 0xe0ac20, false)
+        .unwrap();
+    tree.dep_child = h;
+    tree.dep_on = a;
+    tree.set_parent(root, a, root);
+    tree.set_parent(root, h, root);
+    server.reset_confirmed_share_policy_with(root, root, h, |cl, obj| tree.class_parent(cl, obj));
+    assert!(server.free_object(root, a, &mut tree));
+    assert!(server.resource_instance_id(root, h).is_none());
+    assert_eq!(tree.destroyed, [h, a]);
+    assert_eq!(server.object(root, h).map(|o| o.parent), Some(root));
 }
