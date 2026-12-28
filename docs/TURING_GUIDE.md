@@ -156,7 +156,8 @@ signing, firmware copy, `MODPROBE_ARGS` persistence and `AUTOLOAD` behaviour are
 - `uvm_sysfs_compat` (default `1`) exposes `/sys/module/nvidia_uvm` as a link to `/sys/module/nvidia_rs`
   when `nvidia_rs` owns the major-195 device nodes. CUDA userspace probes `/sys/module/nvidia_uvm/initstate`;
   without that link, `cuInit` can fail with error 999 (notably as root in a VFIO guest) even though
-  `nvidia-smi` works. Keep the default, or set `uvm_sysfs_compat=0` on a host where stock `nvidia_uvm` owns
+  `nvidia-smi` works. It also gives the UVM node the `nvidia-uvm` major in `/proc/devices`.
+  Keep the default, or set `uvm_sysfs_compat=0` on a host where stock `nvidia_uvm` owns
   that name; where the link cannot be used, run CUDA workloads through `tools/rmapi_namespace_launcher.py`
   as shown in [docs/INSTALL.md](INSTALL.md) Troubleshooting.
 - Add `disable_cuda_p2=1` only if you want the opt-in CUDA memory-clock behaviour described in Section 5.
@@ -268,7 +269,7 @@ load-time options (set them at `insmod` or in `/etc/modprobe.d/nvdriver.conf`).
 | `ga10x_gsp_rm` | `580` | GMCAPI profiles are AD10x-only on `master`; keep `580` on Turing there. On the unmerged #1818 stack, `620.73.04` selects the Turing 620 profile (see Section 2). |
 | `driver_version` | `auto` | On the default `ga10x_gsp=1` path this selects the GSP-RM release (`580.178.04` or `580.196.07`) and the reported NVIDIA version. Pin it to match your installed userspace. |
 | `gsp_abi` | `620` | Wire-protocol selector for the `gsp_bringup` path only; the default Turing path does not read it. |
-| `uvm_sysfs_compat` | `1` | Links `/sys/module/nvidia_uvm` to `/sys/module/nvidia_rs` when `nvidia_rs` owns major-195 nodes so CUDA's UVM presence probe succeeds; set `0` where stock `nvidia_uvm` owns that name (see Section 4). |
+| `uvm_sysfs_compat` | `1` | Links `/sys/module/nvidia_uvm` to `/sys/module/nvidia_rs` when `nvidia_rs` owns major-195 nodes so CUDA's UVM presence probe succeeds, and registers the UVM node under the `nvidia-uvm` major; set `0` where stock `nvidia_uvm` owns that name (see Section 4). |
 | `disable_cuda_p2` | `0` | **Opt-in.** Ignore the CUDA force-P2 memory-downclock control (`0x0080_1909`) and keep full P0 memory clocks during CUDA compute. On the TU102 Quadro RTX 6000 in a VFIO guest this held P0 / 7000 MHz and raised measured read bandwidth from 610.6 to 658.7 GB/s (+7.9%) and copy from 511.2 to 545.1 GB/s (+6.6%) at the 220 W cap. Stock `580.178.04` measured 610.5 / 511.5 GB/s. |
 | `unlock_nvenc_sessions` | `1` | Removes the 8-session concurrent NVENC software cap; on the TU117 card, 12 staggered sessions succeeded (12/12) where stock stopped at 8. Simultaneous sessions can still hit the 256 MiB BAR1 map limit noted in Section 8. |
 | `gpc_clk_offset_mhz`, `mem_clk_offset_mhz` | `0` | VBIOS-clamped GSP-RM GPU-core / memory VF offsets, applied at boot. On the TU102 Quadro RTX 6000 the GSP-RM domains were exposed but the VBIOS/GFW delta bounds read `[0, 0]` kHz, so nonzero requests clamped to a no-op; leave at `0` unless you are intentionally testing clock offsets. The VBIOS clamp is not a safety guarantee. |
@@ -398,6 +399,51 @@ hung-task lines from the run, and that the stock modules load and enumerate the 
   `[0, 0]`, making the parameters no-ops. Do not expect the GV100 HBM2 or NAFLL controls to work on Turing,
   and do not write raw clock, voltage or VBIOS registers. Voltage control is not exposed through nvdriver on
   Turing.
+
+### 7.1 Who owns P-states on Turing
+
+**The firmware side (GSP-RM) does. nvdriver runs no idle or power-cap governor on Turing and should not add
+one.** The goal is stock's clocks and power at idle and under load. This answers
+[#3180](https://github.com/nvdriver/nvdriver/issues/3180).
+
+What supports this, by kind of evidence:
+
+- **nvdriver source `[A]`:** `nv_rs_gpu_first_open` (`src/nvidia/kernel/adapter_start.rs`) sends every GSP-RM
+  architecture to `boot_gsp_rm` and returns. `IdlePstateGovernor` and `PowerCapGovernor` are only
+  instantiated in the pre-GSP runtime loop in `src/nvidia/kernel/pmu_bringup.rs`, which that path does not
+  enter. The `idle_pstate*` module parameters therefore do nothing on Turing.
+- **Stock host source `[A]`:** in NVIDIA's published `580.178.04` kernel RM, the files in
+  [`src/nvidia/src/kernel/gpu/perf`](https://github.com/NVIDIA/open-gpu-kernel-modules/tree/580.178.04/src/nvidia/src/kernel/gpu/perf)
+  contain no idle P-state policy. They pass requests such as boost, the CUDA clock limit and the AC/battery
+  state to the physical RM, which is GSP-RM on these boards. nvdriver forwards the same kinds of request
+  (`perf_boost` in `src/nvidia/kernel/gsp_route.rs`, for example).
+- **Idle, stock `[T]` and nvdriver `[O]`:** on an RTX 2080 Ti (TU102, `580.196.07`) both settled at P8,
+  300 MHz SM and 405 MHz memory in 8 of 8 samples
+  ([report](FIELD-REPORT-rtx-2080ti-tu102-vfio-580-196.md#idle-power-and-clocks-o-t)).
+- **CUDA load, stock `[T]` and nvdriver `[O]`:** on a Quadro RTX 6000 (TU102, `580.178.04`) both ran at P2 /
+  6500 MHz with default options
+  ([report](FIELD-REPORT-quadro-rtx6000-tu102-vfio-matched-580.md)).
+
+Not established: how GSP-RM divides this work with the PMU inside the firmware, the idle voltage (the ~650 mV
+figure is a GV100 value), and stock-matched idle on TU104, TU106, TU116, TU117 or the CMP 50HX.
+
+**If a card seems stuck at P0,** rule these out before treating it as a driver bug:
+
+1. Sampled too early. The 2080 Ti read P0 / 1965 MHz / 68 W seconds after load and P8 when sampled after
+   12 to 15 minutes without clients. The time of the change was not recorded.
+2. Different baselines. Compare with stock under `nvidia-smi -pm 1`. With persistence mode off and no other
+   client holding the GPU open, stock can re-initialise it on each `nvidia-smi` call. The 2080 Ti report
+   read P0 / 1350 MHz / about 28 W that way; other setups may differ.
+3. A client is still open. CUDA and desktop programs can request a clock boost.
+4. Mismatched userspace, which makes telemetry fields return `Invalid Argument` (Section 9). That alone says
+   nothing about the P-state.
+
+The CMP 50HX P0 / 1920 MHz readings ([#1958](https://github.com/nvdriver/nvdriver/issues/1958)) do not record
+how long the card had been idle, so they do not show a fault yet. If P0 persists at steady idle where stock
+reaches P8, look at the GSP-RM boot parameters and the forwarded perf/power controls, not at a host governor.
+
+`nvdriver-tune` is not needed for stock P-state behaviour. TU102 calibration
+([#1962](https://github.com/nvdriver/nvdriver/pull/1962), open) would be an opt-in offset on top of GSP-RM.
 
 ---
 

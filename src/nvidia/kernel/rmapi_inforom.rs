@@ -126,6 +126,7 @@ fn copy_gp100_inforom(
         obd_valid,
         een_valid,
         een_on,
+        checksums_ok,
         versions,
         version_count,
     } = source;
@@ -146,6 +147,7 @@ fn copy_gp100_inforom(
     destination.obd_valid = core::hint::black_box(*obd_valid);
     destination.een_valid = core::hint::black_box(*een_valid);
     destination.een_on = *een_on;
+    destination.checksums_ok = *checksums_ok;
     index = 0;
     while index < MAX_OBJECTS {
         let ObjectVersion {
@@ -164,13 +166,12 @@ fn copy_gp100_inforom(
 }
 
 /// Releases an InfoROM slot whose publication is no longer reachable from GPU facts.
-/// Removal calls this only after the worker has stopped and GPU facts were removed under the
-/// node lock. An activation whose Tesla P40 clock read failed calls it for this registration's
-/// slot when that slot holds no InfoROM record, and one whose GV100 InfoROM read failed after it
-/// dropped the reference. Runs under the node lock.
+/// Removal calls this under the node lock after facts are removed, so no reader can borrow the
+/// slot and any activation writer rechecking facts after private staging exits without writing it.
+/// Failed P40 clock or GV100 InfoROM activations also release an unpopulated/unreferenced slot.
 ///
 /// # Safety
-/// The caller holds the node lock and has unpublished facts and joined the worker if retiring.
+/// Caller holds the node lock and has unpublished the GPU's facts or dropped its references.
 #[cfg(not(nv_rs_edu_guest))]
 pub(super) unsafe fn gp100_inforom_release_slot(gpu_id: u32, slot: usize) {
     // SAFETY: callers hold the node lock, which serializes activation and removal updates to
@@ -190,7 +191,7 @@ pub(super) unsafe fn gp100_inforom_release_slot(gpu_id: u32, slot: usize) {
     }
 }
 
-/// Reads the Tesla P40 and P4 VBIOS clock tables into the slot shared with this registration's
+/// Reads the Tesla P40 and P4 or GV100 VBIOS clock tables into the slot shared with this registration's
 /// InfoROM, and publishes them. After a failed read nothing is published, also when an earlier
 /// activation had published the clocks, and the slot is released unless it holds this card's
 /// InfoROM record.
@@ -199,6 +200,8 @@ pub(super) unsafe fn gp100_inforom_release_slot(gpu_id: u32, slot: usize) {
 /// The caller holds the RM API lock and the RMAPI node lock, and `facts` is the live row of
 /// `gpu_id`.
 #[cfg(not(nv_rs_edu_guest))]
+// Keep the clock-table reader's stack out of the runtime activation frame.
+#[inline(never)]
 pub(super) unsafe fn activate_tesla_clocks(
     facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
     gpu_id: u32,
@@ -206,7 +209,7 @@ pub(super) unsafe fn activate_tesla_clocks(
     try_rd: impl FnMut(u64) -> Option<u32>,
 ) {
     facts.vbios_tesla_clocks = None;
-    if !facts.has_tesla_clocks() {
+    if !facts.has_tesla_clocks() && !facts.is_gv100() {
         return;
     }
     let Some(function) = function else {
@@ -329,26 +332,27 @@ pub(super) unsafe fn activate_gp100_inforom(
         copy_gp100_inforom(ir, private);
     } else if ir.een_on.is_none() {
         (ir.een_valid, ir.een_on) = (private.een_valid, private.een_on);
+        ir.checksums_ok = private.checksums_ok;
     }
     facts.gp100_inforom = Some(&*ir);
     true
 }
 
-/// Retires a removed GPU's InfoROM slot after the runtime worker has joined.
+/// Retires a removed GPU's InfoROM slot after its GPU facts have been unpublished.
+///
+/// Unlike `LIVE_CLOCK_STATE_*` (updated lock-free by workers and therefore released only after
+/// the final owner join in `nv_rs_rmapi_gpu_release_power_slot`), InfoROM readers and writers
+/// check `node.gpus` under the node lock (`activate_gp100_inforom` stages into private scratch
+/// first), so once facts are gone a worker on a missing-minor PCI path cannot reach this slot.
 ///
 /// # Safety
-/// The caller must hold the RM API node lock, have removed the GPU facts, and stopped/joined
-/// the device's runtime worker before calling this function.
+/// Caller holds the RM API node lock and has removed the GPU's facts from the node.
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_gpu_inforom_remove(gpu_id: u32, function: u8) {
-    if gpu_id == 0 {
-        return;
-    }
     // SAFETY: caller holds the node lock, so owner and function tables remain stable.
     if let Some(slot) = unsafe { gp100_inforom_owned_slot(gpu_id, function) } {
-        // SAFETY: facts were unpublished and the runtime worker joined before this entrypoint;
-        // the node lock excludes every control reader while the slot is cleared.
+        // SAFETY: facts were removed under the node lock, excluding readers and activation writers.
         unsafe { gp100_inforom_release_slot(gpu_id, slot) };
     }
 }

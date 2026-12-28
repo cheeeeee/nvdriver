@@ -23,6 +23,7 @@ const ENV: Environment = Environment::PROPRIETARY_BUILD;
 const MM_ENV: Environment = Environment {
     va_space_mm: true,
     pageable_memory: true,
+    pageable_configured: true,
     ..Environment::PROPRIETARY_BUILD
 };
 const UUID_A: [u8; 16] = [0xa1; 16];
@@ -61,6 +62,7 @@ struct Mock {
     stop_replies: Option<[Result<u32, i32>; 2]>,
     /// Injected flag simulating an unconfirmed rollback TLB invalidate after `map_external`.
     rollback_pending: bool,
+    rollback_settles: bool,
     /// Optional outcome override for `quarantine_uninvalidated_va_space` when `unbind_pdb` is true.
     unconfirmed_quarantine_unset: bool,
     /// Optional per-token failure for `map_external` (for multi-GPU rollback tests).
@@ -70,6 +72,8 @@ struct Mock {
     /// Optional post-clear failure for `managed_unmap_gpu`: clears the matching mapping before
     /// returning the injected status (modelling a post-clear TLB invalidate timeout).
     managed_unmap_post_clear_fail: Option<(&'static str, NvStatus)>,
+    /// The GPU VA space whose GPU's pageable fault service a broken channel withdrew.
+    withdrawn_gpu_va_space: Option<u64>,
     /// Recorded `ManagedUnmapReason` for each `managed_unmap_gpu` call.
     managed_unmap_reasons: Vec<ManagedUnmapReason>,
     /// Every `prepare_external_replace_tables` call observed (even when succeeding).
@@ -90,6 +94,10 @@ struct Mock {
     defer_destroy: bool,
     /// When true, `flush_channel_resources` records a log entry and honors `self.fail`.
     log_channel_flushes: bool,
+    /// When true, `unmap_channel_resource_retained` reports `ChannelResourceUnmap::Retained`.
+    retain_channel_unmaps: bool,
+    /// When true, `sort_channel_resources` sorts by descending alignment with reversed `id` ties.
+    reverse_channel_resource_ties: bool,
     /// The page tree of each GPU VA space, as the kernel backend keeps them (`uvm_node.rs`):
     /// destroyed with the GPU VA space unless kept, with what unconfirmed stops made of it and
     /// the VA ranges mapped in it (external mappings and managed memory only).
@@ -102,6 +110,7 @@ struct Mock {
     pins: Vec<u32>,
     next_pin: u32,
     /// The memory mapped next is system memory that goes through the GPU's L2.
+    last_attributes: Option<MappingAttributes>,
     cached_sysmem: bool,
     /// `VaSpace` tables allocated and not yet freed (not logged).
     tables: usize,
@@ -327,6 +336,7 @@ impl Backend for Mock {
         offset: u64,
         attributes: &MappingAttributes,
     ) -> Result<NvStatus, Unavailable> {
+        self.last_attributes = Some(*attributes);
         let mut result = self.step(
             "map_external",
             format!(
@@ -502,6 +512,17 @@ impl Backend for Mock {
         }
         Ok(Ok(info))
     }
+    fn sort_channel_resources(
+        &mut self,
+        _gpu_va_space: u64,
+        resources: &mut [ChannelResource],
+    ) -> bool {
+        if !self.reverse_channel_resource_ties {
+            return false;
+        }
+        resources.sort_by(|a, b| b.alignment.cmp(&a.alignment).then_with(|| b.id.cmp(&a.id)));
+        true
+    }
     fn map_channel_resource(
         &mut self,
         token: u64,
@@ -531,6 +552,19 @@ impl Backend for Mock {
         self.log
             .push(format!("unmap_channel_resource {token:x} {va:x} {size:x}"));
         Ok(())
+    }
+    fn unmap_channel_resource_retained(
+        &mut self,
+        token: u64,
+        va: u64,
+        size: u64,
+    ) -> Result<ChannelResourceUnmap, Unavailable> {
+        self.unmap_channel_resource(token, va, size)?;
+        Ok(if self.retain_channel_unmaps {
+            ChannelResourceUnmap::Retained
+        } else {
+            ChannelResourceUnmap::Unmapped
+        })
     }
     fn add_user_channel(
         &mut self,
@@ -723,8 +757,14 @@ impl Backend for Mock {
         }
         Ok(status::OK)
     }
-    fn defer_pageable_migrate(&mut self, to_gpu: bool) {
-        self.log.push(format!("defer_pageable_migrate {to_gpu}"));
+    fn pageable_service_withdrawn(&self, gpu_va_space: u64) -> bool {
+        self.withdrawn_gpu_va_space == Some(gpu_va_space)
+    }
+    fn defer_pageable_migrate(&mut self, gpu_va_space: Option<u64>) {
+        self.log.push(match gpu_va_space {
+            Some(token) => format!("defer_pageable_migrate gpu {token:x}"),
+            None => String::from("defer_pageable_migrate cpu"),
+        });
     }
     fn semaphore_pool_release(&mut self, addr: u64, payload: u32) -> Result<NvStatus, Unavailable> {
         Ok(self.step(
@@ -750,7 +790,10 @@ impl Backend for Mock {
             .push(format!("flush_pending_external_rollback {token:x}"));
         Ok(match self.not_ready {
             Some((refused, st)) if refused == token => st,
-            _ => status::OK,
+            _ => {
+                self.rollback_pending &= !self.rollback_settles;
+                status::OK
+            }
         })
     }
     fn quarantine_uninvalidated_va_space(
@@ -1414,7 +1457,7 @@ fn a_pageable_migrate_needs_the_mm_pageable_access_and_no_range() {
         pageable_migrate(&mut target, &mut mock, &MM_ENV, &mut mig),
         0
     );
-    assert_eq!(mock.taken(), ["defer_pageable_migrate false"]);
+    assert_eq!(mock.taken(), ["defer_pageable_migrate cpu"]);
     // without pageable access (the 580 environment)
     assert_eq!(
         pageable_migrate(&mut target, &mut mock, &ENV, &mut mig),
@@ -1453,16 +1496,50 @@ fn a_pageable_migrate_needs_the_mm_pageable_access_and_no_range() {
         pageable_migrate(&mut target, &mut mock, &MM_ENV, &mut mig),
         0
     );
-    assert_eq!(mock.taken(), ["defer_pageable_migrate false"]);
-    // to a GPU with a VA space: the kernel side again, told that the destination is a GPU
+    assert_eq!(mock.taken(), ["defer_pageable_migrate cpu"]);
+    // to a GPU with a VA space: the kernel side again, told which GPU VA space the pages go to (HMM H4f-2)
     register_gpu_a(&mut target, &mut mock);
     mig[16..32].copy_from_slice(&UUID_A);
     assert_eq!(
         pageable_migrate(&mut target, &mut mock, &MM_ENV, &mut mig),
         0
     );
-    assert_eq!(mock.taken(), ["defer_pageable_migrate true"]);
+    assert_eq!(mock.taken(), ["defer_pageable_migrate gpu 101"]);
+    // SD-172: the GPU's pageable fault service, the system's last, withdrawn by its broken channel: pageable access is
+    // off, and the call to that GPU fails with NV_ERR_RC_ERROR, not deferred; another refusal stays INVALID_ADDRESS
+    let unserviced = Environment {
+        pageable_memory: false,
+        ..MM_ENV
+    };
+    assert_eq!(
+        pageable_migrate(&mut target, &mut mock, &unserviced, &mut mig),
+        status::INVALID_ADDRESS.0,
+        "no service, none withdrawn"
+    );
+    mock.withdrawn_gpu_va_space = Some(0x101);
+    assert_eq!(
+        pageable_migrate(&mut target, &mut mock, &unserviced, &mut mig),
+        status::RC_ERROR.0
+    );
+    assert!(mock.taken().is_empty(), "nothing deferred");
+    // `uvm_disable_hmm=1`: the configuration, not the withdrawal, turned pageable access off
+    let disabled = Environment {
+        pageable_configured: false,
+        ..unserviced
+    };
+    assert_eq!(
+        pageable_migrate(&mut target, &mut mock, &disabled, &mut mig),
+        status::INVALID_ADDRESS.0,
+        "HMM disabled by configuration"
+    );
+    assert!(mock.taken().is_empty(), "nothing deferred");
     mig[16..32].copy_from_slice(&CPU_UUID);
+    assert_eq!(
+        pageable_migrate(&mut target, &mut mock, &unserviced, &mut mig),
+        status::INVALID_ADDRESS.0,
+        "a CPU destination relies on no GPU's service"
+    );
+    mock.withdrawn_gpu_va_space = None;
     // the mm released: no HMM any more
     target.mm_shutdown(&mut mock).unwrap();
     mock.taken();
@@ -1541,7 +1618,7 @@ fn a_pageable_migrate_to_a_gpu_without_pageable_migrations_goes_to_the_cpu() {
         pageable_migrate(&mut target, &mut mock, &MM_ENV, &mut mig),
         0
     );
-    assert_eq!(mock.taken(), ["defer_pageable_migrate false"]);
+    assert_eq!(mock.taken(), ["defer_pageable_migrate cpu"]);
 }
 
 /// nvidia_rs (HMM H3): a page deferred to the pageable-fault service, then covered by a 2 MiB external range before the
@@ -6104,6 +6181,158 @@ fn kept_gpu_va_space_retains_its_external_memory_pin() {
     mock.stop_replies = Some([Err(ETIMEDOUT), Err(ETIMEDOUT)]);
     file.release(&mut mock).unwrap();
     assert_eq!(mock.pins, [pin]);
+}
+
+/// Two mappings of moved memory and one of other memory on GPU A; returns the pins of the first two.
+fn remap_fixture(attrs: [u32; 5]) -> (TestFile, Mock, u64, Vec<u32>) {
+    let (mut file, mut mock) = ready();
+    let base = 0x2_0000_0000;
+    let attrs = [attributes(&UUID_A, attrs)];
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x60_0000
+        ),
+        0
+    );
+    for at in [0, 0x20_0000, 0x40_0000] {
+        assert_eq!(
+            map(&mut file, &mut mock, base + at, 0x20_0000, &attrs, 1),
+            0
+        );
+    }
+    let pins = mock.pins[..2].to_vec();
+    mock.log.clear();
+    mock.prepare_replace_calls.clear();
+    (file, mock, base, pins)
+}
+
+#[test]
+fn remap_writes_only_the_moved_mappings_with_their_attributes() {
+    let (mut file, mut mock, base, pins) = remap_fixture([3, 2, 1, 2, 0]);
+    let before = (checked_maps(&file), mock.pins.clone());
+    let attributes = mock.last_attributes.take();
+    let token = mock.trees[0].token;
+    let space = file.va_space_mut().unwrap();
+    assert!(matches!(
+        space.remap_pinned(&mut mock, &pins, usize::MAX),
+        Ok(Remap::Done)
+    ));
+    assert_eq!(mock.prepare_replace_calls.len(), 2);
+    assert!(attributes.is_some());
+    assert_eq!(mock.last_attributes, attributes);
+    let maps: Vec<_> = (mock.log.iter())
+        .filter(|line| line.starts_with("map_external"))
+        .cloned()
+        .collect();
+    let line =
+        |pin: u32, at: u64| format!("map_external {token:x} {pin:x} {:x} 200000 0 3", base + at);
+    assert_eq!(maps, [line(pins[0], 0), line(pins[1], 0x20_0000)]);
+    assert_eq!((checked_maps(&file), mock.pins.clone()), before);
+    let space = file.va_space().unwrap();
+    assert_eq!(space.space_of_pins(&pins), Some(token));
+    assert_eq!(space.space_of_pins(&[pins[0], 0xdead]), None);
+    assert_eq!(space.space_of_pins(&[]), None);
+}
+
+/// To system memory that the L2 caches, back to video memory, and away again: only the unmap of the cached pages evicts.
+#[test]
+fn a_remap_notes_whether_the_new_place_is_cached_sysmem() {
+    let (mut file, mut mock, _, pins) = remap_fixture([0; 5]);
+    let space = file.va_space_mut().unwrap();
+    for (cached, evictions) in [(true, 0), (false, 2), (true, 0)] {
+        mock.log.clear();
+        mock.cached_sysmem = cached;
+        assert!(matches!(
+            space.remap_pinned(&mut mock, &pins, usize::MAX),
+            Ok(Remap::Done)
+        ));
+        let lines = mock
+            .log
+            .iter()
+            .filter(|line| line.starts_with("invalidate_l2"));
+        assert_eq!(lines.count(), evictions);
+    }
+}
+
+#[test]
+fn a_failed_remap_can_be_undone_and_an_unconfirmed_one_quarantines() {
+    // No page table memory: nothing was unmapped.
+    let (mut file, mut mock, base, pins) = remap_fixture([0; 5]);
+    let quarantined = |mock: &Mock| mock.log.iter().any(|line| line.starts_with("quarantine"));
+    mock.fail = Some(("prepare_external_replace_tables", status::NO_MEMORY));
+    let space = file.va_space_mut().unwrap();
+    assert!(matches!(
+        space.remap_pinned(&mut mock, &pins, usize::MAX),
+        Ok(Remap::Unchanged(status::NO_MEMORY))
+    ));
+    assert!(!mock.log.iter().any(|line| line.starts_with("unmap")));
+
+    // None for the second mapping: its entries stay, those of the first are new.
+    let token = mock.trees[0].token;
+    let second = format!(
+        "prepare_external_replace_tables {token:x} {:x} 200000",
+        base + 0x20_0000
+    );
+    mock.fail = Some((second.leak(), status::NO_MEMORY));
+    assert!(matches!(
+        space.remap_pinned(&mut mock, &pins, usize::MAX),
+        Ok(Remap::Failed(status::NO_MEMORY, 1))
+    ));
+    // Going back needs none for the second one either.
+    assert!(matches!(
+        space.remap_pinned(&mut mock, &pins, 1),
+        Ok(Remap::Done)
+    ));
+    let unmaps = (mock.log.iter()).filter(|line| line.starts_with("unmap"));
+    assert_eq!(unmaps.count(), 2);
+
+    // The new entries fail after the old ones went: the second call puts them back.
+    mock.fail = None;
+    mock.fail_map_token = Some((token, status::NO_MEMORY));
+    assert!(matches!(
+        space.remap_pinned(&mut mock, &pins, usize::MAX),
+        Ok(Remap::Failed(status::NO_MEMORY, 1))
+    ));
+    mock.fail_map_token = None;
+    assert!(matches!(
+        space.remap_pinned(&mut mock, &pins, usize::MAX),
+        Ok(Remap::Done)
+    ));
+    assert!(!quarantined(&mock));
+    assert_eq!(mock.pins.len(), 3);
+
+    // The invalidate of the old entries is not confirmed.
+    mock.fail = Some(("unmap_external", crate::rmapi::status::TIMEOUT));
+    assert!(matches!(
+        space.remap_pinned(&mut mock, &pins, usize::MAX),
+        Ok(Remap::Unconfirmed(crate::rmapi::status::TIMEOUT))
+    ));
+    assert!(quarantined(&mock));
+    assert_eq!(mock.pins.len(), 3, "both backings stay held");
+}
+
+/// A failed step that leaves an entry to restore or an invalidate to repeat: the channels may run again only after that.
+#[test]
+fn a_failed_remap_settles_its_rollback_or_quarantines() {
+    for settles in [true, false] {
+        for step in ["prepare_external_replace_tables", "map_external"] {
+            let (mut file, mut mock, _, pins) = remap_fixture([0; 5]);
+            mock.fail = Some((step, status::NO_MEMORY));
+            mock.rollback_pending = true;
+            mock.rollback_settles = settles;
+            mock.rollback_flush_calls.clear();
+            let space = file.va_space_mut().unwrap();
+            let result = space.remap_pinned(&mut mock, &pins, usize::MAX);
+            assert_eq!(mock.rollback_flush_calls.len(), 1);
+            let quarantined = mock.log.iter().any(|line| line.starts_with("quarantine"));
+            assert_eq!(quarantined, !settles);
+            assert_eq!(matches!(result, Ok(Remap::Unconfirmed(_))), !settles);
+        }
+    }
 }
 
 /// The external mappings of `file`, checked: stored by `(gpu, start)` and disjoint on each GPU
@@ -11770,7 +11999,7 @@ fn environment_follows_the_stock_module_at_load() {
     }
     // uvm_va_space_mm_enabled_system + uvm_hmm_is_enabled_system_wide
     let hmm = Environment::stock(OPEN_HMM);
-    assert!(hmm.va_space_mm && hmm.pageable_memory);
+    assert!(hmm.va_space_mm && hmm.pageable_memory && hmm.pageable_configured);
     assert_eq!(hmm.cpu_va_bits, 48);
     let no_va_space_mm = Environment::stock(ModuleConfig {
         enable_va_space_mm: false,
@@ -11794,7 +12023,10 @@ fn environment_follows_the_stock_module_at_load() {
         },
     ] {
         let env = Environment::stock(config);
-        assert!(env.va_space_mm && !env.pageable_memory, "{config:?}");
+        assert!(
+            env.va_space_mm && !env.pageable_memory && !env.pageable_configured,
+            "{config:?}"
+        );
     }
 }
 
@@ -11875,6 +12107,8 @@ fn environment_is_limited_to_the_implemented_hmm_steps() {
         pageable_faults: false,
     });
     assert!(mm_only.va_space_mm && !mm_only.pageable_memory);
+    // the configuration still allows it: what is missing is a GPU's pageable fault service
+    assert!(mm_only.pageable_configured);
     // fault service without an mm reaches nothing: pageable access needs the mm
     let faults_only = stock.limited_to(HmmSupport {
         va_space_mm: false,
@@ -11909,4 +12143,160 @@ fn environment_is_limited_to_the_implemented_hmm_steps() {
         );
         assert_eq!((result, block[0]), (0, expected));
     }
+}
+
+#[test]
+fn retained_channel_unmap_occupies_va_until_gpu_va_space_retires() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_REGISTER_GPU,
+            &[(0, &UUID_B)]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_REGISTER_GPU_VASPACE,
+            &[(0, &UUID_B)]
+        )
+        .0,
+        0
+    );
+    mock.retain_channel_unmaps = true;
+    let res = ChannelResource {
+        id: 1,
+        descriptor: 0xaa,
+        alignment: 0x1000,
+        size: 0x2000,
+        page_size: 0x1000,
+    };
+    mock.channels = vec![(1, None, vec![res]), (2, None, vec![res])];
+    let (base, window) = (0x1_0000_0000u64, 0x10_0000u64);
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 1, base, window),
+        0
+    );
+    assert_eq!(unregister_channel(&mut file, &mut mock, 1), 0);
+
+    // Retained VA stays occupied as RetainedChannel { gpu: 0 } and rejects UVM_FREE / overlap.
+    assert!(file.va_space().unwrap().ranges().any(|r| {
+        r.start == base && r.end == base + 0x1fff && r.kind == RangeKind::RetainedChannel { gpu: 0 }
+    }));
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, base, 0x2000),
+        status::INVALID_ADDRESS.0
+    );
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x2000
+        ),
+        status::UVM_ADDRESS_IN_USE.0
+    );
+
+    // Next channel in the same window skips [base, base + 0x2000).
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 2, base, window),
+        0
+    );
+    assert!(file.va_space().unwrap().ranges().any(|r| {
+        r.start == base + 0x2000 && matches!(r.kind, RangeKind::Channel { gpu: 0, .. })
+    }));
+    assert_eq!(unregister_channel(&mut file, &mut mock, 2), 0);
+
+    // Retiring GPU B leaves GPU A's retained ranges; retiring GPU A clears them for reuse.
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_B)]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        file.va_space()
+            .unwrap()
+            .ranges()
+            .filter(|r| r.kind == RangeKind::RetainedChannel { gpu: 0 })
+            .count(),
+        2
+    );
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_A)]
+        )
+        .0,
+        0
+    );
+    assert!(file
+        .va_space()
+        .unwrap()
+        .ranges()
+        .all(|r| !matches!(r.kind, RangeKind::RetainedChannel { .. })));
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x2000
+        ),
+        0
+    );
+}
+
+#[test]
+fn failed_register_channel_retains_unmapped_va_and_custom_sort_orders_ties() {
+    let (mut file, mut mock) = ready();
+    mock.retain_channel_unmaps = true;
+    mock.reverse_channel_resource_ties = true;
+    let resources: Vec<_> = [1u32, 2]
+        .into_iter()
+        .map(|id| ChannelResource {
+            id,
+            descriptor: u64::from(id) << 4,
+            alignment: 0x1000,
+            size: 0x1000,
+            page_size: 0x1000,
+        })
+        .collect();
+    mock.channels = vec![(1, None, resources)];
+    mock.fail = Some(("bind_channel", status::INVALID_STATE));
+    let base = 0x2_0000_0000u64;
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 1, base, 0x10_0000),
+        status::INVALID_STATE.0
+    );
+    let log = mock.taken();
+    let pos_id2 = log
+        .iter()
+        .position(|s| s == &format!("map_channel_resource 101 2 {base:x}"))
+        .unwrap();
+    let pos_id1 = log
+        .iter()
+        .position(|s| s == &format!("map_channel_resource 101 1 {:x}", base + 0x1000))
+        .unwrap();
+    assert!(pos_id2 < pos_id1);
+    assert_eq!(
+        file.va_space()
+            .unwrap()
+            .ranges()
+            .filter(|r| r.kind == RangeKind::RetainedChannel { gpu: 0 })
+            .count(),
+        2
+    );
 }

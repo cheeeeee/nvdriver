@@ -14,6 +14,7 @@
 //! the parameter block in and out.
 pub mod abi;
 pub mod alloc_registry;
+pub mod backing_set;
 pub mod brand_caps;
 pub mod build_versions;
 pub mod cache;
@@ -40,13 +41,17 @@ pub mod event;
 pub mod gpu;
 mod gv100_clock_steps;
 mod hdmi_frl;
+pub mod kepler470_abi;
+mod kepler470_tables;
 pub mod l2_layout;
 pub mod maxwell_therm;
 pub mod mem_mapper;
 pub mod memory;
 pub mod node;
 pub mod nvml_ctrl;
+pub mod page_set;
 pub mod pid_info;
+pub mod power_log;
 pub mod providers;
 pub mod r620_translate;
 pub mod rusd;

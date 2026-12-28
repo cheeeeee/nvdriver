@@ -370,7 +370,8 @@ pub const EXT_ROUTES: [Route; 28] = [
 
 /// The commands stock serves on `/dev/nvidia-uvm-tools` (`uvm_tools.c` `uvm_tools_unlocked_ioctl`:
 /// INIT_EVENT_TRACKER(_V2), SET_NOTIFICATION_THRESHOLD, EVENT_QUEUE_ENABLE/DISABLE_EVENTS,
-/// ENABLE/DISABLE_COUNTERS). nvidia_rs has no separate tools node and answers them on the UVM file.
+/// ENABLE/DISABLE_COUNTERS). nvidia_rs has no separate tools node and answers them on the UVM file
+/// (stock divergence SD-252).
 pub const TOOLS_NODE_COMMANDS: [u32; 7] = [0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x4c];
 
 pub fn route_of(command: u32) -> Option<&'static Route> {
@@ -462,19 +463,19 @@ pub mod errno {
 }
 
 pub fn get32(block: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(block[offset..offset + 4].try_into().unwrap())
+    crate::le::idx::u32(block, offset)
 }
 
 pub fn get64(block: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(block[offset..offset + 8].try_into().unwrap())
+    crate::le::idx::u64(block, offset)
 }
 
 pub fn put32(block: &mut [u8], offset: usize, value: u32) {
-    block[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(block, offset, value);
 }
 
 pub fn put64(block: &mut [u8], offset: usize, value: u64) {
-    block[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u64(block, offset, value);
 }
 
 pub fn uuid(block: &[u8], offset: usize) -> [u8; 16] {

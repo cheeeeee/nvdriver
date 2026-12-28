@@ -17,8 +17,10 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import zlib
 
 REPO = Path(__file__).resolve().parents[2]
+HANG_TIMEOUT = 60  # seconds; only ends a hung script: validate_all.sh runs these tests next to compilers
 BIND_HOST_PATHS = re.compile(r"/run/\.containerenv|/\.dockerenv|/(?:dev|sys|proc)/")
 
 
@@ -193,7 +195,9 @@ class TestDevLoopScripts(unittest.TestCase):
                         mutate_between_stage=False, vermagic_map=None,
                         elf_modules=None, hide_tools=(),
                         hold_lock=False, lock_symlink=None,
-                        lock_readonly_dir=False, check_lock_mode=False):
+                        lock_readonly_dir=False, check_lock_mode=False, other_gpu=None,
+                        selected_bound=False, late_gpu=None):
+        """late_gpu is (command, address): another GPU is bound to nvidia_rs when sudo runs the command."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
@@ -207,6 +211,10 @@ class TestDevLoopScripts(unittest.TestCase):
             tmp_dir.mkdir()
             bdf = "0000:01:00.0"
             (root / "sys/bus/pci/devices" / bdf).mkdir(parents=True)
+            if other_gpu:
+                (root / "sys/bus/pci/drivers/nvidia_rs" / other_gpu).mkdir(parents=True)
+            if selected_bound:
+                (root / "sys/bus/pci/drivers/nvidia_rs" / bdf).mkdir(parents=True)
             params = root / "sys/module/nvidia_rs/parameters"
             if not fresh:
                 params.mkdir(parents=True)
@@ -310,7 +318,10 @@ class TestDevLoopScripts(unittest.TestCase):
             script = tools / "dev_reload.sh"
             script.write_text(source)
             commands = {
-                "sudo": 'printf "sudo:%s\\n" "$*" >&2\ncase "$1" in\n'
+                "sudo": 'printf "sudo:%s\\n" "$*" >&2\n'
+                'case "$*" in "$TEST_LATE_AT"*) mkdir -p "$TEST_ROOT/sys/bus/pci/drivers/nvidia_rs/$TEST_LATE_GPU" ;; esac\n'
+                'case "$1" in\n'
+                'tee) read -r gpu; printf "tee:%s:%s\\n" "${2##*/}" "$gpu" >&2; rmdir "${2%/*}/$gpu" ;;\n'
                 'sh) shift; exec /bin/sh "$@" ;;\n'
                 'rmmod) [ -d "$TEST_ROOT/sys/module/$2" ] || exit 1\n'
                 '[ "$2" != nvidia_rs ] || [ "$TEST_CORE_RMMOD_FAIL" = 0 ] || exit 1\n'
@@ -428,7 +439,6 @@ class TestDevLoopScripts(unittest.TestCase):
                 test_path = f"{bin_dir}:{os.defpath}"
             env = dict(os.environ, PATH=test_path, TEST_ROOT=td,
                        TMPDIR=str(tmp_dir),
-                       NV_RS_DEV_RELOAD_LOCK=str(lock_path),
                        NV_RS_DEV_RELOAD_BDF=bdf, TEST_PERSISTED=str(int(persisted)),
                        TEST_BIND_STATUS=str(bind_status), TEST_HEALTH_STATUS=str(health_status),
                        TEST_START_STATUS=str(start_status), TEST_VERIFY_STATUS=str(verify_status),
@@ -445,11 +455,13 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_START_TIMEOUT=str(int(start_timeout)), TEST_SETTLE_STATUS=str(settle_status),
                        TEST_BRIDGE_FAIL=bridge_insmod_fail,
                        TEST_CORE_RMMOD_FAIL=str(int(core_rmmod_fail)),
-                       TEST_MUTATE_ON_RMMOD=mutate_on_rmmod or "")
+                       TEST_MUTATE_ON_RMMOD=mutate_on_rmmod or "",
+                       TEST_LATE_AT=late_gpu[0] if late_gpu else "never",
+                       TEST_LATE_GPU=late_gpu[1] if late_gpu else "")
             try:
                 proc = subprocess.run(
                     ["sh", str(script), "driver.ko", *extra_args],
-                    env=env, capture_output=True, text=True, timeout=5,
+                    env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
                 )
             finally:
                 if lock_readonly_dir:
@@ -890,6 +902,45 @@ class TestDevLoopScripts(unittest.TestCase):
                 self.assertIn("is a symlink", proc.stderr)
                 self.assertEqual(calls, "")
 
+    def test_dev_reload_looks_for_other_gpus_under_the_lock(self):
+        # Whoever has the lock can still leave another GPU bound, so before the lock the answer says nothing.
+        for options, said in (({"hold_lock": True}, "another dev_reload.sh is already running"),
+                              ({}, "nvidia_rs is also bound to 0000:02:00.0"),
+                              ({"lock_readonly_dir": True}, "nvidia_rs is also bound to 0000:02:00.0")):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload(other_gpu="0000:02:00.0", persisted=True, **options)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn(said, proc.stdout + proc.stderr)
+                for action in ("unbind", "sudo:rmmod", "sudo:insmod"):
+                    self.assertNotIn(action, proc.stdout + proc.stderr)
+                self.assertEqual(calls, "")
+
+    def test_dev_reload_unbinds_the_selected_gpu(self):
+        proc, _ = self.exercise_reload(selected_bound=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([line for line in proc.stderr.splitlines() if line.startswith("tee:")],
+                         ["tee:unbind:0000:01:00.0"])
+
+    def test_dev_reload_stops_at_a_gpu_that_was_bound_meanwhile(self):
+        # Bound by hand after the check under the lock: the reload must neither unbind it nor unload its driver.
+        for late_at, unbound, said in (("rmmod nvidia_rs_uvm_bridge", [], "not attempting unbind, rmmod or insmod"),
+                                       ("tee", ["tee:unbind:0000:01:00.0"], "not attempting rmmod or insmod")):
+            for other in ("0000:02:00.0", "0001:01:00.0"):
+                with self.subTest(late_at=late_at, other=other):
+                    proc, calls = self.exercise_reload(
+                        selected_bound=True, late_gpu=(late_at, other), persisted=True,
+                        bridges=("nvidia_rs_uvm_bridge",), loaded_srcversion="OLD", rebuilt_srcversion="OLD")
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    self.assertIn(f"nvidia_rs is now also bound to {other}; {said}", proc.stderr)
+                    lines = proc.stderr.splitlines()
+                    self.assertEqual([line for line in lines if line.startswith("tee:")], unbound)
+                    self.assertNotIn("sudo:rmmod nvidia_rs", lines)
+                    self.assertFalse([line for line in lines if "insmod" in line and "driver.ko" in line])
+                    # What was taken away so far comes back.
+                    self.assertTrue([line for line in lines if line.startswith("insmod-payload:nvidia_rs_uvm_bridge")])
+                    self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
+                    self.assertIn("start nvidia-persistenced", calls)
+
     def test_display_load_failure_names_bridge_that_failed_to_load(self):
         proc, _ = self.exercise_reload(bridges=("nvidia_rs_uvm_bridge",), display_status=1,
                                        bridge_insmod_fail="nvidia_rs_uvm_bridge")
@@ -1140,7 +1191,7 @@ class TestDevLoopScripts(unittest.TestCase):
                                NV_RS_CAPTURE_BDF="0000:01:00.0",
                                TRIGGER_STATUS=str(trigger_rc))
                     proc = subprocess.run(["sh", str(script), "restore"], env=env,
-                                          capture_output=True, text=True, timeout=5)
+                                          capture_output=True, text=True, timeout=HANG_TIMEOUT)
                     self.assertEqual(proc.returncode, reload_rc or trigger_rc, proc.stderr)
                     self.assertIn("prepare-memory", proc.stdout)
                     if state is None:
@@ -1282,7 +1333,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
             env.update(extra_env or {})
             proc = subprocess.run(
                 [bash, str(script), *args],
-                env=env, capture_output=True, text=True, timeout=5,
+                env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
             )
             return proc, log.read_text() if log.exists() else ""
 
@@ -1390,7 +1441,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
             env.update(PATH=str(root / "bin"), NODE_COMMAND_LOG=str(log))
             proc = subprocess.run(
                 [bash, str(script), "--bind"],
-                env=env, capture_output=True, text=True, timeout=5,
+                env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             lines = log.read_text().splitlines()
@@ -1479,7 +1530,7 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                        TEST_MOUNTS=" ".join(mounted), TEST_MOUNT_ERROR=str(mount_error),
                        TEST_UNMOUNT_ERROR=str(int(unmount_error)), TEST_VANISH=str(int(vanish_after_ctl)))
             proc = subprocess.run(["bash", str(script), *args], env=env,
-                                  capture_output=True, text=True, timeout=5)
+                                  capture_output=True, text=True, timeout=HANG_TIMEOUT)
             log = root / "calls"
             return proc, log.read_text().splitlines() if log.exists() else []
 
@@ -1615,6 +1666,93 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                 self.assertEqual(len(created), count, calls)
                 self.assertTrue(all("/dev/nvidia-caps/nvidia-cap" in line for line in created), calls)
 
+    def test_selective_unbind_scopes_caps_cleanup(self):
+        cases = (
+            # (name, args, mounted, char_nodes, live_symlinks, broken_symlinks, mountpoint_err, expect_caps_removed)
+            ("full_unbind_removes_caps", ["--unbind"], ("nvidiactl", "nvidia-uvm"), (), (), (), 0, True),
+            ("empty_only_preserves_caps", ["--unbind", "--only"], ("nvidiactl", "nvidia-uvm"), (), (), (), 0, False),
+            ("gpu_only_preserves_caps", ["--unbind", "--only", "nvidia12"], ("nvidia12", "nvidiactl"), (), (), (), 0, False),
+            ("modeset_only_preserves_caps", ["--unbind", "--only", "nvidia-modeset"], ("nvidia-modeset", "nvidia-uvm"), (), (), (), 0, False),
+            ("ctl_unbind_keeps_caps_when_uvm_mounted", ["--unbind", "--only", "nvidiactl"], ("nvidiactl", "nvidia-uvm"), (), (), (), 0, False),
+            ("uvm_unbind_keeps_caps_when_ctl_mounted", ["--unbind", "--only", "nvidia-uvm"], ("nvidiactl", "nvidia-uvm"), (), (), (), 0, False),
+            ("ctl_unbind_keeps_caps_when_uvm_char_node", ["--unbind", "--only", "nvidiactl"], ("nvidiactl",), ("nvidia-uvm",), (), (), 0, False),
+            ("ctl_unbind_keeps_caps_when_ctl_is_char_node", ["--unbind", "--only", "nvidiactl"], (), ("nvidiactl",), (), (), 0, False),
+            ("uvm_unbind_keeps_caps_when_ctl_live_symlink", ["--unbind", "--only", "nvidia-uvm"], ("nvidia-uvm",), (), ("nvidiactl",), (), 0, False),
+            ("uvm_unbind_removes_caps_when_ctl_broken_symlink", ["--unbind", "--only", "nvidia-uvm"], ("nvidia-uvm",), (), (), ("nvidiactl",), 0, True),
+            ("ctl_unbind_keeps_caps_when_ctl_is_live_symlink", ["--unbind", "--only", "nvidiactl"], (), (), ("nvidiactl",), (), 0, False),
+            ("ctl_unbind_removes_caps_when_ctl_broken_symlink", ["--unbind", "--only", "nvidiactl"], (), (), (), ("nvidiactl",), 0, True),
+            ("ctl_unbind_keeps_caps_on_mountpoint_error", ["--unbind", "--only", "nvidiactl"], (), (), (), ("nvidiactl",), 1, False),
+            ("ctl_unbind_removes_caps_when_uvm_absent", ["--unbind", "--only", "nvidiactl"], ("nvidiactl",), (), (), (), 0, True),
+            ("both_unbind_removes_caps", ["--unbind", "--only", "nvidiactl", "nvidia-uvm"], ("nvidiactl", "nvidia-uvm"), (), (), (), 0, True),
+        )
+        for name, args, mounted, char_nodes, live_symlinks, broken_symlinks, mp_err, expect_removed in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                for subdir in ("dev/nvidia-caps", "sys", "proc", "bin"):
+                    (root / subdir).mkdir(parents=True)
+                for minor in (1, 2, 4323):
+                    (root / "dev/nvidia-caps" / f"nvidia-cap{minor}").write_text("cap")
+                # Empty regular files model bind-mount stubs (removed by unbind_one);
+                # non-empty regular files model live char device nodes (kept by unbind_one).
+                for alias in mounted:
+                    # Use a directory for unselected mounted siblings so source's -f
+                    # (char-node stand-in) stays false and only mountpoint rc=0 preserves caps.
+                    if args[1:2] == ["--only"] and alias not in args[2:]:
+                        (root / "dev" / alias).mkdir()
+                    else:
+                        (root / "dev" / alias).write_text("")
+                for alias in char_nodes:
+                    (root / "dev" / alias).write_text("char-node")
+                for alias in live_symlinks:
+                    target = root / "dev" / f"nvidia-rs-live-{alias}"
+                    target.write_text("char-node")
+                    (root / "dev" / alias).symlink_to(target.name)
+                for alias in broken_symlinks:
+                    (root / "dev" / alias).symlink_to("missing-target")
+                script = root / "bind.sh"
+                script.write_text(sandboxed_bind_script(root).replace(" -c ", " -f "))
+                mount_state = root / "mounted"
+                mount_state.write_text("\n".join(mounted) + ("\n" if mounted else ""))
+                (root / "bin/mountpoint").write_text(
+                    "#!/bin/sh\n"
+                    'for path do :; done\n'
+                    'if [ "$TEST_MP_ERR" -ne 0 ] && { [ "${path##*/}" = nvidiactl ] || [ "${path##*/}" = nvidia-uvm ]; }; then\n'
+                    '  [ "$1" = "--nofollow" ] && exit "$TEST_MP_ERR"\n'
+                    'fi\n'
+                    'grep -qx "${path##*/}" "$TEST_MOUNT_STATE" && exit 0\n'
+                    'exit 32\n'
+                )
+                (root / "bin/mountpoint").chmod(0o755)
+                (root / "bin/umount").write_text(
+                    "#!/bin/sh\n"
+                    'for path do :; done\n'
+                    'grep -vx "${path##*/}" "$TEST_MOUNT_STATE" > "$TEST_MOUNT_STATE.new" || true\n'
+                    'mv "$TEST_MOUNT_STATE.new" "$TEST_MOUNT_STATE"\n'
+                )
+                (root / "bin/umount").chmod(0o755)
+                env = dict(os.environ, PATH=f"{root}/bin:{os.defpath}",
+                           TEST_MOUNT_STATE=str(mount_state), TEST_MP_ERR=str(mp_err))
+                proc = subprocess.run(["bash", str(script), *args], env=env,
+                                      capture_output=True, text=True, timeout=HANG_TIMEOUT)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                expected_remaining = (
+                    set() if args == ["--unbind"]
+                    else {m for m in mounted if m not in args[2:]}
+                )
+                actual_remaining = set(mount_state.read_text().splitlines())
+                self.assertEqual(actual_remaining, expected_remaining, name)
+                for alias in live_symlinks:
+                    link = root / "dev" / alias
+                    self.assertTrue(link.is_symlink(), f"{name}: expected symlink {alias} preserved")
+                    self.assertEqual(link.resolve(), (root / "dev" / f"nvidia-rs-live-{alias}").resolve(), name)
+                caps_dir = root / "dev/nvidia-caps"
+                if expect_removed:
+                    self.assertFalse(caps_dir.exists(), f"{name}: expected /dev/nvidia-caps removed")
+                else:
+                    self.assertTrue(caps_dir.is_dir(), f"{name}: expected /dev/nvidia-caps preserved")
+                    for minor in (1, 2, 4323):
+                        self.assertTrue((caps_dir / f"nvidia-cap{minor}").exists(), name)
+
     def test_empty_selection_leaves_standard_aliases_untouched(self):
         for mode in ("--bind", "--unbind"):
             proc, calls = self.exercise([mode, "--only"])
@@ -1740,8 +1878,12 @@ class TestExtractGv100Firmware(unittest.TestCase):
             pointers[address + 8] = address + 0x18000
             return address
 
-        # Bundle entries: the boot loader and PMU pairs as the tool names them, one record elsewhere.
+        # Two GM20x bundles share a descriptor; the second retains its own record.
         entries = {0x11432e0: ((0x12, 0x114fb00), (0x23, 0x114fb18)),
+                   0x11432b8: ((0x23, 0x1157000), (0x18, 0x1157030)),
+                   0x1143200: ((0x23, 0x1157000), (0x18, 0x1157018)),
+                   0x1143290: ((0x23, 0x1157048), (0x18, 0x1157060)),
+                   0x1143150: ((0x23, 0x1157078), (0x18, 0x1157090)),
                    0x1143740: ((0x12, 0x114f6b0), (0x23, 0x114f6c8))}
         bundles = {*mod.BUNDLES, *mod.LATER_BUNDLES, *mod.MINION_BUNDLES,
                    *(bundle for family in mod.LEGACY_FAMILY_BUNDLES.values() for bundle in family)}
@@ -1776,6 +1918,9 @@ class TestExtractGv100Firmware(unittest.TestCase):
                                       return_value=({0: (base, bytes(data))}, pointers)), \
                     mock.patch("builtins.print"):
                 self.assertEqual(mod.main(arguments), 0)
+                for family in ("gm20x", "gp100", "gp10x"):
+                    with self.subTest(family=family):
+                        mod.verify_pack(root / f"{family}.fw", family)
                 gp100 = table(root / "gp100.fw")
                 gp104 = table(root / "gp104-runtime.fw")
                 gp10x = table(root / "gp10x.fw")
@@ -1851,6 +1996,331 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(proc.returncode, 0)
+
+    def test_verify_pack_checks_family_requirements_and_digests_without_rm_object(self):
+        spec = importlib.util.spec_from_file_location(
+            "extract_gv100_firmware", REPO / "tools/extract_gv100_firmware.py"
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        def make_recs(bundles, directs, required_tags=()):
+            recs = []
+            next_desc = 0x1000
+            tags_by_bundle = {}
+            for b, t in required_tags:
+                tags_by_bundle.setdefault(b, []).append(t)
+            for b in bundles:
+                for tag in tags_by_bundle.get(b, (1,)):
+                    recs.append({
+                        "descriptor": next_desc,
+                        "bundle": b,
+                        "tag": tag,
+                        "decoded_size": 4,
+                        "stored_bytes": 4,
+                        "flags": 0,
+                        "stored": b"abcd",
+                    })
+                    next_desc += 1
+            for d in directs:
+                recs.append({
+                    "descriptor": d,
+                    "bundle": 0,
+                    "tag": 0,
+                    "decoded_size": 4,
+                    "stored_bytes": 4,
+                    "flags": 0,
+                    "stored": b"efgh",
+                })
+            return recs
+
+        script = str(REPO / "tools/extract_gv100_firmware.py")
+
+        def run_verify(target_pack, family, *extra):
+            return subprocess.run(
+                [sys.executable, script, "--verify-pack", str(target_pack), "--family", family, *extra],
+                capture_output=True,
+                text=True,
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            pack = Path(td) / "gp104-runtime.fw"
+            bundles, directs, req_tags = mod._expected_family_spec("gp104-runtime")
+            valid_recs = make_recs(bundles, directs, req_tags)
+            valid_blob = mod.pack_container(valid_recs)
+            pack.write_bytes(valid_blob)
+            proc = run_verify(pack, "gp104-runtime")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("does not authenticate", proc.stderr)
+
+            # The stored checksum is not a trusted signature: a forged checksum must never pass silently.
+            tampered = bytearray(valid_blob)
+            size, offset = struct.unpack_from("<I4xI", tampered, 48 + 16)
+            tampered[offset] ^= 1
+            tampered[80:112] = hashlib.sha256(tampered[offset:offset + size]).digest()
+            pack.write_bytes(tampered)
+            proc = run_verify(pack, "gp104-runtime")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("does not authenticate", proc.stderr)
+
+            def raw_deflate(data: bytes, level: int = zlib.Z_DEFAULT_COMPRESSION) -> bytes:
+                comp = zlib.compressobj(level=level, wbits=-15)
+                return comp.compress(data) + comp.flush()
+
+            # Compressed record (flags & 1 != 0, including stock metadata bits like 0xb)
+            # must inflate to exactly decoded_size bytes; trailing bytes are ignored.
+            deflated_16 = raw_deflate(b"0123456789abcdef")
+            deflated_130k = raw_deflate(b"\x00" * 131072)
+            deflated_192k_stored = raw_deflate(bytes(range(256)) * 768, level=0)
+            for label, payload, decoded_sz in (
+                ("small_with_trailing", deflated_16 + b"\x00\x00", 16),
+                ("multi_chunk_exact", deflated_130k + b"\x00", 131072),
+                ("multi_input_chunk_level0", deflated_192k_stored + b"\x00", 196608),
+            ):
+                with self.subTest(valid_compressed=label):
+                    comp_recs = [dict(r) for r in valid_recs]
+                    comp_recs[0].update(flags=0xb, decoded_size=decoded_sz, stored=payload,
+                                        stored_bytes=len(payload))
+                    pack.write_bytes(mod.pack_container(comp_recs))
+                    proc = run_verify(pack, "gp104-runtime")
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            for case, payload, decoded_sz, err_pat in (
+                ("invalid_block_type", b"\xff\xff\xff\xff", 16, "invalid compressed payload"),
+                ("unterminated_dummy", b"abcd", 16, "compressed size mismatch"),
+                ("truncated_stream", deflated_16[:-2], 16, "compressed size mismatch|invalid compressed payload"),
+                ("decoded_too_short", raw_deflate(b"short12bytes"), 16, "compressed size mismatch"),
+                ("decoded_too_long", raw_deflate(b"0123456789abcdefXXXX"), 16, "compressed size mismatch"),
+                ("multi_chunk_too_long", deflated_130k, 131071, "compressed size mismatch"),
+                ("multi_chunk_exact_boundary_overrun", deflated_130k, 65536, "compressed size mismatch"),
+                ("multi_input_chunk_level0_overrun", deflated_192k_stored, 196607, "compressed size mismatch"),
+            ):
+                with self.subTest(compressed_case=case):
+                    bad_comp = dict(valid_recs[0], flags=1, decoded_size=decoded_sz,
+                                    stored=payload, stored_bytes=len(payload))
+                    pack.write_bytes(mod.pack_container([bad_comp, *valid_recs[1:]]))
+                    with self.assertRaisesRegex(SystemExit, err_pat):
+                        mod.verify_pack(pack, "gp104-runtime")
+
+            for flags, decoded, stored in ((0, 0, b""), (1, 0, b"abcd"), (1, 4, b"")):
+                with self.subTest(flags=flags, decoded=decoded, stored=stored):
+                    empty = dict(valid_recs[0], flags=flags, decoded_size=decoded,
+                                 stored=stored, stored_bytes=len(stored))
+                    pack.write_bytes(mod.pack_container([empty, *valid_recs[1:]]))
+                    with self.assertRaisesRegex(SystemExit, "empty record"):
+                        mod.verify_pack(pack, "gp104-runtime")
+
+            # Stored-only record (flags & 1 == 0) with decoded_size != stored_bytes is rejected.
+            bad_size_recs = [dict(r) for r in valid_recs]
+            bad_size_recs[0]["decoded_size"] = 8
+            pack.write_bytes(mod.pack_container(bad_size_recs))
+            proc = run_verify(pack, "gp104-runtime")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("stored-only size mismatch", proc.stderr)
+
+            # Missing a required runtime tag (ACR load/unload or SEC2 loader) fails.
+            for missing_bundle, missing_tag in (
+                (0x1143150, 0x3a), (0x11401d8, 0x12), (0x11413c0, 0x23), (0x11410e8, 0x3b),
+            ):
+                missing_tag_recs = [
+                    r for r in valid_recs
+                    if not (r["bundle"] == missing_bundle and r["tag"] == missing_tag)
+                ]
+                pack.write_bytes(mod.pack_container(missing_tag_recs))
+                proc = run_verify(pack, "gp104-runtime")
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(hex(missing_tag), proc.stderr)
+
+            # Record count above runtime MAX_RECORDS (4096) is rejected.
+            too_many_recs = [dict(r) for r in valid_recs]
+            extra_desc = 0x20000
+            while len(too_many_recs) <= mod.MAX_RECORDS:
+                too_many_recs.append({
+                    "descriptor": extra_desc,
+                    "bundle": 0,
+                    "tag": 0,
+                    "decoded_size": 0,
+                    "stored_bytes": 0,
+                    "flags": 0,
+                    "stored": b"",
+                })
+                extra_desc += 1
+            pack.write_bytes(mod.pack_container(too_many_recs))
+            proc = run_verify(pack, "gp104-runtime")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("invalid record count", proc.stderr)
+
+            # gv100 family passes with required bundles, direct descriptors, and ACR/LS/MINION/NVDEC tags.
+            gv_pack = Path(td) / "gv100.fw"
+            nvdec = (0x1146eb0, 0x1146be8)
+            fallback = (0x23, 0x18)
+            gv_bundles, gv_directs, _ = mod._expected_family_spec("gv100")
+            gv_tags = {
+                0x11430c8: (0x26, 0x1a, 0x24, 0x19, 0x3b, 0x3a, 0x39, 0x3d),
+                0x11401d8: (0x12, 0x23),
+                0x1141350: (0x26, 0x1a, 0x24, 0x19),
+                0x1141058: (0x3b, 0x3a, 0x39, 0x3d),
+                0x1143718: (0x12, 0x23),
+                0x1140490: (0x23, 0x12, 0x27),
+                0x1143968: (0x23, 0x18),
+                **dict.fromkeys(nvdec, (0x31, 0x32, 0x0d, 0x0e)),
+            }
+
+            def gv_records(images):
+                return make_recs(
+                    gv_bundles,
+                    gv_directs,
+                    ((b, t) for b, tags in gv_tags.items() for t in tags + images.get(b, ())),
+                )
+
+            gv_recs = gv_records(dict.fromkeys(nvdec, fallback))
+            gv_pack.write_bytes(mod.pack_container(gv_recs))
+            proc = run_verify(gv_pack, "gv100")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            def assert_missing_tag(bundle, tag):
+                with self.assertRaises(SystemExit) as error:
+                    mod.main(["--verify-pack", str(gv_pack), "--family", "gv100"])
+                self.assertIn(str((hex(bundle), hex(tag))), str(error.exception))
+
+            # Keep each bundle present while removing one runtime prerequisite.
+            for bundle, tags in gv_tags.items():
+                for tag in tags:
+                    with self.subTest(bundle=hex(bundle), tag=hex(tag)):
+                        gv_pack.write_bytes(mod.pack_container([
+                            r for r in gv_recs if (r["bundle"], r["tag"]) != (bundle, tag)
+                        ]))
+                        assert_missing_tag(bundle, tag)
+
+            # Missing bundle-carried GV100 direct descriptors (PMU/SEC2 LS, MINION) fail by ID.
+            for missing_desc in (0x114f6e0, 0x1153b38, 0x114f3e0, 0x114f3f8):
+                with self.subTest(gv100_missing_desc=hex(missing_desc)):
+                    gv_pack.write_bytes(mod.pack_container([
+                        r for r in gv_recs if r["descriptor"] != missing_desc
+                    ]))
+                    with self.assertRaisesRegex(SystemExit, hex(missing_desc)):
+                        mod.verify_pack(gv_pack, "gv100")
+
+            # Vary just one bundle; the other cannot supply its image or layout.
+            for bundle in nvdec:
+                images = dict.fromkeys(nvdec, fallback)
+                for tags, missing in (
+                    ((0x24, 0x19, 0x26, 0x1a), None),
+                    ((0x24, 0x19) + fallback, None), ((0x26, 0x1a) + fallback, None),
+                    ((), 0x23), ((0x23,), 0x18), ((0x18,), 0x23),
+                    ((0x24, 0x19), 0x23), ((0x26, 0x1a), 0x23),
+                    ((0x24,) + fallback, 0x19), ((0x26,) + fallback, 0x1a),
+                ):
+                    with self.subTest(bundle=hex(bundle), images=tags):
+                        images[bundle] = tags
+                        gv_pack.write_bytes(mod.pack_container(gv_records(images)))
+                        if missing is None:
+                            mod.verify_pack(gv_pack, "gv100")
+                        else:
+                            assert_missing_tag(bundle, missing)
+
+            # --family all is refused by --verify-pack.
+            proc = run_verify(pack, "all")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("single family", proc.stderr)
+
+            # --verify-pack and --check are mutually exclusive.
+            proc = run_verify(pack, "gp104-runtime", "--check")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("not allowed with argument", proc.stderr)
+
+            # Legacy ACR image (0x23) and layout (0x18) tags are required while keeping the bundle present;
+            # shared GP100 descriptors emitted under bundle 0x1143740 still satisfy descriptor checks.
+            for fam, acr_bundle in (("gm20x", 0x11432b8), ("gp100", 0x1143290), ("gp10x", 0x1143150)):
+                fam_bundles, fam_directs, fam_tags = mod._expected_family_spec(fam)
+                fam_pack = Path(td) / f"{fam}-acr.fw"
+                fam_recs = make_recs(fam_bundles, fam_directs, fam_tags)
+                if fam == "gp100":
+                    for r in fam_recs:
+                        if r["descriptor"] in (0x114f6b0, 0x114f6c8):
+                            r["bundle"] = 0x1143740
+                fam_pack.write_bytes(mod.pack_container(fam_recs))
+                mod.verify_pack(fam_pack, fam)
+                for missing_tag in (0x23, 0x18):
+                    with self.subTest(family=fam, acr_bundle=hex(acr_bundle), missing_tag=hex(missing_tag)):
+                        fam_pack.write_bytes(mod.pack_container([
+                            r for r in fam_recs if (r["bundle"], r["tag"]) != (acr_bundle, missing_tag)
+                        ]))
+                        with self.assertRaises(SystemExit) as error:
+                            mod.verify_pack(fam_pack, fam)
+                        self.assertIn(str((hex(acr_bundle), hex(missing_tag))), str(error.exception))
+
+            # Missing PMU HS boot loader header/code descriptor fails even when bundle 0x11432e0 is present.
+            for fam in ("gp10x", "gp104-runtime"):
+                fam_bundles, fam_directs, fam_tags = mod._expected_family_spec(fam)
+                fam_pack = Path(td) / f"{fam}.fw"
+                fam_recs = make_recs(fam_bundles, fam_directs, fam_tags)
+                fam_pack.write_bytes(mod.pack_container(fam_recs))
+                mod.verify_pack(fam_pack, fam)
+                for missing_desc in (0x114fb00, 0x114fb18):
+                    with self.subTest(family=fam, missing_desc=hex(missing_desc)):
+                        fam_pack.write_bytes(mod.pack_container([
+                            r for r in fam_recs if r["descriptor"] != missing_desc
+                        ]))
+                        with self.assertRaisesRegex(SystemExit, hex(missing_desc)):
+                            mod.verify_pack(fam_pack, fam)
+
+            # Missing required direct descriptor fails and names the missing ID.
+            stale_blob = mod.pack_container(make_recs(bundles, (), req_tags))
+            pack.write_bytes(stale_blob)
+            proc = run_verify(pack, "gp104-runtime")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("0x114b120", proc.stderr)
+
+            # Duplicate descriptor ID is rejected.
+            dup_recs = [dict(r) for r in valid_recs]
+            dup_recs.append(dict(dup_recs[-1]))
+            pack.write_bytes(mod.pack_container(dup_recs))
+            proc = run_verify(pack, "gp104-runtime")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("duplicate descriptor", proc.stderr)
+
+            # Corrupted payload byte fails SHA-256 verification.
+            corrupt = bytearray(valid_blob)
+            corrupt[-1] ^= 0xff
+            pack.write_bytes(bytes(corrupt))
+            proc = run_verify(pack, "gp104-runtime")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("digest mismatch", proc.stderr)
+
+            # Overlapping or repeated payload ranges are rejected (prevents hash amplification).
+            first_off, = struct.unpack_from("<I", valid_blob, 48 + 24)
+            second_off, = struct.unpack_from("<I", valid_blob, 48 + 64 + 24)
+            for label, patch in (
+                ("identical_range", lambda b: struct.pack_into("<I", b, 48 + 64 + 24, first_off)),
+                ("partial_overlap", lambda b: struct.pack_into("<I", b, 48 + 16, second_off - first_off + 2)),
+            ):
+                with self.subTest(overlap=label):
+                    bad = bytearray(valid_blob)
+                    patch(bad)
+                    if label == "partial_overlap":
+                        struct.pack_into("<I", bad, 48 + 12, second_off - first_off + 2)
+                    pack.write_bytes(bytes(bad))
+                    with self.assertRaisesRegex(SystemExit, "overlapping payload ranges"):
+                        mod.verify_pack(pack, "gp104-runtime")
+
+            # Header and record-table structural validation edge cases.
+            for label, patch, expected_msg in (
+                ("bad_magic", lambda b: b.__setitem__(slice(0, 8), b"BADMAGIC"), "bad magic"),
+                ("bad_version", lambda b: struct.pack_into("<I", b, 8, 2), "version or source digest"),
+                ("bad_source_digest", lambda b: b.__setitem__(16, b[16] ^ 0xff), "version or source digest"),
+                ("zero_count", lambda b: struct.pack_into("<I", b, 12, 0), "invalid record count"),
+                ("nonzero_reserved", lambda b: struct.pack_into("<I", b, 48 + 28, 1), "invalid record header"),
+                ("misaligned_offset", lambda b: struct.pack_into("<I", b, 48 + 24, first_off + 4), "invalid record header"),
+                ("offset_in_table", lambda b: struct.pack_into("<I", b, 48 + 24, 48), "invalid record header"),
+                ("payload_overflow", lambda b: struct.pack_into("<I", b, 48 + 16, len(b)), "payload overflow"),
+            ):
+                with self.subTest(header_case=label):
+                    bad = bytearray(valid_blob)
+                    patch(bad)
+                    pack.write_bytes(bytes(bad))
+                    with self.assertRaisesRegex(SystemExit, expected_msg):
+                        mod.verify_pack(pack, "gp104-runtime")
 
 
 # TestDevLoopScripts mostly waits on the one-second polls of the scripts it runs, and each test has its own temporary tree, so its tests run in a thread pool.

@@ -7,6 +7,7 @@
 #include <linux/lockdep.h>
 #include <linux/mutex.h>
 #include <linux/percpu-refcount.h>
+#include <linux/printk.h>
 #include <linux/rcupdate.h>
 #include <linux/sched/signal.h>
 #include <linux/wait.h>
@@ -126,6 +127,8 @@ int nv_rs_gate_close(const void *closer, unsigned int timeout_ms)
                                 time_before(now, deadline) ? deadline - now : 0)) {
             nv_rs_gate_reopen();
             nv_rs_gate_timeout_count++;
+            pr_warn_ratelimited("nvidia_rs: entry gate close timed out after %u ms (timeouts=%u)\n",
+                                timeout_ms, nv_rs_gate_timeout_count);
             result = -EBUSY;
         }
         rwsem_release(&nv_rs_gate_map, _RET_IP_);
@@ -137,6 +140,11 @@ int nv_rs_gate_close(const void *closer, unsigned int timeout_ms)
 out:
     mutex_unlock(&nv_rs_gate_lock);
     return result;
+}
+
+bool nv_rs_gate_closing(void)
+{
+    return smp_load_acquire(&nv_rs_gate_closed);
 }
 
 unsigned int nv_rs_gate_timeouts(void)

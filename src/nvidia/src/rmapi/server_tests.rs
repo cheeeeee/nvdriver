@@ -29,7 +29,7 @@ impl Objects for AnyClass {
     fn destruct(&mut self, object: &ObjectRef) {
         self.destroyed.push(object.handle);
     }
-    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+    fn control(&mut self, _: &Caller, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
         status::NOT_SUPPORTED
     }
 }
@@ -251,7 +251,7 @@ impl<F: Fn(u32, u32) -> bool> Objects for Edges<F> {
     fn destruct(&mut self, object: &ObjectRef) {
         self.destroyed.push(object.handle);
     }
-    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+    fn control(&mut self, _: &Caller, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
         status::NOT_SUPPORTED
     }
     fn depends_on(&self, candidate: &ObjectRef, object: &ObjectRef) -> bool {
@@ -711,7 +711,13 @@ impl Objects for Dependant {
         status::OK
     }
     fn destruct(&mut self, _: &ObjectRef) {}
-    fn control(&mut self, object: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+    fn control(
+        &mut self,
+        _: &Caller,
+        object: &ObjectRef,
+        _: &ControlMethod,
+        _: &mut [u8],
+    ) -> NvStatus {
         self.controlled.push(object.handle);
         status::OK
     }
@@ -1428,7 +1434,7 @@ impl Objects for Reached {
         status::OK
     }
     fn destruct(&mut self, _: &ObjectRef) {}
-    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+    fn control(&mut self, _: &Caller, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
         self.0 += 1;
         status::OK
     }
@@ -1480,22 +1486,37 @@ fn subdevice_control<O: Objects>(
     cmd: u32,
     size: usize,
 ) -> NvStatus {
+    subdevice_control_bytes(server, objects, who, root, (cmd, size, true), 0).0
+}
+
+/// One control of `who` on subdevice 0x101 with `size` bytes filled with `fill`, at a non-NULL pointer when `pointer`:
+/// the status and the bytes left behind.
+fn subdevice_control_bytes<O: Objects>(
+    server: &mut Server<4, 64>,
+    objects: &mut O,
+    who: &Caller,
+    root: u32,
+    (cmd, size, pointer): (u32, usize, bool),
+    fill: u8,
+) -> (NvStatus, Vec<u8>) {
     let control = Control {
         client: root,
         object: 0x101,
         cmd,
         flags: 0,
         params_size: size as u32,
-        pointer_nonnull: true,
+        pointer_nonnull: pointer,
     };
-    server.control(
+    let mut params = std::vec![fill; size];
+    let st = server.control(
         who,
         &control,
-        &mut std::vec![0u8; size],
+        &mut params,
         &EMPTY,
         objects,
         &mut UserWrites::default(),
-    )
+    );
+    (st, params)
 }
 
 // The native control path applies the RMCTRL flags (`rmControlValidateClientPrivilegeAccess`):
@@ -1525,6 +1546,152 @@ fn native_control_returns_not_supported_for_an_internal_method() {
         subdevice_control(&mut server, &mut objects, &CALLER, root, 0x2080_0a02, 16),
         status::NOT_SUPPORTED
     );
+}
+
+// NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_STATIC_INFO (0x20800a01, 36 B in 580.178.04),
+// NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_IP_VERSION (0x20800a4b, 4 B) and
+// NV2080_CTRL_CMD_INTERNAL_DISPLAY_ACPI_SUBSYSTEM_ACTIVATED (0x20800af0, no parameters) are ROUTE_TO_PHYSICAL |
+// INTERNAL (0xc0, `g_subdevice_nvoc.c`). Stock answers a caller outside RM in `_rmapiRmControl` (size: 0x1f) and then
+// in `serverControl_ValidateCookie` (`_nv056312rm` +0x65: INTERNAL without `bInternal`: 0x56), on every chip, before
+// the physical handler runs and before anything is copied in or out.
+#[test]
+fn display_internal_controls_are_refused_to_callers_outside_rm_as_stock() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let root = subdevice_tree(&mut server, &mut objects, &CALLER);
+    let admin = Caller {
+        admin: true,
+        ..CALLER
+    };
+    for (cmd, size) in [(0x2080_0a01, 36), (0x2080_0a4b, 4), (0x2080_0af0, 0)] {
+        assert_eq!(control_info(cmd).unwrap().flags, 0xc0, "{cmd:#x}");
+        assert_eq!(
+            control_info(cmd).unwrap().param_size,
+            size as u32,
+            "{cmd:#x}"
+        );
+        for who in [&CALLER, &admin] {
+            let (st, bytes) = subdevice_control_bytes(
+                &mut server,
+                &mut objects,
+                who,
+                root,
+                (cmd, size, size != 0),
+                0xa5,
+            );
+            assert_eq!(st, status::NOT_SUPPORTED, "{cmd:#x}");
+            assert!(
+                bytes.iter().all(|&b| b == 0xa5),
+                "{cmd:#x}: nothing written"
+            );
+            // A size that is not the exported one, or a pointer without a size: INVALID_ARGUMENT first.
+            let (st, bytes) = subdevice_control_bytes(
+                &mut server,
+                &mut objects,
+                who,
+                root,
+                (cmd, size + 4, true),
+                0xa5,
+            );
+            assert_eq!(st, status::INVALID_ARGUMENT, "{cmd:#x} + 4");
+            assert!(
+                bytes.iter().all(|&b| b == 0xa5),
+                "{cmd:#x} + 4: nothing written"
+            );
+        }
+        if size == 0 {
+            let (st, _) = subdevice_control_bytes(
+                &mut server,
+                &mut objects,
+                &CALLER,
+                root,
+                (cmd, 0, true),
+                0xa5,
+            );
+            assert_eq!(
+                st,
+                status::INVALID_ARGUMENT,
+                "{cmd:#x}: pointer without a size"
+            );
+        }
+    }
+    assert_eq!(objects.0, 0, "no refused control reaches the object layer");
+}
+
+// nvdriver's in-kernel callers pass the INTERNAL check (`ControlMethod::caller_check`); stock refuses them too
+// (`Nv04ControlKernel` uses RMAPI_EXTERNAL, `bInternal` false): stock divergence SD-245.
+#[test]
+fn display_internal_controls_reach_the_object_layer_for_kernel_callers() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let kernel = Caller {
+        owner: KERNEL_MODESET_OWNER,
+        ..CALLER
+    };
+    let root = subdevice_tree(&mut server, &mut objects, &kernel);
+    for (cmd, size) in [(0x2080_0a01, 36), (0x2080_0a4b, 4), (0x2080_0af0, 0)] {
+        let (st, _) = subdevice_control_bytes(
+            &mut server,
+            &mut objects,
+            &kernel,
+            root,
+            (cmd, size, size != 0),
+            0xa5,
+        );
+        assert_eq!(st, status::OK, "{cmd:#x}");
+    }
+    assert_eq!(objects.0, 3);
+}
+
+// NV2080_CTRL_CMD_INTERNAL_PERF_PFM_REQ_HNDLR_DEPENDENCY_CHECK (0x20800a45, no parameters) is ROUTE_TO_PHYSICAL |
+// INTERNAL (0xc0) too: NOT_SUPPORTED to every caller outside RM, INVALID_ARGUMENT for parameters, as stock. An
+// in-kernel caller passes (stock divergence SD-246).
+#[test]
+fn pfm_dependency_check_is_refused_to_callers_outside_rm_as_stock() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let root = subdevice_tree(&mut server, &mut objects, &CALLER);
+    let cmd = 0x2080_0a45;
+    assert_eq!(control_info(cmd).unwrap().flags, 0xc0);
+    assert_eq!(control_info(cmd).unwrap().param_size, 0);
+    let admin = Caller {
+        admin: true,
+        ..CALLER
+    };
+    for who in [&CALLER, &admin] {
+        let (st, _) =
+            subdevice_control_bytes(&mut server, &mut objects, who, root, (cmd, 0, false), 0xa5);
+        assert_eq!(st, status::NOT_SUPPORTED);
+        for (size, pointer) in [(0, true), (4, true)] {
+            let (st, bytes) = subdevice_control_bytes(
+                &mut server,
+                &mut objects,
+                who,
+                root,
+                (cmd, size, pointer),
+                0xa5,
+            );
+            assert_eq!(st, status::INVALID_ARGUMENT, "{size}");
+            assert!(bytes.iter().all(|&b| b == 0xa5), "{size}: nothing written");
+        }
+    }
+    assert_eq!(objects.0, 0, "no refused control reaches the object layer");
+    let kernel = Caller {
+        owner: KERNEL_MODESET_OWNER,
+        ..CALLER
+    };
+    let mut server = Server::<4, 64>::new();
+    let root = subdevice_tree(&mut server, &mut objects, &kernel);
+    let (st, _) = subdevice_control_bytes(
+        &mut server,
+        &mut objects,
+        &kernel,
+        root,
+        (cmd, 0, false),
+        0xa5,
+    );
+    assert_eq!(st, status::OK);
+    assert_eq!(objects.0, 1);
 }
 
 #[test]
@@ -2442,7 +2609,7 @@ impl Objects for WithChildren {
         status::OK
     }
     fn destruct(&mut self, _: &ObjectRef) {}
-    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+    fn control(&mut self, _: &Caller, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
         status::NOT_SUPPORTED
     }
 }
@@ -2862,7 +3029,13 @@ fn constructor_internal_children_enforce_max_resource_depth() {
         fn destruct(&mut self, object: &ObjectRef) {
             self.destroyed.push(object.handle);
         }
-        fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        fn control(
+            &mut self,
+            _: &Caller,
+            _: &ObjectRef,
+            _: &ControlMethod,
+            _: &mut [u8],
+        ) -> NvStatus {
             status::OK
         }
     }
@@ -2997,6 +3170,25 @@ fn constructor_internal_children_enforce_max_resource_depth() {
     assert!(pos(mid) < pos(depth6));
     assert!(pos(depth7) < pos(depth6));
     assert!(pos(depth6) < pos(client));
+}
+
+#[test]
+fn only_memory_from_after_the_context_creation_is_the_programs() {
+    let mut server: Server<4, 16> = Server::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let (ready, other) = (
+        client(&mut server, &mut objects),
+        client(&mut server, &mut objects),
+    );
+    assert!(!server.is_program_memory(ready, 0x5c00_008f), "still busy");
+    server.context_ready(ready, 0x5c00_008d);
+    assert!(!server.is_program_memory(ready, 0x5c00_000b));
+    assert!(!server.is_program_memory(ready, 0x5c00_008d));
+    assert!(server.is_program_memory(ready, 0x5c00_008f));
+    assert!(!server.is_program_memory(other, 0x5c00_008f));
+    assert!(!server.is_program_memory(0x1234, 0x5c00_008f), "no client");
 }
 
 /// The CLIENT targets of `NV_ESC_RM_SHARE` stop at 16 per resource: a 17th compose grant to a new client is
@@ -3238,11 +3430,12 @@ impl Objects for WithEuid {
     }
     fn control(
         &mut self,
+        caller: &Caller,
         object: &ObjectRef,
         method: &ControlMethod,
         params: &mut [u8],
     ) -> NvStatus {
-        self.0.control(object, method, params)
+        self.0.control(caller, object, method, params)
     }
     fn caller_euid(&self) -> u32 {
         self.1
@@ -3472,6 +3665,115 @@ fn share_resource_validates_policy_args_before_object_lookup() {
         server.share_resource(&owner, root, 0x101, b, 3, 0, ACCESS_DUP_OBJECT),
         status::OK
     );
+}
+
+/// Refused to every caller outside RM: INTERNAL, or none of PRIVILEGED, NON_PRIVILEGED and INTERNAL (kernel-only).
+fn refused_outside_rm(flags: u32) -> bool {
+    flags & 0x80 != 0 || flags & 0x8c == 0
+}
+
+/// `r620_refused_resized_control` is complete and exact against the closed tables: every control refused to callers
+/// outside RM in the 580.178.04 table and in an R620 profile's table, whose size differs between them, is listed with
+/// that profile's size, and every listed control is such a control in every R620 profile.
+#[test]
+fn r620_refused_resized_controls_match_the_profiles() {
+    use crate::profile::PROFILES;
+    use crate::rmapi::abi::{self, Abi};
+    let r580 = abi::tables(Abi::R580).methods;
+    let r620: Vec<_> = PROFILES.iter().filter(|p| p.major() >= 620).collect();
+    assert!(r620.len() >= 2, "the R620 profiles are compiled in");
+    // 4,104 bytes in 580.178.04 and 620.73.04, 4,112 in 620.85.02: a major names no one size (left out)
+    const EXCLUDED: u32 = 0x2080_0ac6;
+    let mut listed = 0;
+    for old in r580 {
+        let entry = r620_refused_resized_control(old.id);
+        if entry.is_some() {
+            listed += 1;
+            assert!(refused_outside_rm(old.flags), "{:#x} 580 flags", old.id);
+        }
+        for prof in &r620 {
+            let new = prof.tables.methods.iter().find(|m| m.id == old.id);
+            let changed = new.is_some_and(|new| {
+                refused_outside_rm(old.flags)
+                    && refused_outside_rm(new.flags)
+                    && new.param_size != old.param_size
+            });
+            if let Some(size) = entry {
+                let new = new.unwrap_or_else(|| panic!("{:#x} not in {}", old.id, prof.version));
+                assert!(
+                    refused_outside_rm(new.flags),
+                    "{:#x} {}",
+                    old.id,
+                    prof.version
+                );
+                assert_eq!(new.param_size, size, "{:#x} {}", old.id, prof.version);
+                assert_ne!(old.param_size, size, "{:#x}", old.id);
+            } else if changed && old.id != EXCLUDED {
+                panic!(
+                    "{:#x} changed size in {} and is not listed",
+                    old.id, prof.version
+                );
+            }
+        }
+    }
+    assert_eq!(listed, 31);
+    assert_eq!(r620_refused_resized_control(EXCLUDED), None);
+}
+
+/// `NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_STATIC_INFO` (0x2080_0a01, INTERNAL) is 36 bytes in 580.178.04 and 32 in
+/// 620 (`bFbRemapperEnabled` removed). Under the 580.178.04 interface the server takes both sizes from a user caller,
+/// which is refused either way (the control node holds the size to the caller's release); a kernel caller, whose
+/// block reaches the 580 handler, has the 580 size alone. Under the 620.85.02 profile only 32 is the size.
+#[test]
+fn internal_display_static_info_size_follows_the_interface() {
+    use crate::profile::{self, v620_85_02};
+    use crate::rmapi::abi::{self, Abi};
+    const CMD: u32 = 0x2080_0a01;
+    let kernel = Caller {
+        owner: KERNEL_MODESET_OWNER,
+        ..CALLER
+    };
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let user_root = subdevice_tree(&mut server, &mut objects, &CALLER);
+    let mut kernel_server = Server::<4, 64>::new();
+    let kernel_root = subdevice_tree(&mut kernel_server, &mut objects, &kernel);
+    objects.0 = 0;
+
+    abi::set_thread_override(Some(Abi::R580));
+    let r580 = [32, 36, 40].map(|size| {
+        (
+            subdevice_control(&mut server, &mut objects, &CALLER, user_root, CMD, size),
+            subdevice_control(
+                &mut kernel_server,
+                &mut objects,
+                &kernel,
+                kernel_root,
+                CMD,
+                size,
+            ),
+        )
+    });
+    let r580_reached = objects.0;
+    profile::set_thread_override(Some(Some(&v620_85_02::PROFILE)));
+    abi::set_thread_override(Some(Abi::Gmc));
+    let gmc = [32, 36]
+        .map(|size| subdevice_control(&mut server, &mut objects, &CALLER, user_root, CMD, size));
+    abi::set_thread_override(None);
+    profile::set_thread_override(None);
+
+    assert_eq!(
+        r580,
+        [
+            (status::NOT_SUPPORTED, status::INVALID_ARGUMENT),
+            (status::NOT_SUPPORTED, status::OK),
+            (status::INVALID_ARGUMENT, status::INVALID_ARGUMENT),
+        ]
+    );
+    // only the 36-byte kernel call reached the object layer
+    assert_eq!(r580_reached, 1);
+    assert_eq!(gmc, [status::NOT_SUPPORTED, status::INVALID_ARGUMENT]);
+    assert_eq!(objects.0, 1);
 }
 
 fn client_control(
@@ -3921,7 +4223,13 @@ fn suspension_blocks_unmirrored_handles_and_subtree_free_clears_descendants() {
             status::OK
         }
         fn destruct(&mut self, _: &ObjectRef) {}
-        fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        fn control(
+            &mut self,
+            _: &Caller,
+            _: &ObjectRef,
+            _: &ControlMethod,
+            _: &mut [u8],
+        ) -> NvStatus {
             status::NOT_SUPPORTED
         }
         fn class_parent(&self, client: u32, handle: u32) -> Option<u32> {
@@ -4259,7 +4567,13 @@ fn destroy_listed_precomputes_confirmed_subtree_and_preserves_outside_class_link
             self.parents
                 .retain(|&(c, h, _)| !(c == object.client && h == object.handle));
         }
-        fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        fn control(
+            &mut self,
+            _: &Caller,
+            _: &ObjectRef,
+            _: &ControlMethod,
+            _: &mut [u8],
+        ) -> NvStatus {
             status::NOT_SUPPORTED
         }
         fn class_parent(&self, client: u32, handle: u32) -> Option<u32> {
@@ -5152,7 +5466,13 @@ fn suspend_preserves_pending_reset_and_explicit_policy_and_resolver_fails_closed
             self.parents
                 .retain(|&(c, h, _)| !(c == object.client && h == object.handle));
         }
-        fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        fn control(
+            &mut self,
+            _: &Caller,
+            _: &ObjectRef,
+            _: &ControlMethod,
+            _: &mut [u8],
+        ) -> NvStatus {
             status::NOT_SUPPORTED
         }
         fn class_parent(&self, client: u32, handle: u32) -> Option<u32> {
@@ -5290,7 +5610,13 @@ fn high_priority_free_roots_follow_confirmed_subtree_and_parent() {
             self.parents
                 .retain(|&(c, h, _)| !(c == object.client && h == object.handle));
         }
-        fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        fn control(
+            &mut self,
+            _: &Caller,
+            _: &ObjectRef,
+            _: &ControlMethod,
+            _: &mut [u8],
+        ) -> NvStatus {
             status::NOT_SUPPORTED
         }
         fn class_parent(&self, client: u32, handle: u32) -> Option<u32> {

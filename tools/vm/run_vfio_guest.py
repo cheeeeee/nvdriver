@@ -46,7 +46,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, BinaryIO, Dict, Iterable, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -94,6 +94,10 @@ def resolve_host_kmod(kbase: Path, rel: str) -> Path | None:
 
 # The guest command used when --cmd is not given: the default parity suite, which loads UVM.
 DEFAULT_GUEST_CMD = '/repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"'
+DEFAULT_GUEST_ARTIFACTS = (
+    "target/hardware-hello/cuda-parity-suite",
+    "target/hardware-hello/native_hello.sm70.cubin",
+)
 
 
 def guest_cmd_runs_nothing(cmd: str) -> bool:
@@ -338,6 +342,20 @@ def check_clean_unload(out: str, driver: str) -> bool:
 # writes) inherits them, so the lock lasts as long as a step stuck in the kernel does.
 HOST_STEP_FDS: List[int] = []
 HOST_STEP_KILL_WAIT_S = 5.0
+HOST_STEP_STDERR_MAX = 500
+
+
+class HostStepError(subprocess.CalledProcessError):
+    """CalledProcessError whose string form keeps a bounded stderr excerpt so reports do not lose it."""
+
+    def __str__(self) -> str:
+        base = super().__str__()
+        err = _as_text(self.stderr).strip()
+        if not err:
+            return base
+        if len(err) > HOST_STEP_STDERR_MAX:
+            err = err[:HOST_STEP_STDERR_MAX] + "..."
+        return f"{base} (stderr: {err})"
 
 
 def sh(cmd: str, check: bool = True, timeout: int = 60, binary: bool = False) -> subprocess.CompletedProcess:
@@ -358,9 +376,13 @@ def sh(cmd: str, check: bool = True, timeout: int = 60, binary: bool = False) ->
         except subprocess.TimeoutExpired:
             raise HostStepStuck(proc.pid, cmd, group_members(proc.pid)) from exc
         raise
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
     res = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
-    if check:
-        res.check_returncode()
+    if check and res.returncode:
+        raise HostStepError(res.returncode, res.args, output=res.stdout, stderr=res.stderr)
     return res
 
 
@@ -476,8 +498,19 @@ def validate_iommu_group(bdf: str, members: Sequence[str], *, sys_root: Path = P
     return ordered
 
 
-def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, str, str]]:
-    """Returns `[(pid, comm, target_path), ...]` for processes holding `/dev/nvidia*` open.
+def char_device(path: str | Path) -> Optional[int]:
+    """Device number of the character device at `path`, None when it is something else."""
+    info = os.stat(path)
+    return info.st_rdev if stat.S_ISCHR(info.st_mode) else None
+
+
+def find_nvidia_dev_holders(
+    proc_root: Path = Path("/proc"), node: Optional[str] = None
+) -> List[Tuple[int, str, str]]:
+    """Returns `[(pid, comm, target_path), ...]` for processes holding `/dev/nvidia*` open,
+    or only those holding the device of `node` open, for one GPU's own `/dev/nvidia<minor>`.
+    `node` is compared by device number: a node that was removed and made again leaves the name
+    `/dev/nvidia0 (deleted)` in the file table of a process that still has the first one open.
 
     Scans both `/proc/<pid>/fd` and live worker threads under `/proc/<pid>/task/<tid>/fd`
     so an exited thread-group leader (e.g. `pthread_exit()`) or unshared worker FD table
@@ -491,6 +524,14 @@ def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, 
         raise RuntimeError(
             f"Cannot scan {proc_root} for active /dev/nvidia* holders (not a directory)"
         )
+    device: Optional[int] = None
+    if node is not None:
+        try:
+            device = char_device(node)
+        except OSError as exc:
+            raise RuntimeError(f"Cannot look at {node} ({exc})") from exc
+        if device is None:
+            raise RuntimeError(f"{node} is not a character device")
     for entry in proc_root.iterdir():
         if not entry.name.isdigit():
             continue
@@ -532,7 +573,20 @@ def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, 
                         f"Incomplete /dev/nvidia* holder scan: cannot readlink {fd} ({exc}). "
                         "Re-run with sufficient privileges (e.g. sudo) or pass --force-unbind at your own risk."
                     ) from exc
-                if target.startswith("/dev/nvidia"):
+                if device is None:
+                    held = target.startswith("/dev/nvidia")
+                elif "/dev/" not in target:
+                    held = False  # not looked at: a file of a dead network or FUSE mount can hang or refuse
+                else:
+                    try:
+                        held = char_device(fd) == device
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+                    except OSError as exc:
+                        raise RuntimeError(
+                            f"Incomplete /dev/nvidia* holder scan: cannot look at {fd} ({exc})"
+                        ) from exc
+                if held:
                     if not comm:
                         try:
                             comm = (entry / "comm").read_text(errors="replace").strip()  # any byte may be in a name
@@ -813,17 +867,21 @@ def validate_vfio_targets(
     return plans
 
 
+class HostOopsTaintError(RuntimeError):
+    """Raised when the host kernel reports the oops taint bit (128) or its taint file cannot be read."""
+
+
 def check_oops_taint(taint_file: Path, before: str, record: Optional[List[Dict[str, Any]]] = None) -> None:
     """Refuse further GPU work once the host kernel has oopsed (taint bit 128) or the taint cannot be read.
     `record` (the bindings already attempted) is named in the message; the report keeps it as well."""
     try:
         taint = int(taint_file.read_text().strip())
     except (OSError, ValueError) as exc:
-        raise RuntimeError(f"cannot read the host taint before {before}: {exc}; nothing further was touched") from exc
+        raise HostOopsTaintError(f"cannot read the host taint before {before}: {exc}; nothing further was touched") from exc
     if taint & 128:
         done = [f"{r['bdf']} ({r['before']} -> {r['after']})" for r in (record or [])]
-        raise RuntimeError(f"host kernel has oops taint bit set ({taint}) before {before}; nothing further was touched; "
-                           f"devices already switched: {', '.join(done) or 'none'}")
+        raise HostOopsTaintError(f"host kernel has oops taint bit set ({taint}) before {before}; nothing further was touched; "
+                                 f"devices already switched: {', '.join(done) or 'none'}")
 
 
 def ensure_all_vfio_bound(
@@ -1143,7 +1201,8 @@ class SignalFlag:
 
     `check()` is the one place the flag is read; callers invoke it at fixed points (between host
     phases, right before Popen, once per poll-loop pass, right before the final publish). The stop
-    path never calls it, so a signal can never abort a reap."""
+    path never calls it, so a signal can never abort a reap. A SIGHUP that was already ignored (nohup)
+    stays ignored, here and in QEMU."""
     SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
     def __init__(self) -> None:
@@ -1156,6 +1215,8 @@ class SignalFlag:
 
     def install(self) -> "SignalFlag":
         for sig in self.SIGNALS:
+            if sig == signal.SIGHUP and signal.getsignal(sig) == signal.SIG_IGN:
+                continue
             self._old[sig] = signal.signal(sig, self._on)
         return self
 
@@ -1296,6 +1357,16 @@ def _stat_kind(p: Any) -> Optional[int]:
         raise ValueError(f"{p}: cannot look up ({exc.strerror})") from exc
 
 
+def _is_link(p: Any) -> bool:
+    """os.path.islink answers False for a path it cannot read; here that is a ValueError, as in `_stat_kind`."""
+    try:
+        return stat.S_ISLNK(os.lstat(p).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise ValueError(f"{p}: cannot look up ({exc.strerror})") from exc
+
+
 def _hash_files(root: Path, names: Sequence[str], _seen: Optional[set] = None) -> str:
     """One digest over `names` (relative to root, sorted): name, kind, exec bit and content. A symlink is hashed
     by its target text AND by what it resolves to (a file's bytes, a directory's whole tree), so retargeting it
@@ -1308,7 +1379,7 @@ def _hash_files(root: Path, names: Sequence[str], _seen: Optional[set] = None) -
         d.update(os.fsencode(name) + b"\0")
         if not _lexists(p):  # a tracked file deleted from the checkout is a defined state, not an unknown
             d.update(b"absent")
-        elif p.is_symlink():
+        elif _is_link(p):
             d.update(b"L" + os.fsencode(os.readlink(p)))
             real = os.path.realpath(p)
             mode = _stat_kind(real)
@@ -1343,7 +1414,7 @@ def _walk_names(top: Path) -> List[str]:
         raise ValueError(f"{exc.filename}: cannot list directory ({exc.strerror})")
     for dp, dns, fs in os.walk(top, onerror=fail):
         out += [os.path.relpath(os.path.join(dp, n), top) for n in fs]
-        out += [os.path.relpath(os.path.join(dp, n), top) for n in dns if os.path.islink(os.path.join(dp, n))]
+        out += [os.path.relpath(os.path.join(dp, n), top) for n in dns if _is_link(os.path.join(dp, n))]
     return out
 
 # `git rev-parse --local-env-vars`: an inherited GIT_DIR (e.g. from a git hook) would make git read another repository.
@@ -1552,7 +1623,14 @@ def publish_json(path: Path, obj: Dict[str, Any]) -> None:
             os.fsync(fh.fileno())
         os.rename(tmp, path.name, src_dir_fd=dfd, dst_dir_fd=dfd)
         tmp = ""
-        os.fsync(dfd)
+        try:
+            os.fsync(dfd)
+        except OSError as exc:
+            detail = exc.strerror or str(exc)
+            raise OSError(
+                exc.errno,
+                f"{path} was already renamed into place (published on disk), but directory fsync failed: {detail}",
+            ) from exc
     finally:
         if tmp:
             try:
@@ -1612,11 +1690,14 @@ def make_out_dir(arg: Optional[str], tag: str, shared: Sequence[str] = (), acpit
             os.close(pfd)
     else:
         base = Path("/var/tmp") if Path("/var/tmp").is_dir() else Path(tempfile.gettempdir())
-        if "," in os.path.realpath(base):
+        base_real = Path(os.path.realpath(base))
+        if "," in str(base_real):
             raise ValueError(f"run directory parent {base} contains a comma; QEMU options cannot carry it, pass --out-dir")
-        if acpitable and ":" in os.path.realpath(base):
+        if acpitable and ":" in str(base_real):
             raise ValueError(f"run directory parent {base} contains a colon; QEMU's -acpitable would split it, pass --out-dir")
-        hit = overlap(Path(os.path.realpath(base)) / "run")
+        # A freshly created mkdtemp child under base_real can only lie inside an export if base_real itself
+        # is equal to or inside that export; sibling directories under base_real (e.g. /var/tmp/run) do not overlap.
+        hit = next((x for x in exports if base_real == x or x in base_real.parents), None)
         if hit is not None:
             raise ValueError(f"run directory parent {base} is inside or around {hit}, which the guest can read; "
                              "pass --out-dir outside every shared directory")
@@ -1682,8 +1763,18 @@ def run_lifecycle(
         out["passed"] = False
     if unconfirmed:
         out["teardown_unconfirmed"] = True  # no PID is known; a reader must not treat the empty live_children as confirmed
+    if isinstance(exc_to_raise, HostOopsTaintError):
+        out["host_oops_or_unknown_taint"] = True
+        out["host_oops_error"] = str(exc_to_raise)
     if signum is not None and state == "interrupted":
-        out["error"] = f"signal {signum}" + (f"; {note}" if note else "")
+        parts = [f"signal {signum}"]
+        if note:
+            parts.append(note)
+        if error:
+            parts.append(error)
+        elif out.get("host_oops_error"):
+            parts.append(str(out["host_oops_error"]))
+        out["error"] = "; ".join(parts)
     elif error:
         out["error"] = error
     elif state == "errored":
@@ -1760,6 +1851,9 @@ def validate_inputs(args: Any, sys_root: Path = Path("/sys")) -> Optional[str]:
     for bdf in args.bdf or []:
         if not (sys_root / "bus/pci/devices" / bdf).is_dir():
             checks.append(f"--bdf {bdf}: no such PCI device")
+    if getattr(args, "cmd", None) == DEFAULT_GUEST_CMD:
+        for rel in DEFAULT_GUEST_ARTIFACTS:
+            checks.append(readable("default workload artifact", str(ROOT / rel), ("file",)))
     return next((c for c in checks if c), None)
 
 
@@ -2448,26 +2542,118 @@ def companion_bdfs_for(bdf: str, sys_root: Path = Path("/sys")) -> List[str]:
     return [m for m in bindable_members(bdf, members) if m != bdf]
 
 
+# Keep teardown evidence even when a later kernel dump pushes it out of the
+# guest's 120-line tail. A successful rmmod cannot clear a DMA quarantine.
+RUST_UNLOAD_ERRORS = (
+    "unload: falcon reset failed",
+    "unload: GSP mailbox0",
+    "unload: BAR0 reads all-ones",
+    "GSP-RM not confirmed stopped",
+    "GSP-RM slot quarantined",
+    "quarantined DMA context",
+    "booter-unload: failed",
+    "booter-unload: transport failed",
+    "booter-unload: WPR2 still up",
+)
+
+
 def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     """Checks whether the guest driver unloaded cleanly across GV100, Maxwell/Pascal, and GSP-RM."""
     if any(tok in serial_log for tok in ("BUG:", "Oops:", "Kernel panic")):
         return False
     if driver != "rust":
         return True
-    for bad in (
-        "unload: falcon reset failed",
-        "unload: GSP mailbox0",
-        "unload: BAR0 reads all-ones",
-        "GSP-RM not confirmed stopped",
-    ):
-        if bad in serial_log:
-            return False
+    if any(bad in serial_log for bad in RUST_UNLOAD_ERRORS):
+        return False
     if "NV_RS_VFIO_RMMOD_OK" not in serial_log:
         return False
     # Only enforce GV100 GR teardown sentinel `4752001a 00000000` when GV100 GR bring-up ran.
     if "bringup note 475200" in serial_log:
         return "4752001a 00000000" in serial_log
     return True
+
+
+def _vmlinuz_release_from_header(hdr: bytes) -> Optional[str]:
+    """Extract the kernel release token from an x86 bzImage setup header (`HdrS` + `kernel_version`)."""
+    if len(hdr) < 0x210 or hdr[0x202:0x206] != b"HdrS":
+        return None
+    ver_ptr = int.from_bytes(hdr[0x20E:0x210], "little")
+    if ver_ptr == 0:
+        return None
+    off = 0x200 + ver_ptr
+    if off >= len(hdr):
+        return None
+    end = hdr.find(b"\x00", off)
+    if end == -1:
+        return None
+    text = hdr[off:end].decode("ascii", errors="ignore").strip()
+    return text.split()[0] if text else None
+
+
+def _host_guest_kernel(kver: str, *, boot_dir: Path, usr_modules: Path, lib_modules: Path) -> Optional[Path]:
+    """The distribution's kernel image for `kver` under `/boot` or a modules tree, or None."""
+    for candidate in (
+        boot_dir / f"vmlinuz-{kver}",
+        usr_modules / kver / "vmlinuz",
+        lib_modules / kver / "vmlinuz",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _open_staged_kernel(path: Path, kver: str) -> Optional[Tuple[BinaryIO, bytes]]:
+    """Open `path` if it is a regular bzImage of release `kver`: (file, the bytes already read), else None."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)  # a FIFO must not block before it is rejected
+    except OSError:
+        return None
+    try:
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            src = os.fdopen(fd, "rb")
+            fd = -1
+            hdr = src.read(65536)
+            if _vmlinuz_release_from_header(hdr) == kver:
+                return src, hdr
+            src.close()
+    except OSError:
+        pass
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return None
+
+
+def stage_guest_kernel(
+    kver: str,
+    dst: Path,
+    *,
+    staged: Optional[Path] = None,
+    boot_dir: Path = Path("/boot"),
+    usr_modules: Path = Path("/usr/lib/modules"),
+    lib_modules: Path = Path("/lib/modules"),
+) -> Path:
+    """Copy the host kernel image for `kver` into `dst` and return the source path.
+
+    The guest owns the physical GPU, so the distribution's own image wins: `/boot/vmlinuz-<kver>`, then
+    `/usr/lib/modules/<kver>/vmlinuz` and `/lib/modules/<kver>/vmlinuz`. The git-ignored
+    `target/vm/vmlinuz` is used only when none of those exists and its bzImage release is `kver`; it is
+    checked and copied through one open file, so replacing it in between changes nothing.
+    """
+    host = _host_guest_kernel(kver, boot_dir=boot_dir, usr_modules=usr_modules, lib_modules=lib_modules)
+    if host is None:
+        staged_path = staged if staged is not None else ROOT / "target/vm/vmlinuz"
+        found = _open_staged_kernel(staged_path, kver)
+        if found is not None:
+            src, hdr = found
+            print(f"no host kernel image for {kver}; using {staged_path}", flush=True)
+            with src, open(dst, "wb") as out:
+                out.write(hdr)
+                shutil.copyfileobj(src, out)
+            return staged_path
+        host = boot_dir / f"vmlinuz-{kver}"  # the copy reports the expected path
+    shutil.copyfile(host, dst)
+    return host
 
 
 def build_initramfs(
@@ -2529,7 +2715,7 @@ def build_initramfs(
             if kind not in ("builtin", "missing") and src is not None:
                 stage_host_kmod(kind, src, fs / "kmods" / f"{mod_name}.ko")
 
-    shutil.copyfile(f"/boot/vmlinuz-{kver}", vmlinuz_path)
+    stage_guest_kernel(kver, vmlinuz_path)
 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
     stock = stage_stock_modules(stock_kmods_dir, kver, fs / "kmods/stock", require_uvm) if driver == "stock" else None
@@ -2675,7 +2861,7 @@ mark "NV_RS_VFIO_RUN_START"
 RC=$?
 mark "NV_RS_VFIO_RUN_END rc=$RC"
 {unload_block}
-dmesg | grep -E 'unload: (falcon reset failed|GSP mailbox0|BAR0 reads all-ones)|GSP-RM not confirmed stopped|4752001a|BUG:|Oops:|Kernel panic' || true
+dmesg | grep -F {" ".join("-e " + shlex.quote(token) for token in RUST_UNLOAD_ERRORS)} -e 4752001a -e BUG: -e Oops: -e 'Kernel panic' || true
 dmesg | grep -E 'nvidia_rs|ga10x|NVRM|4752001a|BUG|Oops' | tail -n 120
 sync
 if dmesg | grep -q 'Waking up from system sleep state S3'; then
@@ -2947,8 +3133,10 @@ def run_qemu_streaming(
                 written = log_f.write(view)
                 if not written:
                     raise OSError("short write (0 bytes) persisting QEMU serial log")
+                chunk = bytes(view[:written])
+                chunks.append(chunk)  # only bytes that reached the log
                 if digest is not None:
-                    digest.update(view[:written])  # only bytes that reached the log
+                    digest.update(chunk)  # only bytes that reached the log
                 view = view[written:]
             os.fsync(log_f.fileno())
 
@@ -2966,7 +3154,6 @@ def run_qemu_streaming(
                 data = os.read(fd, 4096)
                 if not data:
                     return False
-                chunks.append(data)
                 _write_all(data)
                 wait_s = 0.0
 
@@ -2991,12 +3178,15 @@ def run_qemu_streaming(
                 late += data[:max(0, STOP_LOG_BUFFER_MAX - len(late))]
                 wait_s = 0.0
 
+        pending_late = bytearray()
+        pending_drain = [False]
+
         def _stop(p: subprocess.Popen, drain_output: bool) -> None:
             """TERM, bounded wait, KILL, bounded wait. Never reads the signal flag. Tried once only. Output printed
-            while stopping is held in a bounded buffer and written to the log only once QEMU is reaped (or KILLed
-            and waited for): the TERM and KILL deadlines never wait for log storage."""
-            late = bytearray()
+            while stopping is held in a bounded buffer and written to the log only once QEMU is reaped: the TERM
+            and KILL deadlines never wait for log storage, and a surviving QEMU is reported without blocking on it."""
             stop_tried[0] = True
+            pending_drain[0] = drain_output
             if p.stdout is None:
                 raise RuntimeError("QEMU was started without a serial pipe")
             if p.poll() is None:
@@ -3008,11 +3198,14 @@ def run_qemu_streaming(
                 while p.poll() is None and time.monotonic() < term_deadline:
                     if drain_output:
                         try:
-                            if not _read_late(p.stdout.fileno(), late, min(0.1, max(0.0, term_deadline - time.monotonic())),
+                            if not _read_late(p.stdout.fileno(), pending_late,
+                                              min(0.1, max(0.0, term_deadline - time.monotonic())),
                                               term_deadline):
                                 drain_output = False  # serial closed: keep the TERM grace, wait on the process
+                                pending_drain[0] = False
                         except OSError:
                             drain_output = False  # unreadable pipe: keep stopping, stop reading
+                            pending_drain[0] = False
                     else:
                         try:
                             p.wait(timeout=max(0.0, term_deadline - time.monotonic()))
@@ -3027,17 +3220,6 @@ def run_qemu_streaming(
                 try:
                     p.wait(timeout=QEMU_KILL_WAIT_S)
                 except subprocess.TimeoutExpired:
-                    pass
-            if drain_output:
-                try:
-                    _read_late(p.stdout.fileno(), late, 0.0, None)
-                except OSError:
-                    pass
-            if late:  # QEMU is reaped or abandoned: only now may the log write block
-                try:
-                    chunks.append(bytes(late))
-                    _write_all(bytes(late))
-                except OSError:
                     pass
 
         try:
@@ -3059,6 +3241,9 @@ def run_qemu_streaming(
                     flag.check()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    if proc.poll() is not None:  # it finished; only this check came after the deadline
+                        _drain_available(fd, 0.0)
+                        break
                     timed_out = True
                     _stop(proc, drain_output=True)
                     break
@@ -3067,7 +3252,6 @@ def run_qemu_streaming(
                     data = os.read(fd, 4096)
                     if not data:
                         break
-                    chunks.append(data)
                     _write_all(data)
                 elif proc.poll() is not None:
                     _drain_available(fd, 0.0)
@@ -3078,6 +3262,9 @@ def run_qemu_streaming(
                 while rc is None:
                     if flag is not None:
                         flag.check()
+                    rc = proc.poll()
+                    if rc is not None:
+                        break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         timed_out = True
@@ -3091,9 +3278,23 @@ def run_qemu_streaming(
             if proc is not None:
                 if proc.poll() is None and not stop_tried[0]:
                     _stop(proc, drain_output=False)
+                exited = proc.poll() is not None
+                if exited and (pending_drain[0] or pending_late):  # QEMU is reaped: only now may the log write block
+                    if pending_drain[0] and proc.stdout is not None:
+                        try:
+                            _read_late(proc.stdout.fileno(), pending_late, 0.0, None)
+                        except OSError:
+                            pass
+                    if pending_late:
+                        try:
+                            _write_all(bytes(pending_late))
+                        except OSError:
+                            pass
+                    pending_late.clear()
+                    pending_drain[0] = False
                 if proc.stdout is not None:
                     proc.stdout.close()
-                if proc.poll() is None:  # KILL did not take: report it, never claim QEMU is gone
+                if not exited:  # KILL did not take: report it, never claim QEMU is gone
                     raise QemuStillRunning(proc.pid)
     return b"".join(chunks).decode(errors="replace"), rc, timed_out
 
@@ -3483,6 +3684,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         help="Host PCI BDF to pass through (may be repeated; default: 0000:b3:00.0)",
     )
     ap.add_argument("--driver", choices=("rust", "stock"), default="rust", help="Driver to load inside the VM")
+    ap.add_argument("--require-stock-version", action="store_true",
+                    help="require a readable staged stock module version before any lock or unbind")
     ap.add_argument("--expect-stock-version", default=None, metavar="VER",
                     help="refuse (before the lock and any unbind) unless the stock nvidia.ko the guest loads has this version")
     ap.add_argument("--out-dir", default=None, metavar="DIR",
@@ -3681,6 +3884,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     if stock and not stock["uvm_loaded"]:
         print("NOTE: nvidia-uvm.ko is not in the chosen stock module directory; the guest runs WITHOUT UVM "
               "(recorded as stock.uvm_loaded=false in the report)", flush=True)
+    if args.require_stock_version and not stock_version:
+        ap.error("cannot determine stock nvidia.ko version (host phase: nothing was locked or unbound)")
     if args.expect_stock_version and stock_version != args.expect_stock_version:
         ap.error(f"stock nvidia.ko is {stock_version}, expected {args.expect_stock_version} (host phase: nothing was locked or unbound)")
     flag.check()
@@ -3707,9 +3912,11 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
 
     # The binding plans decide what is passed through, locked and bound: QEMU's companion functions come from
     # the same plans (never a second sysfs read), and ensure_all_vfio_bound re-checks them under the lock.
-    audio_bdfs: Dict[str, str] = {}
-    if args.pass_audio:  # a separately grouped .1 joins the plan (locked, bound, recorded); an in-group one is already in it
-        audio_bdfs = {b: a for b in bdfs if (a := find_audio_sibling_bdf(b, sys_root))}
+    audio_siblings: Dict[str, str] = {}
+    if args.pass_audio or args.with_companions:
+        audio_siblings = {b: a for b in bdfs if (a := find_audio_sibling_bdf(b, sys_root))}
+    # A separately grouped .1 joins the plan only when --pass-audio is given; an in-group one is already in it.
+    audio_bdfs: Dict[str, str] = audio_siblings if args.pass_audio else {}
     plans = validate_vfio_targets(bdfs, force_unbind=args.force_unbind, sys_root=sys_root, audio_bdfs=audio_bdfs or None)
     lock_set = sorted({d for plan in plans for d in plan} | set(bdfs))
     companions: Dict[str, List[str]] = {}
@@ -3721,6 +3928,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
                      "--with-companions; request one function per slot (host phase: nothing was locked or unbound)")
     elif audio_bdfs:  # --pass-audio alone attaches only the HDA function, not the other same-slot functions
         companions = {b: [a] for b, a in audio_bdfs.items()}
+    pass_audio_effective = any(audio_siblings.get(b) in cs for b, cs in companions.items())
     pidfile = run_dir / "qemu.pid"
     rom_copy: Optional[Path] = None
     rom_sha256: Optional[str] = None
@@ -3773,7 +3981,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "modparams": args.modparams,
             "acpi_pr3": bool(args.acpi_pr3),
             "with_companions": bool(args.with_companions),
-            "pass_audio": bool(args.pass_audio),
+            "pass_audio": pass_audio_effective,  # what QEMU was actually given
             "rombar_off": bool(args.rombar_off or acpi_rom_copy),  # what QEMU was actually given
             "romfile": bool(args.romfile),  # the path stays out of the compared configuration; the bytes are hashed
             "romfile_sha256": rom_sha256,  # hash of the private copy QEMU was given
@@ -3868,11 +4076,13 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         why_not = [n for n, ok in (("tree", tree_unchanged), ("ignored_inputs", ignored_unchanged),
                                    ("host_inputs", host_unchanged)) if not ok]
         inputs_ok = tree_unchanged and ignored_unchanged and host_unchanged  # tree_unchanged stays about the checkout
+        host_oops_error: Optional[str] = None
         try:  # a host oops while the guest ran (an unreadable taint counts) is no pass
             check_oops_taint(taint_file, "publishing the verdict", phase["bindings"])
             host_oops = False
-        except RuntimeError:
+        except RuntimeError as exc:
             host_oops = True
+            host_oops_error = str(exc)
         passed = booted and (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
             suites_passed(summaries)
         ) and inputs_ok and not host_oops
@@ -3895,6 +4105,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "host_inputs_after": host_after,
             "host_inputs_unchanged": host_unchanged,
             "host_oops_or_unknown_taint": host_oops,
+            "host_oops_error": host_oops_error,
             "inputs_changed_or_unknown": why_not,  # which identity made the run not pass, when it did not
         }
 

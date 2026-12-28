@@ -357,5 +357,8 @@ void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);
 u16 nv_rs_device_file_initial_mode(void);
+/* True while the core module still records that the last teardown of this GPU confirmed the
+ * firmware stopped and has not yet settled its parked buffers with that verdict. */
+bool nv_rs_modeset_dma_gpu_stop_confirmed(u32 gpu_id);
 
 #endif /* _NV_RS_KMS_ABI_H_ */

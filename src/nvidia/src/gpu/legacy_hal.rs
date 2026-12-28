@@ -45,7 +45,7 @@ impl LegacyHal {
             (0x40, base.get()),
             (0x48, SETUP_IDENTITY),
         ] {
-            object.image[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            crate::le::idx::put_u64(&mut object.image, offset, value);
         }
         Ok(object)
     }
@@ -938,6 +938,7 @@ pub mod mmu_v1 {
 /// - `_nv040684rm`: `gmmuDisableFaultIntr_GP10X` (`0x180 = 0x200`, queue 1 only)
 pub mod mmu_v2_pascal {
     use super::MmioOp;
+    use crate::mmu;
     use nv_rs_abi::NvStatus;
 
     pub const NV_PFB_PRI_MMU_CTRL: u32 = 0x0010_0c80;
@@ -1066,6 +1067,24 @@ pub mod mmu_v2_pascal {
             // GP100 PTE aperture 0 selects VRAM; its PDE aperture is 1.
             // See Nouveau's gp100_vmm_valid and gf100_vmm_aper.
             Some((4 * Self::PAGE + 8 * page, word & !(3 << 1)))
+        }
+
+        /// GP104 4 KiB VRAM PTE encoded via `mmu::encode_pte(Architecture::Pascal)`
+        /// (`ReadWriteAtomic`, i.e., `ATOMIC_DISABLE = 0`, cached VRAM aperture `0`).
+        pub fn gp104_pte(&self, index: u16) -> Option<(u64, u64)> {
+            if index >= self.pages {
+                return None;
+            }
+            let page = u64::from(index);
+            let pte = mmu::Pte {
+                address: self.data + page * Self::PAGE,
+                aperture: mmu::Aperture::Video,
+                protection: mmu::Protection::ReadWriteAtomic,
+                cached: true,
+                access_counters_disabled: false,
+            };
+            let word = mmu::encode_pte(mmu::Architecture::Pascal, pte, Self::PAGE).ok()?;
+            Some((4 * Self::PAGE + 8 * page, word))
         }
     }
 
@@ -1432,6 +1451,19 @@ pub mod mmu_v2_pascal {
                 expect: MMU_CTRL_PRI_FIFO_EMPTY,
             },
         ]
+    }
+
+    /// Exact `_nv040941rm` + `_nv040663rm` Pascal TLB invalidation MMIO trace.
+    /// Targeted requests write both PDB words before triggering `0x100cbc` and
+    /// polling `NV_PFB_PRI_MMU_CTRL` (`0x100c80`) bit 15 (`PRI_FIFO_EMPTY`).
+    /// When `all_pdb` is set, `_nv040663rm` skips the PDB writes and goes
+    /// straight to the trigger and poll.
+    pub fn encode_acknowledged_tlb_invalidate_mmio(
+        p: TlbInvalidateParams,
+    ) -> impl ExactSizeIterator<Item = MmioOp> {
+        encode_tlb_invalidate_mmio(p)
+            .into_iter()
+            .skip(2 * usize::from(p.all_pdb))
     }
 
     /// Exact `_nv040696rm` / `_nv040684rm`: Pascal enables/disables replayable fault
@@ -2129,7 +2161,9 @@ pub mod pre_gsp_boot {
         Ok(())
     }
 
-    fn start_falcon(
+    /// `nvkm_falcon_v1_start` (Nouveau's `nvkm/falcon/v1.c`, Linux v6.8, MIT): a Falcon that has
+    /// the alias register is started through it.
+    pub(in crate::gpu) fn start_falcon(
         io: &mut impl crate::gpu::registers::RegisterIo,
         base: u32,
     ) -> Result<(), Gm107FecsError> {
@@ -2164,7 +2198,7 @@ pub mod pre_gsp_boot {
     }
 
     /// Pushes a FECS method once mailbox 0 is confirmed clear for its answer.
-    fn push_fecs_method(
+    pub(in crate::gpu) fn push_fecs_method(
         io: &mut impl crate::gpu::registers::RegisterIo,
         method: u32,
         data: u32,
@@ -2174,6 +2208,20 @@ pub mod pre_gsp_boot {
             .map_err(Gm107FecsError::Register)?;
         io.write32(NV_PGRAPH_PRI_FECS_METHOD_PUSH, method)
             .map_err(Gm107FecsError::Register)
+    }
+
+    /// Starts GPCCS, then FECS, once both are loaded (`gf100_gr_init_ctxctl_ext` in Nouveau's
+    /// `nvkm/engine/gr/gf100.c`, Linux v6.8, MIT). FECS mailbox 0 turns odd when they are ready.
+    pub(in crate::gpu) fn start_loaded_gpccs_fecs(
+        io: &mut impl crate::gpu::registers::RegisterIo,
+    ) -> Result<(), Gm107FecsError> {
+        clear_fecs_mailbox(io)?;
+        io.write32(GPCCS_FALCON_BASE + FALCON_DMACTL, 0)
+            .map_err(Gm107FecsError::Register)?;
+        io.write32(FECS_FALCON_BASE + FALCON_DMACTL, 0)
+            .map_err(Gm107FecsError::Register)?;
+        start_falcon(io, GPCCS_FALCON_BASE)?;
+        start_falcon(io, FECS_FALCON_BASE)
     }
 
     fn query_fecs_mailbox(
@@ -2479,14 +2527,7 @@ pub mod pre_gsp_boot {
                 images.gpccs_imem,
             )?;
 
-            clear_fecs_mailbox(io)?;
-            io.write32(GPCCS_FALCON_BASE + FALCON_DMACTL, 0)
-                .map_err(Gm107FecsError::Register)?;
-            io.write32(FECS_FALCON_BASE + FALCON_DMACTL, 0)
-                .map_err(Gm107FecsError::Register)?;
-
-            start_falcon(io, GPCCS_FALCON_BASE)?;
-            start_falcon(io, FECS_FALCON_BASE)?;
+            start_loaded_gpccs_fecs(io)?;
 
             let mut waited = 0u32;
             loop {
@@ -2758,30 +2799,13 @@ pub mod fifo {
         copy
     }
 
-    /// Encode an 8-byte Maxwell/Pascal channel runlist entry (`NV_RAMRL_ENTRY` type=CHID).
+    /// Kepler's 8-byte channel runlist entry: the CHID alone (nouveau's `gk104_runl_insert_chan`).
     pub const fn encode_runlist_channel_v1(chid: u32) -> [u32; 2] {
         [chid & 0x0fff, 0]
     }
 
-    /// Encode an 8-byte Maxwell/Pascal TSG header runlist entry (`NV_RAMRL_ENTRY` type=TSG).
-    /// - word0: bit 0 = 1 (`TYPE_TSG`), bits `15:8` = timeslice (`scale << 4 | timeout`),
-    ///   bits `23:16` = `tsg_length`
-    /// - word1: bits `11:0` = `tsg_id`
-    pub const fn encode_runlist_tsg_v1(
-        tsg_id: u32,
-        tsg_length: u8,
-        timeslice_scale: u8,
-        timeslice_timeout: u8,
-    ) -> [u32; 2] {
-        let w0 = 1u32
-            | (((timeslice_timeout as u32) & 0xf) << 8)
-            | (((timeslice_scale as u32) & 0xf) << 12)
-            | ((tsg_length as u32) << 16);
-        let w1 = tsg_id & 0x0fff;
-        [w0, w1]
-    }
-
-    /// Pascal TSG identifier, timeslice and member count share word zero.
+    /// Maxwell's and Pascal's TSG entry, `_nv055353rm` (the HAL table `_nv006009rm` gives it to GM107..GP108):
+    /// identifier, type (bit 13), timeslice and member count share word zero.
     pub const fn encode_pascal_runlist_tsg(
         id: u32,
         length: u8,
@@ -2806,6 +2830,11 @@ pub mod fifo {
             channel | (runqueue << 14),
             (entry[2] >> 12) | (entry[3] << 20),
         ])
+    }
+
+    /// Maxwell's and GP100's channel entry, `_nv055350rm`: GP102's without the runqueue, which that function does not write.
+    pub const fn encode_maxwell_runlist_channel(entry: [u32; 4]) -> Option<[u32; 2]> {
+        encode_pascal_runlist_channel([entry[0] & !2, entry[1], entry[2], entry[3]])
     }
 
     /// Exact `_nv028203rm` + `_nv028191rm`: runlist base/submit + pending poll.
@@ -3373,12 +3402,14 @@ mod tests {
             let (offset, pte) = span.pte(index).unwrap();
             assert_eq!(offset, 4 * Span::PAGE + 8 * u64::from(index));
             assert_eq!(pte & 7, 1); // Valid with a VRAM aperture.
+            assert_eq!(span.gp104_pte(index), Some((offset, pte & !0x80)));
             assert_eq!(
                 ((pte >> 8) & 0x01ff_ffff) << 12,
                 data + u64::from(index) * Span::PAGE
             );
         }
         assert!(span.pte(512).is_none());
+        assert!(span.gp104_pte(512).is_none());
         assert!(Span::new(data, data, Span::PAGE).is_none());
         assert!(Span::new(table, data, Span::VA + Span::PAGE).is_none());
         assert_eq!(
@@ -3510,6 +3541,24 @@ mod tests {
             }
         );
 
+        let targeted_iter = mmu_v2_pascal::encode_acknowledged_tlb_invalidate_mmio(params);
+        assert_eq!(targeted_iter.len(), 4);
+        assert!(targeted_iter.eq(ops));
+        let all_pdb_iter = mmu_v2_pascal::encode_acknowledged_tlb_invalidate_mmio(
+            mmu_v2_pascal::TlbInvalidateParams {
+                all_pdb: true,
+                ..params
+            },
+        );
+        assert_eq!(all_pdb_iter.len(), 2);
+        assert!(all_pdb_iter.eq([
+            MmioOp::Write32 {
+                reg: 0x100cbc,
+                val: 0x8000_00c3,
+            },
+            ops[3],
+        ]));
+
         // Pascal 0xb069 fault buffer intr: queue 1 -> 0x160/0x180 = 0x200; queue 0 -> 0x1f
         assert_eq!(
             mmu_v2_pascal::fault_intr_mmio(1, true),
@@ -3621,7 +3670,20 @@ mod tests {
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp100), 8);
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp108), 8);
         assert_eq!(fifo::encode_runlist_channel_v1(0x42), [0x42, 0]);
-        assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x0004_3801, 7]);
+        // The list a Tesla M10 accepted: TSG 0 with eight channels, then channel 0 [O].
+        assert_eq!(
+            fifo::encode_pascal_runlist_tsg(0, 8, 3, 0x80),
+            Some([0x2200_e000, 0])
+        );
+        assert_eq!(
+            fifo::encode_maxwell_runlist_channel([0, 0, 0xfca7_c000, 0]),
+            Some([0, 0xf_ca7c])
+        );
+        // a runqueue is left out on Maxwell
+        assert_eq!(
+            fifo::encode_maxwell_runlist_channel([2, 0, 0x3fc0_0007, 3]),
+            Some([7, 0x33_fc00])
+        );
         assert_eq!(
             fifo::encode_pascal_runlist_tsg(7, 8, 4, 0x80),
             Some([0x2201_2007, 0])
