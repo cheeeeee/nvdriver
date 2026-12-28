@@ -3739,6 +3739,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         depth: u8,
         objects: &O,
         has_diverged: bool,
+        confirmed_edge: bool,
     ) -> Option<(u32, u32)> {
         let room = self.resources.len() + WALK_ROOM - self.order.len();
         let held = WALK_LEVEL_ROOM * usize::from(WALK_LEVELS - depth);
@@ -3781,6 +3782,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                             resource.parent == parent
                         }
                     }
+                    WalkPass::NativeFallback if !confirmed_edge => resource.parent == parent,
                     WalkPass::NativeFallback => {
                         resource.parent == parent
                             && resource.policy_parent_diverged
@@ -3829,12 +3831,27 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             self.move_to_front(slot_usize);
         }
         let start = self.order.len();
-        let mut pass = WalkPass::Confirmed;
+        // A retention-only native fallback edge walks only native children so `destroy_listed`
+        // still detaches retained native descendants without reaching unrelated confirmed
+        // descendants or invalidating dependants of resources staying alive.
+        let mut pass = if confirmed_edge {
+            WalkPass::Confirmed
+        } else {
+            WalkPass::NativeFallback
+        };
         let mut after = None;
         loop {
-            after = self.collect_related(target, pass, after, depth, objects, has_diverged);
+            after = self.collect_related(
+                target,
+                pass,
+                after,
+                depth,
+                objects,
+                has_diverged,
+                confirmed_edge,
+            );
             let mut index = start;
-            let child_confirmed = pass != WalkPass::NativeFallback;
+            let child_confirmed = confirmed_edge && pass != WalkPass::NativeFallback;
             while index < self.order.len() {
                 let child_slot = self.order[index];
                 let related = WalkTarget::Resource(child_slot as u32);
@@ -3854,8 +3871,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             if after.is_none() {
                 pass = match pass {
                     WalkPass::Confirmed if has_diverged => WalkPass::NativeFallback,
-                    WalkPass::Confirmed | WalkPass::NativeFallback => WalkPass::Dependants,
-                    WalkPass::Dependants => return,
+                    WalkPass::Confirmed => WalkPass::Dependants,
+                    WalkPass::NativeFallback if confirmed_edge => WalkPass::Dependants,
+                    WalkPass::NativeFallback | WalkPass::Dependants => return,
                 };
             }
         }
