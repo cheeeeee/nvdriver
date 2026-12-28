@@ -435,6 +435,10 @@ struct Resource {
     /// so `destroy_listed` still invalidates and destructs a true dependant whose obsolete native
     /// link would otherwise qualify it for retention.
     pending_dependant_hit: bool,
+    /// Scratch flag set by `update_pending` when a resource is reached via `WalkPass::NativeFallback`
+    /// under a freed or confirmed-removed native parent, so `destroy_listed` detaches and retains it
+    /// even when its native parent entered teardown through confirmed ancestry rather than `is_freed`.
+    pending_native_detach: bool,
     /// Number of live direct child resources (`parent == self.handle`), used to skip
     /// scanning the resource slab in `update_pending` for leaf objects.
     child_count: u32,
@@ -467,6 +471,7 @@ impl Resource {
             pending_confirmed_subtree: false,
             pending_real_free: false,
             pending_dependant_hit: false,
+            pending_native_detach: false,
             child_count: 0,
         }
     }
@@ -1805,6 +1810,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             pending_confirmed_subtree: false,
             pending_real_free: false,
             pending_dependant_hit: false,
+            pending_native_detach: false,
             child_count: 0,
         };
         self.insert_resource_at(slot, dup);
@@ -3837,9 +3843,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             active_path[usize::from(depth)] = slot;
             self.move_to_front(slot_usize);
         }
-        let native_scope = match target {
-            WalkTarget::Resource(slot) => self.is_freed(slot as usize, free_target),
-            WalkTarget::Client(_) => true,
+        let (native_scope, parent_dependant_hit) = match target {
+            WalkTarget::Resource(slot) => {
+                let slot_usize = slot as usize;
+                let dep = self.resources[slot_usize].is_some_and(|r| r.pending_dependant_hit);
+                let scope = self.is_freed(slot_usize, free_target)
+                    || self.in_confirmed_subtree(slot_usize, free_target, &|c, h| {
+                        objects.class_parent(c, h)
+                    });
+                (scope, dep)
+            }
+            WalkTarget::Client(_) => (true, false),
         };
         let collect_dependants = match target {
             WalkTarget::Client(_) => false,
@@ -3875,9 +3889,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             let child_confirmed = pass != WalkPass::NativeFallback;
             while index < self.order.len() {
                 let child_slot = self.order[index];
-                if pass == WalkPass::Dependants {
+                if pass == WalkPass::Dependants
+                    || (pass == WalkPass::Confirmed && parent_dependant_hit)
+                {
                     if let Some(res) = self.resources[child_slot].as_mut() {
                         res.pending_dependant_hit = true;
+                    }
+                } else if pass == WalkPass::NativeFallback {
+                    if let Some(res) = self.resources[child_slot].as_mut() {
+                        res.pending_native_detach = true;
                     }
                 }
                 let related = WalkTarget::Resource(child_slot as u32);
@@ -3931,6 +3951,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         for res in self.resources.iter_mut().flatten() {
             if res.client == client {
                 res.pending_dependant_hit = false;
+                res.pending_native_detach = false;
                 has_diverged |= res.policy_parent_diverged;
             }
         }
@@ -4104,7 +4125,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         target: Option<usize>,
         parent_of: &impl Fn(u32, u32) -> Option<u32>,
     ) -> bool {
-        self.is_freed(slot, target) && !self.in_confirmed_subtree(slot, target, parent_of)
+        let native_detach = self.resources[slot].is_some_and(|r| r.pending_native_detach);
+        (self.is_freed(slot, target) || native_detach)
+            && !self.in_confirmed_subtree(slot, target, parent_of)
     }
 
     /// Retains a resource whose obsolete native `Server` parent lies inside `target`'s subtree
@@ -4177,7 +4200,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             if self.resources[slot].is_some() {
                 let confirmed =
                     self.in_confirmed_subtree(slot, target, &|c, h| objects.class_parent(c, h));
-                let real_free = self.is_freed(slot, target) || confirmed;
+                let native_detach = self.resources[slot].is_some_and(|r| r.pending_native_detach);
+                let real_free = self.is_freed(slot, target) || confirmed || native_detach;
                 if let Some(res) = self.resources[slot].as_mut() {
                     res.pending_real_free = real_free;
                     res.pending_confirmed_subtree = confirmed;
@@ -5088,6 +5112,7 @@ mod dependant_order_tests {
                 pending_confirmed_subtree: false,
                 pending_real_free: false,
                 pending_dependant_hit: false,
+                pending_native_detach: false,
                 child_count: 0,
             };
             if i % 17 == 0 {

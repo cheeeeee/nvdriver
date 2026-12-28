@@ -6217,4 +6217,59 @@ fn native_fallback_is_gated_to_freed_native_subtree_and_true_dependants_invalida
     assert!(server.resource_instance_id(root, h).is_none());
     assert_eq!(tree.destroyed, [h, a]);
     assert_eq!(server.object(root, h).map(|o| o.parent), Some(root));
+
+    // 4. Native `A -> H -> K`, confirmed `root -> H -> K`, `depends_on(H, A)`: when `H` is
+    //    initially visited via native fallback and later marked as a dependant hit, its confirmed
+    //    child `K` must also be invalidated and destructed.
+    let (mut server, _, owner, root, _, _, _) = share_fixture();
+    let mut tree = Tree::default();
+    let (mut a, mut h, mut k) = (0x5f9u32, 0x5fau32, 0x5fbu32);
+    server
+        .import_resource(&owner, root, root, &mut a, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, a, &mut h, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, h, &mut k, 0x80, 0xe0ac20, false)
+        .unwrap();
+    tree.dep_child = h;
+    tree.dep_on = a;
+    tree.set_parent(root, a, root);
+    tree.set_parent(root, h, root);
+    tree.set_parent(root, k, h);
+    server.reset_confirmed_share_policy_with(root, root, h, |cl, obj| tree.class_parent(cl, obj));
+    assert!(server.free_object(root, a, &mut tree));
+    assert!(server.resource_instance_id(root, h).is_none());
+    assert!(server.resource_instance_id(root, k).is_none());
+    assert!(tree.destroyed.contains(&h) && tree.destroyed.contains(&k));
+
+    // 5. Native `root -> A`, `root -> Z -> C`; confirmed `A -> Z`, `root -> C`: removing `Z`
+    //    through `A`'s confirmed subtree must still detach surviving native-only child `C` to
+    //    `root` so child allocation under `C` succeeds afterward.
+    let (mut server, _, owner, root, _, _, _) = share_fixture();
+    let mut tree = Tree::default();
+    let (mut a, mut z, mut c, mut child) = (0x5fcu32, 0x5fdu32, 0x5feu32, 0x5ffu32);
+    server
+        .import_resource(&owner, root, root, &mut a, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, root, &mut z, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, z, &mut c, 0x80, 0xe0ac20, false)
+        .unwrap();
+    tree.set_parent(root, a, root);
+    tree.set_parent(root, z, a);
+    tree.set_parent(root, c, root);
+    server.reset_confirmed_share_policy_with(root, a, z, |cl, obj| tree.class_parent(cl, obj));
+    server.reset_confirmed_share_policy_with(root, root, c, |cl, obj| tree.class_parent(cl, obj));
+    assert!(server.free_object(root, a, &mut tree));
+    assert!(server.resource_meta(root, z).is_none());
+    assert!(server.resource_instance_id(root, c).is_some());
+    assert_eq!(server.object(root, c).map(|o| o.parent), Some(root));
+    assert!(!tree.destroyed.contains(&c));
+    assert!(server
+        .import_resource(&owner, root, c, &mut child, 0x80, 0xe0ac20, false)
+        .is_ok());
 }
