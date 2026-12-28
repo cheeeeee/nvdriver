@@ -317,6 +317,15 @@ A healthy first open logs, in order:
   (for example `b c5b5 8 80008` on the tested Turing cards)
 - `ga10x: RUSD buffer linked ...`
 
+If `GSP-RM up` appears but the `BAR1 check` words differ from `6a102b1a 51de0ba1`,
+first open failed the BAR1 read/write check even though firmware started. The
+first word is the read through BAR1 after a BAR0-window write; the second is
+the read through the BAR0 window after a BAR1 write. In [#731](https://github.com/nvdriver/nvdriver/issues/731),
+the words were `bad0acba 0` and setup stopped with `-5` (`EIO`). Those values do
+not identify why the mapping failed. Include both words and the kernel log
+from GSP startup through setup failure or teardown, along with the driver
+commit, kernel version, and whether the card was the boot display.
+
 A clean teardown logs `fwsec-sb: result, status 0 0 0 0` and `booter-unload: result, WPR2 lo, hi 0 ... 0 0`.
 `ga10x: gsp_ga10x.bin` on Turing was a cosmetic label in older trees (fixed by the log-label change); the
 loaded image is `gsp_tu10x.bin` for the selected release.

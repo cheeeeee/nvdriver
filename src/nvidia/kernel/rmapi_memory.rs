@@ -7,7 +7,8 @@
 //! answered NOT_SUPPORTED or is a no-op here; each method says which.
 //!
 //! The provider holds no state. Allocations are records the C side keeps (bounded in total
-//! pages) and names by a token; every call runs with the node mutex held.
+//! pages) and names by a token; every call runs with the node mutex held, except those of
+//! `MovePages::get`: the C functions behind them take their own locks and check that the device is still there.
 use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -278,7 +279,7 @@ pub(crate) fn read_kernel_callback_ex_ptr(addr: u64) -> Option<(u64, u64)> {
     }
 }
 
-/// The kernel's memory services for the RM API nodes. Use only under the node mutex.
+/// The kernel's memory services for the RM API nodes. Use only under the node mutex, except in `MovePages::get`.
 pub struct KernelOs;
 
 /// The offset inside BAR1 of a video-memory mapping request (`offset` is the video-memory
@@ -539,7 +540,7 @@ impl OsMemory for KernelOs {
 
     fn alloc_gtt_pages(&mut self, gpu: u32, count: u64) -> Result<OsToken, NvStatus> {
         let mut token = 0;
-        // SAFETY: the out pointer is a live local; the caller holds the node mutex.
+        // SAFETY: the out pointer is a live local; the C side needs no node mutex.
         match unsafe { nv_rs_rmapi_os_alloc_gtt(gpu, count, &mut token) } {
             0 => Ok(token),
             error => Err(NvStatus(error)),

@@ -323,6 +323,10 @@ const MAX_OVERFLOW_SUSPENDED: usize = 8;
 
 #[derive(Clone, Copy)]
 struct Client {
+    /// Next live client in allocation order, independent of handle and slab reuse.
+    next_client: Option<usize>,
+    /// Scratch for one GET_PIDS under the RM lock. Drained by finish_pid_query.
+    pid_match: bool,
     handle: u32,
     /// The root class it was allocated with (`NV01_ROOT` 0x0, `NV01_ROOT_NON_PRIV` 0x1, `NV01_ROOT_CLIENT` 0x41):
     /// the client resource's external class.
@@ -499,6 +503,8 @@ const WALK_ROOM: usize = WALK_LEVEL_ROOM * WALK_LEVELS as usize;
 
 pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     clients: Slab<Client, C, A>,
+    first_client: Option<usize>,
+    last_client: Option<usize>,
     resources: Slab<Resource, R, A>,
     /// The share lists of the resources whose `share_modified` is set.
     share_policies: Slab<SharePolicyEntry, 0, A>,
@@ -1157,6 +1163,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     pub const fn new() -> Self {
         Self {
             clients: Slab::new(),
+            first_client: None,
+            last_client: None,
             resources: Slab::new(),
             share_policies: Slab::new(),
             res_index: HandleIndex::new(),
@@ -1213,6 +1221,36 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let slot = self.client_slot(handle)?;
         self.clients[slot].map(|client| client.pid)
     }
+    /// Mark a matching object owner during the native or GSP GET_PIDS scan.
+    /// A client with multiple matching objects still contributes just once.
+    /// A retained GSP mirror can outlive its client's handle. Only accept
+    /// it if the live client still belongs to the file that made the mirror.
+    pub fn mark_pid_client(&mut self, handle: u32, mirror_owner: Option<u64>) {
+        if let Some(slot) = self.client_slot(handle) {
+            let client = self.clients[slot].as_mut().unwrap();
+            if mirror_owner.is_none_or(|owner| client.owned_by(owner)) {
+                client.pid_match = true;
+            }
+        }
+    }
+
+    /// Emit matching processes in client allocation order (R580 gpuGetProcWithObject_IMPL).
+    /// Drain even the matches beyond the result limit before the next request.
+    pub fn finish_pid_query(&mut self, params: &mut [u8], mut caller_pid: impl FnMut(u32) -> u32) {
+        use super::pid_info as pi;
+        let mut count = 0;
+        let mut next = self.first_client;
+        while let Some(slot) = next {
+            let client = self.clients[slot].as_mut().unwrap();
+            next = client.next_client;
+            if core::mem::take(&mut client.pid_match) && count < pi::GET_PIDS_MAX {
+                // stock divergence SD-253: deduplicate the PID visible to the caller.
+                count = pi::pids_add(params, count, caller_pid(client.pid));
+            }
+        }
+        pi::pids_finish(params, count);
+    }
+
     /// libcuda has created a context: it ends with `gpu::CMD_PERF_SET_CUDA_LIMIT`. The memory objects of `client` up to
     /// the handle `last` are libcuda's own. It counts its handles up, and shader local memory that grows keeps its handle.
     /// shortcut: program memory from before a second context counts as libcuda's own; keep ranges when that matters.
@@ -1231,6 +1269,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.client_slot(client)
             .and_then(|slot| self.clients[slot])
             .is_some_and(|entry| entry.own_memory_last != 0 && handle > entry.own_memory_last)
+    }
+
+    /// Whether libcuda has created a context with `client` ([`Self::context_ready`]).
+    pub fn has_cuda_context(&self, client: u32) -> bool {
+        self.client_slot(client)
+            .and_then(|slot| self.clients[slot])
+            .is_some_and(|entry| entry.own_memory_last != 0)
     }
 
     /// Whether `caller` came through the file that allocated `handle`.
@@ -2452,6 +2497,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn strip_grants_on_unsuspend_for_test(&self, client: u32, handle: u32) -> bool {
+        self.resource_slot(client, handle)
+            .and_then(|slot| self.resources[slot].as_ref())
+            .is_some_and(|r| r.strip_grants_on_unsuspend)
+    }
+
     /// `NV_ESC_RM_SHARE` (`_nv000663rm`): updates the share policy of `(client, handle)`.
     pub fn share_resource(
         &mut self,
@@ -3097,6 +3149,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return status::OBJECT_NOT_FOUND;
         }
         self.clients[slot] = Some(Client {
+            next_client: None,
+            pid_match: false,
             handle,
             class: request.class,
             owner: caller.owner,
@@ -3116,6 +3170,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             share_overflow_suspended: false,
             share_suspended: false,
         });
+        if let Some(last) = self.last_client {
+            self.clients[last].as_mut().unwrap().next_client = Some(slot);
+        } else {
+            self.first_client = Some(slot);
+        }
+        self.last_client = Some(slot);
         if params.len() >= 4 {
             crate::le::idx::put_u32(params, 0, handle);
         }
@@ -4144,10 +4204,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
 
     fn free_client<O: Objects>(&mut self, client_slot: usize, objects: &mut O) {
-        let client_handle = self.clients[client_slot]
-            .as_ref()
-            .expect("client slot is live")
-            .handle;
+        let (client_handle, client_next) = {
+            let entry = self.clients[client_slot]
+                .as_ref()
+                .expect("client slot is live");
+            (entry.handle, entry.next_client)
+        };
         // The list has room for every resource (`alloc_resource_slot`). What the walk's depth limit left out lies below
         // a listed resource, so it goes first, children first; the sweep after the list destroys anything left. A list
         // that holds every resource of the client (the usual case) leaves nothing for either: the listed free destroys
@@ -4179,8 +4241,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 self.share_policies.clear_slot(idx);
             }
         }
-        for other in self.clients.as_mut_slice().iter_mut().flatten() {
+        // Splice the freed slot out during the existing share-list sweep.
+        if self.first_client == Some(client_slot) {
+            self.first_client = client_next;
+        }
+        let mut previous = None;
+        for (slot, entry) in self.clients.as_mut_slice().iter_mut().enumerate() {
+            let Some(other) = entry else { continue };
+            if other.next_client == Some(client_slot) {
+                other.next_client = client_next;
+                previous = Some(slot);
+            }
             other.share.remove_client(client_handle);
+        }
+        if self.last_client == Some(client_slot) {
+            self.last_client = previous;
         }
     }
 
@@ -4727,9 +4802,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         {
             return status::INVALID_ARGUMENT;
         }
-        // It checks the lists of these three at the same place, for the same callers. Each row has the place of the
-        // count and the bytes of an entry.
+        // Check embedded lists at the same point. Each row gives the count offset and entry size.
         let list = match request.cmd {
+            // Serialized GET_CLASSLIST bytes are opaque. The admission check handles them.
+            crate::rmapi::ctrl_ext7::CMD_DEV_0201
+                if request.flags & CONTROL_FLAG_SERIALIZED == 0 =>
+            {
+                Some((0, 4))
+            }
             ctrl_ext3::CMD_GPU_0123 => Some((0, 4)),
             ctrl_ext3::CMD_GPU_0124 => Some((4, 4)),
             ctrl_ext3::CMD_GPU_016E => Some((0, 32)),
@@ -4738,14 +4818,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if let (Some((count, entry_bytes)), 16) = (list, params.len()) {
             let count = crate::le::idx::u32(params, count);
             let list = crate::le::idx::u64(params, 8);
-            let refused = if caller.is_kernel() || request.flags & CONTROL_FLAG_SERIALIZED != 0 {
-                // stock divergence SD-124: `Node::nested_plan` does not map a longer list of words. The list of
-                // encoder sessions is never mapped.
-                entry_bytes == 4 && list != 0 && count > abi::EMBEDDED_WORDS_MAX
-            } else {
-                abi::embedded_entries_refused(count, list, entry_bytes)
-            };
-            if refused {
+            let skip_copy = caller.is_kernel() || request.flags & CONTROL_FLAG_SERIALIZED != 0;
+            if abi::control_list_refused(count, list, entry_bytes, skip_copy) {
                 return status::INVALID_ARGUMENT;
             }
         }

@@ -445,7 +445,7 @@ Install the driver as in Step 4 and run `nvidia-smi` as in [Step 5](#verify-the-
 
 | Kernel log | Meaning | What to do |
 | :--- | :--- | :--- |
-| `GPU not started: its memory size cannot be measured` | The card looks as if nothing has initialized it since power-on. | See [Starting a Tesla P100 that no firmware initialized](#starting-a-tesla-p100-that-no-firmware-initialized). |
+| `GPU not started: its memory size cannot be measured` | The driver could not measure usable VRAM. One possible cause is that system firmware did not initialize the GPU. | For a Tesla P100, see [Starting a Tesla P100 that no firmware initialized](#starting-a-tesla-p100-that-no-firmware-initialized). For a GTX 960M (GM107M) with `4c470020 badf1201`, see [#2797](https://github.com/nvdriver/nvdriver/issues/2797). The Pascal cold-POST options do not apply to GM107M. |
 | `pre-gsp firmware: nvidia-rs/580.178.04/gp100.fw failed; extract with ...` | The driver goes on without the firmware pack. The number at the end is `-2` when there is no such file, and `-22` when the file is not a usable pack. | Nothing for `nvidia-smi`. The next part has the commands for the pack. |
 | `CUDA does not run on GP100 yet: ...` | Every P100 logs this. It is not a fault of your installation. | Nothing. |
 
@@ -552,7 +552,16 @@ sudo systemctl restart nvidia-cdi-refresh.service
 
 Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_MODVERSIONS`. Update to the latest `master` (or pass `BUILD_BRIDGES=0 ./install.sh` to use `nvidia_rs.ko`'s built-in UVM).
 
-### Firmware file not found (`gv100.fw` / `gp10x.fw` / `gsp_*.bin`)
+### Firmware file not found (`gm20x.fw` / `gv100.fw` / `gp10x.fw` / `gsp_*.bin`)
+
+On Maxwell 2 cards such as the GTX 980 (GM204), `Direct firmware load for
+nvidia-rs/580.178.04/gm20x.fw failed with error -2` means the file was not found
+when the driver requested it. Check `/lib/firmware/nvidia-rs/580.178.04/gm20x.fw`.
+If the module loads from the initramfs, also check that the booted image contains
+the pack (on Arch, use `lsinitcpio` on that image). A copy on the root filesystem
+may not be available at that point. The log line alone does not explain a
+later CUDA error or missing display output: in [#743](https://github.com/nvdriver/nvdriver/issues/743),
+the DRM device registered after the failed firmware request.
 
 - **Pre-GSP cards (Maxwell / Pascal / Volta):** Extract the signed firmware packs from your installed 580.178.04 driver package. With another version installed, or none, run `sh tools/fetch_580_kernel_object.sh` first and add `--rm-object target/stock-580.178.04/nv-kernel.o_binary` to the first command:
   ```sh

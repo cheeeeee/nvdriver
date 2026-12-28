@@ -324,7 +324,7 @@ def falcon_case(name, record=False, mmu=(), **changes):
     case = dict(TRACED)
     case.update(changes)
     # The BAR2 bring-up of the physical layout; its own row is not part of this oracle.
-    status, unused, unused = run("bar2", **V100)
+    status, _, _ = run("bar2", **V100)
     rows.pop()
     require(status == 0)
     hook = None

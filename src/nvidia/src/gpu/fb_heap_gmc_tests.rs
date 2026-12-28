@@ -1,3 +1,5 @@
+extern crate std;
+
 use super::*;
 
 fn region(base: u64, limit: u64, reserved: u64, performance: u32) -> FbRegion {
@@ -552,4 +554,130 @@ fn stock_extra_context_follows_memmgr_get_max_context_size() {
     assert_eq!(stock_extra_context(ArchFamily::Ada, 4, 12 * gib), Some(0));
     assert_eq!(stock_extra_context(ArchFamily::Turing, 2, 24 * gib), None);
     assert_eq!(stock_extra_context(ArchFamily::Hopper, 0, 80 * gib), None);
+}
+
+/// The RTX 4090's region table from GSP-RM 615 under stock's boot inputs. FB_STATS_GET gives the sizes of the three
+/// tagged regions [O], not their order.
+fn rtx4090_regions() -> [FbRegion; 5] {
+    let mut regions = [
+        region(0, 0x659_ffff, 0x65a_0000, 0),
+        region(0x65a_0000, 0x5_f242_ffff, 0, 1),
+        region(0x5_f243_0000, 0x5_f548_ffff, 0x306_0000, 0),
+        region(0x5_f549_0000, 0x5_f54f_ffff, 0x7_0000, 0),
+        region(0x5_f550_0000, 0x5_ff3f_ffff, 0x9f0_0000, 0),
+    ];
+    (regions[2].tag, regions[3].tag, regions[4].tag) = (5, 4, 1);
+    regions
+}
+
+fn rtx4090_fb_stats() -> FbStats {
+    let regions = rtx4090_regions();
+    FbStats {
+        fb_length: 0x5_ff40_0000,
+        limit: 0,
+        regions: ReservedRegions::of(&regions),
+        cut: PmaRegions::of(&regions).unwrap().cpu_rm_cut(
+            ACCESS_MAP,
+            cpu_rm_reserved(true, false),
+            0,
+        ),
+        access_map: ACCESS_MAP,
+        extra_context: 0,
+        used: 0x123_4000,
+    }
+}
+
+#[test]
+fn rtx4090_fb_stats_are_stocks() {
+    use crate::le::{u32 as rd32, u64 as rd64};
+
+    let stats = rtx4090_fb_stats();
+    let mut reply = std::vec![0u8; FB_STATS_BYTES];
+    assert!(stats.write(&mut reply));
+    // total, os, gspCarveout, miscReserved, then the CPU-RM's reservedHeap and reserved [O]
+    let head = [0, 8, 16, 24, 32, 48].map(|at| rd64(&reply, at));
+    let want = [
+        25_757_220_864,
+        25_333_661_696,
+        166_723_584,
+        106_561_536,
+        98_893_824,
+        196_608,
+    ];
+    assert_eq!(head, want);
+    assert_eq!(rd64(&reply, 40), 98_893_824 - 0x123_4000);
+    // stock's reservation per owner [O]; ours in use is one block without an owner
+    for index in 1..=201usize {
+        let reserved = match index {
+            2 => 40_894_464,
+            5 => 1_048_576,
+            7 => 524_288,
+            17 => 2_097_152,
+            18 => 458_752,
+            19 => 52_781_056,
+            _ => 0,
+        };
+        let at = 56 + (index - 1) * 24;
+        let used = if index == 201 {
+            (0x123_4000, 1)
+        } else {
+            (0, 0)
+        };
+        assert_eq!((rd64(&reply, at), rd32(&reply, at + 8)), used, "{index}");
+        assert_eq!(rd64(&reply, at + 16), reserved, "{index}");
+    }
+    // GSP-RM's entry is not the CPU side's to write
+    assert_eq!((FB_STATS_GSP_ENTRY, FB_STATS_BYTES), (4880, 9728));
+    assert!(reply[FB_STATS_GSP_ENTRY..].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn fb_stats_under_a_vram_limit_and_a_full_area() {
+    let mut stats = rtx4090_fb_stats();
+    // more in use than stock would have reserved
+    (stats.limit, stats.used) = (8 << 30, 98_893_824 + 0x1000);
+    let mut reply = std::vec![0u8; FB_STATS_BYTES];
+    assert!(stats.write(&mut reply));
+    let at = |off| crate::le::u64(&reply, off);
+    assert_eq!([at(0), at(8)], [8 << 30, 8 << 30]);
+    assert_eq!(
+        [at(32), at(40), at(56 + 200 * 24)],
+        [98_893_824, 0, stats.used]
+    );
+}
+
+#[test]
+fn fb_stats_need_every_region_stock_looks_up() {
+    let whole = rtx4090_fb_stats();
+    let refused = |stats: FbStats, bytes: usize| {
+        let mut reply = std::vec![0xa5u8; bytes];
+        assert!(!stats.write(&mut reply));
+        assert!(reply.iter().all(|&b| b == 0xa5));
+    };
+    let mut stats = whole;
+    stats.regions.gsp_carveout = 0;
+    refused(stats, FB_STATS_BYTES);
+    let mut stats = whole;
+    stats.cut.reserved = 0;
+    refused(stats, FB_STATS_BYTES);
+    let mut stats = whole;
+    stats.cut.heap = 0;
+    refused(stats, FB_STATS_BYTES);
+    refused(whole, FB_STATS_BYTES - 1);
+}
+
+#[test]
+fn rtx4090_region_reply_ends_where_stocks_does() {
+    use crate::gpu::ga10x_gsp::{rd64, wr32, wr64};
+
+    let pma = PmaRegions::of(&rtx4090_regions()).unwrap();
+    let total = pma.total(ACCESS_MAP, cpu_rm_reserved(true, false), 0);
+    let mut reply = [0; 0x388];
+    wr32(&mut reply, 0, 1).unwrap();
+    wr64(&mut reply, 8, 0x65a_0000).unwrap();
+    wr64(&mut reply, 0x10, 0x5_f242_ffff).unwrap();
+    // with nvdriver's client heap on this card
+    pma.patch_single_region_reply(&mut reply, total, 0x5_dfff_ffff);
+    assert_eq!(rd64(&reply, 8), Ok(0x65a_0000));
+    assert_eq!(rd64(&reply, 0x10), Ok(0x5_ec5a_ffff)); // [O]
 }
