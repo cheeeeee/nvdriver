@@ -1072,14 +1072,19 @@ fn prom_factory_oc_in(
     if s2_start.checked_add(s2_bytes)? > PROM_BYTES {
         return None;
     }
-    let unused = [(s1_start, s1_cnt, s1_esz), (s2_start, s2_cnt, s2_esz)]
-        .into_iter()
-        .all(|(start, count, size)| {
-            (0..count).all(|i| {
-                let at = start + i * size;
-                prom_u8(&mut rd32, at) <= 1 && prom_u32(&mut rd32, at + 1) == 0
-            })
-        });
+    let mut unused = true;
+    for (start, count, size) in [(s1_start, s1_cnt, s1_esz), (s2_start, s2_cnt, s2_esz)] {
+        for i in 0..count {
+            let at = start + i * size;
+            if prom_u8(&mut rd32, at) > 1 || prom_u32(&mut rd32, at + 1) != 0 {
+                unused = false;
+                break;
+            }
+        }
+        if !unused {
+            break;
+        }
+    }
     if unused {
         return Some(None);
     }
