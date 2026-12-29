@@ -150,9 +150,7 @@ static inline void INIT_DELAYED_WORK(struct delayed_work *dw, work_func_t fn) {
 static inline bool queue_work(struct workqueue_struct *wq, struct work_struct *w) {
     (void)wq; (void)w; return true;
 }
-static inline bool cancel_work_sync(struct work_struct *w) {
-    (void)w; return false;
-}
+bool cancel_work_sync(struct work_struct *w);
 struct workqueue_struct *alloc_ordered_workqueue(const char *fmt, unsigned int flags);
 void destroy_workqueue(struct workqueue_struct *wq);
 bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay);
@@ -548,6 +546,10 @@ struct mock_state {
     bool dmabuf_live;
 
     /* Gate mock */
+    int event_seq;
+    int pci_unreg_seq;
+    int cancel_dwork_seq;
+    int cancel_work_seq;
     int gate_close_calls;
     int gate_close_ret;
     int gate_open_calls;
@@ -737,9 +739,15 @@ bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, un
     M.queue_dwork_calls++;
     return true;
 }
+bool cancel_work_sync(struct work_struct *w) {
+    (void)w;
+    M.cancel_work_seq = ++M.event_seq;
+    return false;
+}
 bool cancel_delayed_work_sync(struct delayed_work *dw) {
     (void)dw;
     M.cancel_dwork_calls++;
+    M.cancel_dwork_seq = ++M.event_seq;
     M.queued_dwork = NULL;
     return true;
 }
@@ -761,7 +769,10 @@ int driver_for_each_device(struct device_driver *drv, struct device *start, void
 }
 
 int pci_register_driver(struct pci_driver *drv) { M.registered_drv = drv; return 0; }
-void pci_unregister_driver(struct pci_driver *drv) { (void)drv; }
+void pci_unregister_driver(struct pci_driver *drv) {
+    (void)drv;
+    M.pci_unreg_seq = ++M.event_seq;
+}
 struct pci_dev *pci_dev_get(struct pci_dev *pdev) { return pdev; }
 void pci_dev_put(struct pci_dev *pdev) { (void)pdev; }
 int pci_num_vf(struct pci_dev *pdev) { (void)pdev; return 0; }
@@ -1639,6 +1650,9 @@ int main(void)
     nv_rs_pci_driver_unregister();
     assert(M.pm_notifier_unreg_calls == 1);
     assert(M.cancel_dwork_calls >= 1);
+    assert(M.pci_unreg_seq > 0);
+    assert(M.cancel_dwork_seq > M.pci_unreg_seq);
+    assert(M.cancel_work_seq > M.pci_unreg_seq);
     printf("pci_driver_pm_host: PASS\n");
     return 0;
 }

@@ -2161,12 +2161,15 @@ void nv_rs_pci_driver_unregister(void)
 {
 #ifdef CONFIG_PM
     (void)unregister_pm_notifier(&nv_rs_pm_notifier);
-    cancel_delayed_work_sync(&nv_rs_pm_restart_work);
-    cancel_work_sync(&nv_rs_pm_resume_work);
 #endif
     nv_rs_rmapi_stop_backing_reclaim();
     nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);
+#ifdef CONFIG_PM
+    /* Cancel after pci_unregister_driver so no bound dev_pm_ops callback can re-queue either item. */
+    cancel_delayed_work_sync(&nv_rs_pm_restart_work);
+    cancel_work_sync(&nv_rs_pm_resume_work);
+#endif
     nv_rs_gsp_clk_override_exit();
     nv_rs_laptop_tgp_exit();
     nv_rs_acpi_power_exit();
