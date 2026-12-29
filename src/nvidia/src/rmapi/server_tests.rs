@@ -6273,3 +6273,17 @@ fn native_fallback_is_gated_to_freed_native_subtree_and_true_dependants_invalida
         .import_resource(&owner, root, c, &mut child, 0x80, 0xe0ac20, false)
         .is_ok());
 }
+
+/// 0x100 is `RMCTRL_FLAGS_API_LOCK_READONLY`, 0x40 `ROUTE_TO_PHYSICAL`, 0x40_0000 `NO_API_LOCK`.
+#[test]
+fn parked_controls_are_under_stocks_read_lock() {
+    use crate::rmapi::{control_table::METHODS, server::PARKED_CONTROLS};
+    for cmd in PARKED_CONTROLS {
+        let mut methods = METHODS.iter().filter(|m| m.id == cmd).peekable();
+        assert!(methods.peek().is_some(), "{cmd:#x}");
+        assert!(
+            methods.all(|m| m.flags & 0x140 != 0 && m.flags & 0x40_0000 == 0),
+            "{cmd:#x}"
+        );
+    }
+}

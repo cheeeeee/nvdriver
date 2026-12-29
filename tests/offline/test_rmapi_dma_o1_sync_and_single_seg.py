@@ -298,6 +298,7 @@ struct nv_rs_rmapi_dma_map {
     struct sg_table sgt;
     struct page *sg_pad_page;
     u64 sg_pad_charge;
+    bool unlocked;
     bool sg_mapped;
     u64 map_bytes;
     bool coherent;
@@ -1969,6 +1970,7 @@ class TestRmapiDmaO1SyncAndSingleSeg(unittest.TestCase):
         source = RMAPI_NODE_C.read_text(encoding="utf-8")
         cleanup_fns = (
             "nv_rs_rmapi_dma_free_sg_pad",
+            "nv_rs_rmapi_dma_sg_uncharge",
             "nv_rs_rmapi_dma_drop_sgt_locked",
             "nv_rs_rmapi_return_map_charge",
             "nv_rs_rmapi_dma_map_free_locked",

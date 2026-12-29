@@ -192,6 +192,25 @@ impl HwmonSample {
         s
     }
 
+    /// Add a decoded limit in millidegrees. Zero denotes an unavailable
+    /// boot reading and must not replace a limit learned from a later reply.
+    pub fn set_thermal_limit_mc(&mut self, event: u8, mc: i32) {
+        if mc <= 0 {
+            return;
+        }
+        match event {
+            THERMAL_EVENT_SLOWDOWN => {
+                self.temp_max_mc = mc;
+                self.valid_mask |= VALID_TEMP_MAX;
+            }
+            THERMAL_EVENT_SHUTDOWN => {
+                self.temp_crit_mc = mc;
+                self.valid_mask |= VALID_TEMP_CRIT;
+            }
+            _ => {}
+        }
+    }
+
     /// Populates `temp_mc` and `VALID_TEMP` in-place when `c` is in `1..=150` °C.
     pub fn set_temp_c(&mut self, c: u32) {
         if c > 0 && c <= 150 {
@@ -515,24 +534,36 @@ pub fn encode_thermal_event_temp_req(buf: &mut [u8], event_id: u8) -> bool {
 
 /// Decodes a thermal limit (m°C) from a `0x2080_8546` reply.
 pub fn decode_thermal_event_temp(buf: &[u8]) -> Option<i32> {
-    if buf.len() < 8 {
-        return None;
-    }
+    decode_thermal_limit(buf, 30_000..=150_000)
+}
+
+/// Boot historically validated the truncated whole degrees in 1..=150.
+pub fn decode_boot_thermal_event_temp(buf: &[u8]) -> Option<i32> {
+    decode_thermal_limit(buf, 1_000..=150_999)
+}
+
+fn decode_thermal_limit(buf: &[u8], range: core::ops::RangeInclusive<i64>) -> Option<i32> {
     let raw = rd32(buf, 0x04)? as i32;
     let mc = fxp24_8_to_millic_i64(raw);
-    if (30_000..=150_000).contains(&mc) {
+    if range.contains(&mc) {
         Some(mc as i32)
     } else {
         None
     }
 }
 
+// GET_INFO and GET_CONTROL each select entries in their own 16-policy table.
+// A valid discovery index alone cannot validate the later control slot.
+fn selected_thermal_policy_mask(buf: &[u8], idx: u8) -> Option<u32> {
+    let mask = rd32(buf, 0x08)?;
+    (idx < 16 && super::gv100_pmu_tables::e32_contains(mask, idx)).then_some(mask)
+}
+
 /// Extracts `(objMask, gpuMaxIdx)` from a `0x2080_852a` reply (libnvidia-ml `0xb6240`):
 /// `objMask` at `+0x08`, `policyIdxs[3]` (GPU max operating temp policy) at `+0x13`.
 pub fn parse_thermal_policy_info(buf: &[u8]) -> Option<(u32, u8)> {
-    let mask = rd32(buf, 0x08)?;
     let idx = *buf.get(0x13)?;
-    (mask != 0 && idx < 16 && mask & (1 << idx) != 0).then_some((mask, idx))
+    Some((selected_thermal_policy_mask(buf, idx)?, idx))
 }
 
 /// Encodes a `0x2080_852c` request: `objMask` at `+0x08` (libnvidia-ml `0xb70a4`).
@@ -550,6 +581,7 @@ pub fn encode_thermal_policy_control_req(buf: &mut [u8], mask: u32) -> bool {
 /// it (`T.Limit = max_op - T`), so the absolute threshold is `max_op - offset`. The offsets are
 /// not labelled in the header, so the lower threshold is slowdown and the higher is shutdown.
 pub fn decode_thermal_policy_limits(buf: &[u8], gpu_max_idx: u8) -> Option<(i32, i32)> {
+    selected_thermal_policy_mask(buf, gpu_max_idx)?;
     let max_raw = rd32(buf, 0x24 + 88 * usize::from(gpu_max_idx))? as i32;
     if !(30_000..=150_000).contains(&fxp24_8_to_millic_i64(max_raw)) {
         return None;
@@ -1312,12 +1344,20 @@ mod tests {
         wr32(&mut rsp, 0x24 + 88, 87 << 8);
         wr32(&mut rsp, 0x18, (-12i32 * 256) as u32);
         wr32(&mut rsp, 0x1c, (-2i32 * 256) as u32);
-        assert_eq!(
-            decode_thermal_policy_limits(&rsp, 1),
-            Some((89_000, 99_000))
-        );
+        // Keep the same plausible bytes in slot 1 even when GET_CONTROL
+        // returns only the other policy or none of the requested policies.
+        for (mask, expected) in [
+            (0, None),
+            (1, None),
+            (2, Some((89_000, 99_000))),
+            (3, Some((89_000, 99_000))),
+        ] {
+            wr32(&mut rsp, 0x08, mask);
+            assert_eq!(decode_thermal_policy_limits(&rsp, 1), expected, "{mask:#x}");
+        }
         // Synthetic fractional offsets on the same layout. One S24.8 step
         // above a whole degree adds 3.90625 mC, truncated to 3 mC.
+        wr32(&mut rsp, 0x08, 3);
         wr32(&mut rsp, 0x18, (-12i32 * 256 - 1) as u32);
         wr32(&mut rsp, 0x1c, 2 * 256 - 1);
         assert_eq!(

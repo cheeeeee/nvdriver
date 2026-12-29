@@ -3798,6 +3798,25 @@ impl EagerGpus {
     fn takes(&self, tree: &SysmemPageTree, owner: usize) -> bool {
         takes_owner_mappings(tree, owner) && !self.serviced[..self.len].contains(&tree.gpu_id)
     }
+
+    /// Trim unrelated slots once per managed mmap. The caller holds `nv_rs_uvm_lock`
+    /// across the page loop, so tree ownership, holds and video loss cannot change.
+    /// Use the same fault-service snapshot as the writes and the final invalidate.
+    fn mapping_trees<'a>(
+        &self,
+        trees: &'a mut [SysmemPageTree],
+        owner: usize,
+    ) -> &'a mut [SysmemPageTree] {
+        let mut targets = trees
+            .iter()
+            .enumerate()
+            .filter(|(_, tree)| self.takes(tree, owner));
+        let Some((first, _)) = targets.next() else {
+            return &mut [];
+        };
+        let last = targets.next_back().map_or(first, |(i, _)| i);
+        &mut trees[first..=last]
+    }
 }
 
 /// What [`map_managed_for_take`] mapped.
@@ -3860,6 +3879,9 @@ pub(crate) fn map_managed_for_take(gpu_id: u32, retry: bool) -> TakeBackfill {
             }
         }
         let quarantined = tree.is_quarantined();
+        // The UVM lock keeps the range table, tree identity and removal bits
+        // stable throughout this pass. If no active range overlaps a pending
+        // unmap, none of its 4 KiB pages needs another scan of the table.
         tree.take_left_out = quarantined
             || table.iter().any(|range| {
                 maps(tree, range)
@@ -3895,7 +3917,7 @@ pub(crate) fn map_managed_for_take(gpu_id: u32, retry: bool) -> TakeBackfill {
                 }
                 let page = i;
                 i += 1;
-                if has_pending_unmap_overlap_in_tree(tree_idx, tree, va, PAGE_4K) {
+                if tree.take_left_out && has_pending_unmap_overlap_in_tree(tree_idx, tree, va, PAGE_4K) {
                     continue;
                 }
                 // SAFETY: `page < range.pages`, the length of the range's page array, which lives as long as the
@@ -4042,6 +4064,8 @@ fn has_pending_unmap_overlap_in_tree(
     base: u64,
     length: u64,
 ) -> bool {
+    #[cfg(test)]
+    tests::TAKE_OVERLAP_CHECKS.with(|n| n.set(n.get() + 1));
     let end = base.saturating_add(length);
     // SAFETY: caller holds `nv_rs_uvm_lock`, serializing all `MANAGED_RANGES` access.
     let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) }.as_slice();
@@ -6641,6 +6665,7 @@ impl Backend for KernelUvmBackend {
         {
             // SAFETY: caller holds `nv_rs_uvm_lock`; borrow ends before `rollback_managed_map_cpu_gpu`.
             let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+            let trees = eager.mapping_trees(trees.as_mut_slice(), owner);
             // Allocation and CPU insertion go a chunk at a time; GPU PTEs stay one per page.
             while allocated < pages && !failed {
                 // SAFETY: process context, which may sleep: only the mutex `nv_rs_uvm_lock` and `mmap_lock` are held.
@@ -6659,6 +6684,14 @@ impl Backend for KernelUvmBackend {
                 // a failed chunk may have filled some entries; the rollback skips the null ones
                 allocated = first + n;
                 failed = rc != 0;
+                if failed {
+                    break;
+                }
+                // A serviced GPU faults in its PTEs, but still needs the CPU
+                // backing inserted above.
+                if trees.is_empty() {
+                    continue;
+                }
                 // Only reuse a walk for consecutive writes to the same tree in
                 // this chunk. Its index cannot change under nv_rs_uvm_lock.
                 let mut last_tree = 0;
@@ -6668,6 +6701,8 @@ impl Backend for KernelUvmBackend {
                     let cpu = unsafe { ptr::read(ptr_array.add(i)) };
                     let va = base + (i as u64) * PAGE_4K;
                     for (idx, tree) in trees.iter_mut().enumerate() {
+                        #[cfg(test)]
+                        tests::EAGER_TREE_VISITS.with(|n| n.set(n.get() + 1));
                         if !failed && eager.takes(tree, owner) {
                             // SAFETY: `!failed`, so the chunk was allocated whole and `cpu` is a page of it.
                             let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
@@ -6783,8 +6818,8 @@ impl Backend for KernelUvmBackend {
             return Ok(status::INVALID_ADDRESS);
         }
         let pages = length / PAGE_4K;
-        // A one-page request needs one range lookup and the same two DMA
-        // translations as the general preflight/write path.
+        // The only page is also the last preflight check. Its range and
+        // DMA mapping stay live under nv_rs_uvm_lock through the PTE write.
         if pages == 1 {
             let Some(range) = table.iter().find(|r| {
                 r.active
@@ -6798,12 +6833,16 @@ impl Backend for KernelUvmBackend {
             if range.cpu_pages.is_null() || page_idx >= range.pages as usize {
                 return Ok(status::INVALID_ADDRESS);
             }
+            // SAFETY: the active range owns the checked page slot under the UVM lock.
             let cpu = unsafe { ptr::read(range.cpu_pages.add(page_idx)) };
-            if cpu.is_null() || unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) } == 0 {
+            if cpu.is_null() {
                 return Ok(status::INVALID_ADDRESS);
             }
-            let cpu = unsafe { ptr::read(range.cpu_pages.add(page_idx)) };
+            // SAFETY: the backing page remains owned until unmap under the same lock.
             let phys = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
+            if phys == 0 {
+                return Ok(status::INVALID_ADDRESS);
+            }
             if !tree.map_page_4k(base, phys, false, Protection::ReadWriteAtomic, false) {
                 return Ok(status::NO_MEMORY);
             }
@@ -10571,6 +10610,10 @@ mod tests {
         fn nv_rs_test_uvm_procfs_last_gpu_id() -> u32;
         fn nv_rs_test_uvm_procfs_added_retained(slot: u32) -> u64;
         fn nv_rs_test_uvm_cached_dma_prefix_cap(cap: u32);
+        #[cfg(not(nv_rs_edu_guest))]
+        fn nv_rs_test_uvm_dma_translations() -> u64;
+        #[cfg(not(nv_rs_edu_guest))]
+        fn nv_rs_test_fail_next_cpu_dma();
     }
 
     /// Every UUID is on a device (`gpu_id` 0).
@@ -10730,6 +10773,7 @@ mod tests {
 
     std::thread_local! {
         pub(super) static PDE0_WALKS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+        pub(super) static TAKE_OVERLAP_CHECKS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
         static PT_ALLOC_OOM: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
         static PAGES_VEC_GROW_OOM: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     }
@@ -10770,6 +10814,8 @@ mod tests {
             const { core::cell::RefCell::new(None) };
         static EAGER_FAULT_BUF_OVERRIDE: core::cell::RefCell<Vec<(u32, bool)>> =
             const { core::cell::RefCell::new(Vec::new()) };
+        pub(super) static EAGER_TREE_VISITS: core::cell::Cell<usize> =
+            const { core::cell::Cell::new(0) };
     }
 
     pub(super) fn eager_fault_buffer_override(gpu_id: u32) -> Option<bool> {
@@ -17583,6 +17629,66 @@ mod tests {
     }
 
     #[test]
+    fn managed_mmap_visits_only_the_span_of_eager_trees() {
+        const OWNER: usize = 1;
+        const GPU: u32 = 0x2904;
+        const SERVICED: u32 = 0x2905;
+        const BASE: u64 = 0x2_0000_0000;
+        const PAGES: usize = MANAGED_INSERT_BATCH + 1;
+        let page_trees = PageTreesTestGuard::lock();
+        let mut vma = 0u8;
+        let mut cleanup = PendingUnmapTestCleanup::with_owner(OWNER, ptr::addr_of_mut!(vma).cast());
+        let _fb = EagerFaultBufferGuard::set(SERVICED, true);
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
+        let entries = [
+            (OWNER, SERVICED),
+            (OWNER + 1, GPU),
+            (OWNER, GPU),
+            (OWNER, SERVICED),
+            (OWNER, GPU),
+            (OWNER + 1, GPU),
+        ];
+        for (idx, (owner, gpu)) in entries.into_iter().enumerate() {
+            let mut tree = tree_with_root(gpu);
+            tree.owner = owner;
+            tree.token = 0x120 + idx as u64;
+            page_trees.push(tree);
+        }
+        let mut backend = KernelUvmBackend::default();
+        for serviced in [true, false] {
+            let _gpu = EagerFaultBufferGuard::set(GPU, serviced);
+            // SAFETY: PageTreesTestGuard serializes the mock insertion counter.
+            let inserted = || unsafe { nv_rs_test_uvm_inserted_pages() };
+            let before = inserted();
+            EAGER_TREE_VISITS.with(|n| n.set(0));
+            assert_eq!(
+                backend.managed_map_cpu_gpu(BASE, PAGES as u64 * PAGE_4K),
+                Ok(status::OK)
+            );
+            cleanup.track_owned_active_slot(0);
+            assert_eq!(inserted() - before, PAGES as u32);
+            let range = managed_range(0);
+            assert!(range.active && !range.cpu_pages.is_null());
+            assert_eq!(range.pages, PAGES as u32);
+            // Only slots 2 through 4 need per-page checks, including the
+            // serviced tree between two eager trees of the same GPU.
+            assert_eq!(
+                EAGER_TREE_VISITS.with(|n| n.get()),
+                if serviced { 0 } else { 3 * PAGES }
+            );
+            for i in 0..PAGES {
+                let va = BASE + i as u64 * PAGE_4K;
+                for tree in 0..entries.len() {
+                    let mapped = read_pte_4k_in_tree(tree, va) & mmu_v2::PTE_VALID_TRUE != 0;
+                    assert_eq!(mapped, !serviced && matches!(tree, 2 | 4), "tree {tree}, page {i}");
+                }
+            }
+            assert_eq!(backend.managed_unmap(BASE), Ok(()));
+            assert!(!managed_range(0).active && !managed_range(0).pending_free);
+        }
+    }
+
+    #[test]
     fn managed_map_allocates_in_chunks_and_rolls_back_a_partial_chunk() {
         unsafe extern "C" {
             static mut test_uvm_insert_calls: u32;
@@ -18404,14 +18510,27 @@ mod tests {
             push_managed_page(ranges, OWNER, BASE_PREFETCH).0
         };
         cleanup.track_owned_active_slot(prefetch_slot);
+        // SAFETY: the mock DMA counter and one-shot failure flag are thread-local.
+        let translations = || unsafe { nv_rs_test_uvm_dma_translations() };
+        let before = translations();
         assert_eq!(
             backend.managed_prefetch_gpu(TOK_HELD, BASE_PREFETCH, PAGE_4K),
             Ok(status::BUSY_RETRY)
         );
+        assert_eq!(translations(), before);
+        // SAFETY: inject failure into this thread's next translation only.
+        unsafe { nv_rs_test_fail_next_cpu_dma() };
+        assert_eq!(
+            backend.managed_prefetch_gpu(TOK_HEALTHY, BASE_PREFETCH, PAGE_4K),
+            Ok(status::INVALID_ADDRESS)
+        );
+        assert_eq!(translations(), before + 1);
+        assert_eq!(read_pte_4k_in_tree(1, BASE_PREFETCH), 0);
         assert_eq!(
             backend.managed_prefetch_gpu(TOK_HEALTHY, BASE_PREFETCH, PAGE_4K),
             Ok(status::OK)
         );
+        assert_eq!(translations(), before + 2);
 
         // 4) External VRAM mapping.
         let caller = nv_rs_core::rmapi::server::Caller {
@@ -18532,6 +18651,8 @@ mod tests {
         const GPU: u32 = 0x405;
         const OWED: u64 = 0x0000_7fd5_d000_0000;
         const FREE_2M: u64 = OWED + PAGE_2M;
+        const FALLBACK: u64 = FREE_2M + PAGE_2M;
+        const MID: u64 = 256;
         const OWED_PAGE: u64 = OWED + PAGE_4K;
 
         // Backing pages as in `managed_fault_mapper_respects_per_tree_holds_and_pending_unmaps`, declared before
@@ -18541,6 +18662,8 @@ mod tests {
         };
         let mut small = backing(0x0000_0004_6000_0000, 3);
         let mut large = backing(0x0000_0004_8000_0000, 512);
+        // Misaligned DMA base forces the 4 KiB path even after the unmap drains.
+        let mut fallback = backing(0x0000_0004_a000_1000, 512);
         let _cleanup = PendingUnmapTestCleanup::with_owner(OWNER, ptr::null_mut());
         let _fb = EagerFaultBufferGuard::set(GPU, true);
         TLB_FLUSH_OK.with(|ok| ok.set(true));
@@ -18565,7 +18688,9 @@ mod tests {
             for entry in [
                 range(OWED, 3, small.as_mut_ptr(), true),
                 range(FREE_2M, 512, large.as_mut_ptr(), true),
+                range(FALLBACK, 512, fallback.as_mut_ptr(), true),
                 range(OWED_PAGE, 1, ptr::null_mut(), false),
+                range(FALLBACK + MID * PAGE_4K, 1, ptr::null_mut(), false),
             ] {
                 assert!(ranges.push(entry).is_some());
             }
@@ -18580,6 +18705,12 @@ mod tests {
         let small_mapped =
             || [0, 1, 2].map(|i| read_pte_4k_in_tree(0, OWED + i * PAGE_4K) & mmu_v2::PTE_VALID_TRUE != 0);
 
+        let check_fallback = |drained: bool| {
+            for i in 0..512 {
+                let pte = read_pte_4k_in_tree(0, FALLBACK + i * PAGE_4K);
+                assert_eq!(pte & mmu_v2::PTE_VALID_TRUE != 0, drained || i != MID, "page {i}");
+            }
+        };
         tree().quarantine_unset_pending = true;
         assert_eq!(map_managed_for_take(GPU, false), TakeBackfill::Partial);
         assert_eq!((small_mapped(), mapped_2m()), ([false; 3], false), "a quarantined tree is left out");
@@ -18587,6 +18718,7 @@ mod tests {
         tree().quarantine_unset_pending = false;
         assert_eq!(map_managed_for_take(GPU, true), TakeBackfill::Partial);
         assert_eq!((small_mapped(), mapped_2m()), ([true, false, true], true), "all but the owed page");
+        check_fallback(false);
         assert!(tree().take_left_out);
 
         let flushes = || TLB_FLUSHES.with(|flushes| flushes.borrow().len());
@@ -18596,9 +18728,18 @@ mod tests {
 
         // the unmap ends: its drain removes the PTEs, and the invalidate it needs ends the pause
         // SAFETY: serialized under `PageTreesTestGuard`.
-        unsafe { (*ptr::addr_of_mut!(MANAGED_RANGES)).as_mut_slice()[2] = ManagedRange::empty() };
+        unsafe {
+            let ranges = (*ptr::addr_of_mut!(MANAGED_RANGES)).as_mut_slice();
+            ranges[3] = ManagedRange::empty();
+            ranges[4] = ManagedRange::empty();
+        }
         assert!(managed_tlb_flushed(tree(), true));
+        TAKE_OVERLAP_CHECKS.with(|n| n.set(0));
         assert_eq!(map_managed_for_take(GPU, true), TakeBackfill::Complete);
+        // Three range probes and two coalescing checks. No scan per
+        // small page, including all 512 pages of the fallback window.
+        assert_eq!(TAKE_OVERLAP_CHECKS.with(|n| n.get()), 5);
+        check_fallback(true);
         assert_eq!((small_mapped(), mapped_2m()), ([true; 3], true));
         assert!(!tree().take_left_out);
     }
