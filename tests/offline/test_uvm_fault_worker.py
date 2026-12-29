@@ -28,7 +28,8 @@ struct work_struct { int unused; };
 typedef int atomic_t;
 #define atomic_read(a) (*(a))
 #define atomic_set(a, v) (*(a) = (v))
-#define atomic_andnot(v, a) (assert(node_locked), *(a) &= ~(v))
+#define atomic_or(v, a) (*(a) |= (v))
+#define atomic_andnot(v, a) (assert(!in_worker || node_locked), *(a) &= ~(v))
 #define ATOMIC_INIT(v) (v)
 static int nv_rs_uvm_fault_work, nv_rs_uvm_fault_legacy_mutex, nv_rs_uvm_fault_poll_mutex, nv_rs_uvm_lock;
 static bool nv_rs_uvm_fault_poll_closed, node_locked, queued;
