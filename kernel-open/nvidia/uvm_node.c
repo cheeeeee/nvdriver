@@ -557,6 +557,15 @@ void nv_rs_uvm_fault_poll_stop(void)
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }
 
+/* Caller holds `nv_rs_uvm_fault_poll_mutex`. Updates the R620 bit without disturbing concurrent worker clears. */
+static void nv_rs_uvm_fault_poll_r620_update_locked(void)
+{
+    if (nv_rs_uvm_fault_poll_r620_count > 0 && !nv_rs_uvm_fault_poll_closed)
+        atomic_or(NV_RS_UVM_FAULT_POLL_R620, &nv_rs_uvm_fault_poll_active);
+    else
+        atomic_andnot(NV_RS_UVM_FAULT_POLL_R620, &nv_rs_uvm_fault_poll_active);
+}
+
 /* One GA10x R620 replayable buffer registered with GSP-RM (`on`), or unregistered: the worker runs while any is. */
 void nv_rs_uvm_fault_poll_r620(bool on)
 {
@@ -565,10 +574,7 @@ void nv_rs_uvm_fault_poll_r620(bool on)
         nv_rs_uvm_fault_poll_r620_count++;
     else if (nv_rs_uvm_fault_poll_r620_count > 0)
         nv_rs_uvm_fault_poll_r620_count--;
-    if (nv_rs_uvm_fault_poll_r620_count > 0 && !nv_rs_uvm_fault_poll_closed)
-        atomic_or(NV_RS_UVM_FAULT_POLL_R620, &nv_rs_uvm_fault_poll_active);
-    else
-        atomic_andnot(NV_RS_UVM_FAULT_POLL_R620, &nv_rs_uvm_fault_poll_active);
+    nv_rs_uvm_fault_poll_r620_update_locked();
     nv_rs_uvm_fault_poll_set_locked();
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }
@@ -580,10 +586,7 @@ void nv_rs_uvm_fault_poll_r620_abandon(void)
     mutex_lock(&nv_rs_uvm_fault_poll_mutex);
     if (nv_rs_uvm_fault_poll_r620_count > 0)
         nv_rs_uvm_fault_poll_r620_count--;
-    if (nv_rs_uvm_fault_poll_r620_count > 0 && !nv_rs_uvm_fault_poll_closed)
-        atomic_or(NV_RS_UVM_FAULT_POLL_R620, &nv_rs_uvm_fault_poll_active);
-    else
-        atomic_andnot(NV_RS_UVM_FAULT_POLL_R620, &nv_rs_uvm_fault_poll_active);
+    nv_rs_uvm_fault_poll_r620_update_locked();
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }
 
