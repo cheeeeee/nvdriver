@@ -25,6 +25,7 @@ import subprocess
 import sys
 import uuid
 import xml.etree.ElementTree as ET
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -1131,6 +1132,12 @@ def run_vfio_arm(
             stop_err = ""  # any other way out: ask a running runner to stop, never KILL it; an exited one is read as it is
             if proc.poll() is None:
                 _out, stop_err = _stop_runner(proc, signal.SIGTERM)
+            else:
+                # The runner exited before communicate() finished. A surviving child may
+                # still hold the write ends, so close both readers without waiting for EOF.
+                for pipe in (proc.stdout, proc.stderr):
+                    with suppress(OSError):  # a close error must not hide a live child
+                        pipe.close()
             runner = _read_report(report_out)  # what the runner says about its teardown outranks the error in flight
             outcome = runner_outcome(runner, proc.returncode, signal.SIGTERM)
             if outcome in ("live", "live_unknown"):

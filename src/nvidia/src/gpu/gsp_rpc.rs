@@ -1086,6 +1086,17 @@ pub struct MapMemoryDmaPayload {
 }
 
 impl MapMemoryDmaPayload {
+    /// `NVOS46_PARAMETERS_v2C_05.kindOverride`: RPC versions from 0x2C05 (620's GSP-RM) use the v03_00 padding at
+    /// +0x24 for it (`rpcMapMemoryDma_v2C_05`); R580 (`_nv054844rm`, v03_00) has no such field.
+    pub const KIND_OVERRIDE: usize = 0x24;
+
+    /// The v2C_05 payload: the v03_00 one with `kind_override` in its padding.
+    pub fn encode_v2c05(&self, kind_override: u32, out: &mut [u8]) -> Result<usize, Error> {
+        let len = self.encode(out)?;
+        idx::put_u32(out, Self::KIND_OVERRIDE, kind_override);
+        Ok(len)
+    }
+
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
         if out.len() < MAP_MEMORY_DMA_PAYLOAD_BYTES {
             return Err(Error::BufferTooSmall);
@@ -1116,6 +1127,74 @@ impl MapMemoryDmaPayload {
             flags: idx::u32(bytes, 0x20),
             dma_offset: idx::u64(bytes, 0x28),
         })
+    }
+}
+
+/// Bytes of the VF's `MAP_MEMORY_DMA` escape block (`0x57`).
+pub const VF_MAP_MEMORY_DMA_BYTES: usize = 0x40;
+
+/// The VF's `MAP_MEMORY_DMA` escape block (`0x57`), the one layout its producer (the VF mediator backend) and its
+/// consumer (the PF) share: `NVOS46_PARAMETERS` with hClient +0x00, hDevice +0x04, hDma +0x08, hMemory +0x0c,
+/// offset +0x10, length +0x18, flags +0x20, flags2 +0x24, kindOverride +0x28, dmaOffset +0x30 (in/out) and
+/// status +0x38. The PF forwards it as [`MapMemoryDmaPayload`], which carries no kindOverride (`_nv054844rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VfMapMemoryDma {
+    pub map: MapMemoryDmaPayload,
+    pub flags2: u32,
+    pub kind_override: u32,
+}
+
+impl VfMapMemoryDma {
+    const DMA_OFFSET: usize = 0x30;
+
+    pub fn encode(&self, out: &mut [u8]) -> Result<(), Error> {
+        let out = out
+            .get_mut(..VF_MAP_MEMORY_DMA_BYTES)
+            .ok_or(Error::BufferTooSmall)?;
+        idx::zero(out);
+        idx::put_u32(out, 0x00, self.map.client);
+        idx::put_u32(out, 0x04, self.map.device);
+        idx::put_u32(out, 0x08, self.map.dma);
+        idx::put_u32(out, 0x0c, self.map.memory);
+        idx::put_u64(out, 0x10, self.map.offset);
+        idx::put_u64(out, 0x18, self.map.length);
+        idx::put_u32(out, 0x20, self.map.flags);
+        idx::put_u32(out, 0x24, self.flags2);
+        idx::put_u32(out, 0x28, self.kind_override);
+        idx::put_u64(out, Self::DMA_OFFSET, self.map.dma_offset);
+        Ok(())
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let bytes = bytes
+            .get(..VF_MAP_MEMORY_DMA_BYTES)
+            .ok_or(Error::BufferTooSmall)?;
+        Ok(Self {
+            map: MapMemoryDmaPayload {
+                client: idx::u32(bytes, 0x00),
+                device: idx::u32(bytes, 0x04),
+                dma: idx::u32(bytes, 0x08),
+                memory: idx::u32(bytes, 0x0c),
+                offset: idx::u64(bytes, 0x10),
+                length: idx::u64(bytes, 0x18),
+                flags: idx::u32(bytes, 0x20),
+                dma_offset: idx::u64(bytes, Self::DMA_OFFSET),
+            },
+            flags2: idx::u32(bytes, 0x24),
+            kind_override: idx::u32(bytes, 0x28),
+        })
+    }
+
+    pub fn dma_offset(bytes: &[u8]) -> Result<u64, Error> {
+        Self::decode(bytes).map(|block| block.map.dma_offset)
+    }
+
+    pub fn set_dma_offset(out: &mut [u8], dma_offset: u64) -> Result<(), Error> {
+        let out = out
+            .get_mut(..VF_MAP_MEMORY_DMA_BYTES)
+            .ok_or(Error::BufferTooSmall)?;
+        idx::put_u64(out, Self::DMA_OFFSET, dma_offset);
+        Ok(())
     }
 }
 
@@ -2227,5 +2306,108 @@ mod tests {
         assert_eq!(dec, hdr);
         assert_eq!(num_ptes, 1);
         crate::profile::set_thread_override(None);
+    }
+
+    #[test]
+    fn map_memory_dma_v2c05_kind_override_and_short_buffer() {
+        let payload = MapMemoryDmaPayload {
+            client: 0xc1e0_0001,
+            device: 0x0000_0080,
+            dma: 0xdead_0002,
+            memory: 0xbeef_0003,
+            offset: 0x0000_0010_0000_1000,
+            length: 0x0000_0000_0020_0000,
+            flags: 0x0000_4001,
+            dma_offset: 0x0000_007f_8000_0000,
+        };
+        let mut v0300 = [0x55u8; MAP_MEMORY_DMA_PAYLOAD_BYTES];
+        assert_eq!(payload.encode(&mut v0300), Ok(MAP_MEMORY_DMA_PAYLOAD_BYTES));
+        assert_eq!(idx::u32(&v0300, MapMemoryDmaPayload::KIND_OVERRIDE), 0);
+        assert_eq!(MapMemoryDmaPayload::decode(&v0300), Ok(payload));
+
+        let mut v2c05 = [0x55u8; MAP_MEMORY_DMA_PAYLOAD_BYTES];
+        let kind_override = 0x1234_5678;
+        assert_eq!(
+            payload.encode_v2c05(kind_override, &mut v2c05),
+            Ok(MAP_MEMORY_DMA_PAYLOAD_BYTES)
+        );
+        assert_eq!(MapMemoryDmaPayload::KIND_OVERRIDE, 0x24);
+        assert_eq!(idx::u32(&v2c05, 0x24), kind_override);
+        assert_eq!(idx::u64(&v2c05, 0x28), payload.dma_offset);
+        assert_eq!(&v2c05[..0x24], &v0300[..0x24]);
+        assert_eq!(&v2c05[0x28..], &v0300[0x28..]);
+        assert_eq!(MapMemoryDmaPayload::decode(&v2c05), Ok(payload));
+
+        let mut short = [0xa5u8; MAP_MEMORY_DMA_PAYLOAD_BYTES - 1];
+        assert_eq!(
+            payload.encode_v2c05(kind_override, &mut short),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(short, [0xa5u8; MAP_MEMORY_DMA_PAYLOAD_BYTES - 1]);
+        assert_eq!(payload.encode(&mut short), Err(Error::BufferTooSmall));
+        assert_eq!(short, [0xa5u8; MAP_MEMORY_DMA_PAYLOAD_BYTES - 1]);
+    }
+
+    #[test]
+    fn vf_map_memory_dma_round_trip_offsets_and_short_buffers() {
+        let vf = VfMapMemoryDma {
+            map: MapMemoryDmaPayload {
+                client: 0xc1e0_000a,
+                device: 0xcaf0_0001,
+                dma: 0xcaf0_0002,
+                memory: 0xcaf0_0003,
+                offset: 0x0000_0001_2345_6000,
+                length: 0x0000_0000_0040_0000,
+                flags: 0x0001_0002,
+                dma_offset: 0x0000_0088_99aa_0000,
+            },
+            flags2: 0x1357_2468,
+            kind_override: 0x9abc_def0,
+        };
+        let mut buf = [0x55u8; VF_MAP_MEMORY_DMA_BYTES];
+        assert_eq!(vf.encode(&mut buf), Ok(()));
+        assert_eq!(idx::u32(&buf, 0x00), vf.map.client);
+        assert_eq!(idx::u32(&buf, 0x04), vf.map.device);
+        assert_eq!(idx::u32(&buf, 0x08), vf.map.dma);
+        assert_eq!(idx::u32(&buf, 0x0c), vf.map.memory);
+        assert_eq!(idx::u64(&buf, 0x10), vf.map.offset);
+        assert_eq!(idx::u64(&buf, 0x18), vf.map.length);
+        assert_eq!(idx::u32(&buf, 0x20), vf.map.flags);
+        assert_eq!(idx::u32(&buf, 0x24), vf.flags2);
+        assert_eq!(idx::u32(&buf, 0x28), vf.kind_override);
+        assert_eq!(idx::u32(&buf, 0x2c), 0);
+        assert_eq!(idx::u64(&buf, 0x30), vf.map.dma_offset);
+        assert_eq!(idx::u64(&buf, 0x38), 0);
+        assert_eq!(VfMapMemoryDma::decode(&buf), Ok(vf));
+        assert_eq!(VfMapMemoryDma::dma_offset(&buf), Ok(vf.map.dma_offset));
+
+        // set_dma_offset must update only +0x30..+0x38 and preserve surrounding bytes.
+        idx::put_u64(&mut buf, 0x38, 0xfeed_face_cafe_babe);
+        let before = buf;
+        let new_dma_offset = 0x0000_00ab_cdef_0000;
+        assert_eq!(
+            VfMapMemoryDma::set_dma_offset(&mut buf, new_dma_offset),
+            Ok(())
+        );
+        assert_eq!(&buf[..0x30], &before[..0x30]);
+        assert_eq!(&buf[0x38..], &before[0x38..]);
+        assert_eq!(VfMapMemoryDma::dma_offset(&buf), Ok(new_dma_offset));
+        let mut expected = vf;
+        expected.map.dma_offset = new_dma_offset;
+        assert_eq!(VfMapMemoryDma::decode(&buf), Ok(expected));
+
+        let mut short = [0x5au8; VF_MAP_MEMORY_DMA_BYTES - 1];
+        assert_eq!(vf.encode(&mut short), Err(Error::BufferTooSmall));
+        assert_eq!(short, [0x5au8; VF_MAP_MEMORY_DMA_BYTES - 1]);
+        assert_eq!(VfMapMemoryDma::decode(&short), Err(Error::BufferTooSmall));
+        assert_eq!(
+            VfMapMemoryDma::dma_offset(&short),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(
+            VfMapMemoryDma::set_dma_offset(&mut short, new_dma_offset),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(short, [0x5au8; VF_MAP_MEMORY_DMA_BYTES - 1]);
     }
 }

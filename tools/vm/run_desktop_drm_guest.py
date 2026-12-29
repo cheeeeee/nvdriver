@@ -380,10 +380,18 @@ def read_smoke_result(
     serial: str, errors: list[str], expected_heads: int | None = None,
 ) -> dict | None:
     prefix = "NV_RS_DESKTOP_JSON "
-    lines = [line.strip() for line in guest_console_text(serial).splitlines()]
+    start = "NV_RS_DESKTOP_VM_START"
+    records = (prefix, "NV_RS_DESKTOP_OUTPUT ", "NV_RS_DESKTOP_ROUTE ")
+    lines = [line for line in map(str.strip, guest_console_text(serial).splitlines())
+             if line == start or line.startswith(records)]
     payloads = [line[len(prefix):] for line in lines if line.startswith(prefix)]
     if len(payloads) != 1:
         errors.append(f"expected exactly one desktop smoke result, found {len(payloads)}")
+        return None
+    # A second boot can end before writing its own JSON. A start marker must
+    # precede all probe records and occur only once. Standalone snippets omit it.
+    if start in lines[1:]:
+        errors.append("desktop smoke records must belong to one guest boot")
         return None
     try:
         result = json.loads(payloads[0])
@@ -417,6 +425,8 @@ def read_smoke_result(
             errors.append(f"expected {expected_heads} virtual outputs, got {len(outputs)}")
         if expected_heads > 1:
             result["per_connector_drm"] = read_connector_probes(lines, outputs, errors)
+    if result["passed"] and result.get("nvkms_skipped") is True:
+        errors.append("desktop smoke result cannot pass with nvkms_skipped=true")
     return result
 
 

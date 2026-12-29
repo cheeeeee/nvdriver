@@ -33802,6 +33802,8 @@ mod tests {
         pool.engines[1].pci_generation = 10;
         pool.engines[1].fault_ring.enabled = true;
 
+        // This pool's rings are enabled by hand, so they are not in the count, which another test may have left above 0.
+        let serviced = SERVICED_FAULT_RINGS.swap(0, Ordering::Relaxed);
         FAULT_POLL_STOP_COUNT.with(|c| c.set(0));
         mock.with(|m| m.fail_tlb_flush = true);
         assert!(!pool.retry_retained_recovery(GPU_A, mock.pci(), 9));
@@ -33815,6 +33817,7 @@ mod tests {
         assert!(!pool.any_fault_buffer_enabled());
         pool.engines[0].clear_and_free();
         pool.engines[1].clear_and_free();
+        SERVICED_FAULT_RINGS.store(serviced, Ordering::Relaxed);
     }
 
     #[cfg(not(nv_rs_edu_guest))]

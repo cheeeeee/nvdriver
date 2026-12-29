@@ -2144,11 +2144,11 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
     assert_eq!(ctrl(&mut node, CMD_RC_GET_WATCHDOG_INFO, &mut wd), 0);
     assert_eq!(word(&wd, 0), 0);
 
-    // 2. CMD_FB_GET_GPU_CACHE_INFO (0x20801315): L2 enabled (1), bypass disabled (0).
+    // 2. CMD_FB_GET_GPU_CACHE_INFO (0x20801315): enabled, write-through, no bypass, as stock on GM107 and GV100.
     let mut cache = std::vec![0xffu8; 16];
     assert_eq!(ctrl(&mut node, CMD_FB_GET_GPU_CACHE_INFO, &mut cache), 0);
     assert_eq!(word(&cache, 0), 0);
-    assert_eq!(word(&cache, 4), 1);
+    assert_eq!(word(&cache, 4), 0);
     assert_eq!(word(&cache, 8), 0);
     assert_eq!(word(&cache, 12), 0);
 
@@ -14306,6 +14306,28 @@ fn semsurf_32bit_max_submitted_stride() {
         0xdead_beef
     );
     assert_eq!(os.kernel_read_u64(1, 0x58), Some(0x1_0000_0009));
+
+    // Stale maxSubmitted < 2^32 with lo > maxSubmitted must saturate via read_semsurf_value_in
+    // (returning 0x10, not wrapping to 0xffff_ffff_0000_0010 and spuriously firing wait=0x20).
+    os.buf[0x40..0x44].copy_from_slice(&0x10u32.to_le_bytes());
+    os.buf[0x58..0x60].copy_from_slice(&5u64.to_le_bytes());
+    wp[8..16].copy_from_slice(&0x20u64.to_le_bytes());
+    wp[16..24].copy_from_slice(&0x30u64.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        escape::RM_CONTROL,
+        &mut ctop,
+        &mut wp,
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(ctop[28..32].try_into().unwrap()), 0);
+    assert_eq!(
+        u32::from_le_bytes(os.buf[0x40..0x44].try_into().unwrap()),
+        0x10
+    );
+    assert!(node.classes.has_semsurf_waiters());
 }
 
 #[test]
@@ -17506,6 +17528,316 @@ fn p106_power_limit_request_survives_fallback_and_reset_clears_override() {
     );
 }
 
+#[test]
+fn pmgr_pwr_policy_idx_info_matches_policy_table_across_boards() {
+    use crate::rmapi::nvml_ctrl::{
+        gp100_pcie_pwr_policy_idx_info, pmgr_pwr_policy_idx_info_for_limits,
+        pmgr_pwr_policy_without_limit, PwrLimits, GP100_PCIE_16GB_PWR_LIMITS as P100,
+        LEN_PMGR_PWR_POLICY_IDX_INFO_GET as LEN,
+    };
+
+    const CMD: u32 = CMD_PMGR_PWR_POLICY_IDX_INFO_GET;
+    const P4: PwrLimits = PwrLimits {
+        min_mw: 37_500,
+        default_mw: 75_000,
+        max_mw: 75_000,
+    };
+    let boards = [
+        (0x1400_00a1, 0x1db5_10de, None, false, 2),
+        (0x1340_00a1, 0x1bb3_10de, Some(P4), false, 2),
+        (0x1300_00a1, 0x15f8_10de, Some(P100), false, 3),
+        (0x1300_00a1, 0x15f9_10de, None, false, 2),
+        (0x1370_00a1, 0x1c8c_10de, None, true, 0),
+    ];
+    for (boot0, pci_id, lim, no_limit, exp_ok) in boards {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci_id);
+        sub.facts().vbios_no_pwr_limit = no_limit;
+        if let Some(lim) = lim {
+            sub.facts().set_vbios_pwr_limits(lim);
+        }
+        let mut a618 = std::vec![0u8; 8620];
+        assert_eq!(sub.control(CMD_PMGR_PWR_POLICY_GET_INFO, &mut a618), 0);
+
+        let mut ok_count = 0;
+        for idx in 0u8..=18 {
+            let slot = a618[0x44 + idx as usize];
+            let mut req = std::vec![0xa5u8; LEN];
+            req[0..4].copy_from_slice(&[idx, 0x11, 0x22, 0x33]);
+            let orig = req.clone();
+            let st = sub.control(CMD, &mut req);
+            if slot == 0xff {
+                assert_eq!(st, status::NOT_SUPPORTED.0, "idx={idx} pci={pci_id:#x}");
+                assert_eq!(req, orig);
+            } else {
+                ok_count += 1;
+                assert_eq!(st, 0, "idx={idx} slot={slot} pci={pci_id:#x}");
+                assert_eq!(&req[0..4], &[idx, 0x11, 0x22, 0x33]);
+                let base = 0x58 + (slot as usize) * 0xe4;
+                let expected = &a618[base..base + 0xe4];
+                // Zero-filled request matches the `0x2080a618` entry byte-for-byte.
+                let mut zreq = std::vec![0u8; LEN];
+                zreq[0] = idx;
+                assert_eq!(sub.control(CMD, &mut zreq), 0);
+                assert_eq!(&zreq[4..LEN], expected);
+                // Sentinel-filled request preserves stock-untouched padding/union bytes.
+                let untouched: &[std::ops::Range<usize>] = match expected[4] {
+                    0x00 => &[
+                        1..4,
+                        7..8,
+                        0x26..0x2c,
+                        0x64..0x65,
+                        0x6e..0x70,
+                        0xac..0xad,
+                        0xaf..0xb0,
+                        0xd5..0xd8,
+                        0xdb..0xdc,
+                        0xe2..0xe4,
+                    ],
+                    0x03 => &[1..4, 7..8, 0x26..0x28, 0x2b..0xd8, 0xdb..0xdc, 0xe2..0xe4],
+                    0x0b => &[
+                        1..4,
+                        7..8,
+                        0x26..0x28,
+                        0x29..0x2c,
+                        0x33..0x34,
+                        0x35..0x36,
+                        0x3d..0xd8,
+                        0xdb..0xdc,
+                        0xe2..0xe4,
+                    ],
+                    other => panic!("unexpected policy type {other:#x}"),
+                };
+                for off in 0..0xe4 {
+                    let keep = untouched.iter().any(|r| r.contains(&off));
+                    let want = if keep { 0xa5 } else { expected[off] };
+                    assert_eq!(
+                        req[4 + off],
+                        want,
+                        "idx={idx} slot={slot} type={:#x} off={off:#x} pci={pci_id:#x}",
+                        expected[4]
+                    );
+                }
+            }
+        }
+        assert_eq!(ok_count, exp_ok, "pci={pci_id:#x}");
+        for bad in [19u8, 0xff] {
+            let mut req = std::vec![0x5au8; LEN];
+            req[0] = bad;
+            let orig = req.clone();
+            assert_eq!(sub.control(CMD, &mut req), status::NOT_SUPPORTED.0);
+            assert_eq!(req, orig);
+        }
+        for bad_len in [LEN - 1, LEN + 4] {
+            let mut buf = std::vec![0x3cu8; bad_len];
+            buf[0] = 1;
+            let orig = buf.clone();
+            assert_eq!(sub.control(CMD, &mut buf), status::INVALID_ARGUMENT.0);
+            assert_eq!(buf, orig);
+        }
+    }
+    // Version 0x20 TOTAL_GPU (e.g. Maxwell) omits +0xd8..+0xe3, leaving the exact 30 bytes
+    // observed untouched on stock (`[1..3],[7],[26..2b],[64],[6e..6f],[ac],[af],[d5..e3]`).
+    let mut dst = [0xa5u8; 0xe4];
+    super::nvml_ctrl::zero_pwr_policy_idx_written(&mut dst, 0x20, 0x00, 0);
+    super::nvml_ctrl::put_pwr_policy_idx_word(&mut dst, 0x00, 0x20, 0x20, 0x00, 0);
+    let kept: Vec<usize> = dst
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &b)| (b == 0xa5).then_some(i))
+        .collect();
+    assert_eq!(
+        kept.as_slice(),
+        &[
+            1, 2, 3, 7, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x64, 0x6e, 0x6f, 0xac, 0xaf, 0xd5,
+            0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xe0, 0xe1, 0xe2, 0xe3,
+        ]
+    );
+    assert_eq!(dst[0], 0x20);
+    // When `_nv053583rm` sees `bUseChannelIdxForStatic != 0` (`static_flag != 0`), it writes
+    // a single byte at `+0x84`, leaving `+0x85..+0x87` untouched while writing `+0x70..+0x84`
+    // and `+0x88..+0xac`.
+    let mut dst_static = [0xa5u8; 0xe4];
+    super::nvml_ctrl::zero_pwr_policy_idx_written(&mut dst_static, 0x20, 0x00, 1);
+    super::nvml_ctrl::put_pwr_policy_idx_word(&mut dst_static, 0x70, 0x11, 0x20, 0x00, 1);
+    super::nvml_ctrl::put_pwr_policy_idx_word(&mut dst_static, 0x84, 0x9988_7722, 0x20, 0x00, 1);
+    super::nvml_ctrl::put_pwr_policy_idx_word(&mut dst_static, 0x88, 0x33, 0x20, 0x00, 1);
+    let kept_static: Vec<usize> = dst_static
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &b)| (b == 0xa5).then_some(i))
+        .collect();
+    assert_eq!(
+        kept_static.as_slice(),
+        &[
+            1, 2, 3, 7, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x64, 0x6e, 0x6f, 0x85, 0x86, 0x87,
+            0xac, 0xaf, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xe0,
+            0xe1, 0xe2, 0xe3,
+        ]
+    );
+    assert_eq!(
+        (dst_static[0x70], dst_static[0x84], dst_static[0x88]),
+        (0x11, 0x22, 0x33)
+    );
+    let direct: [(fn(&mut [u8]) -> nv_rs_abi::NvStatus, _); 3] = [
+        (|b| pmgr_pwr_policy_idx_info_for_limits(P4, b), status::OK),
+        (|b| gp100_pcie_pwr_policy_idx_info(P100, b), status::OK),
+        (
+            |b| pmgr_pwr_policy_without_limit(CMD, b),
+            status::NOT_SUPPORTED,
+        ),
+    ];
+    for (handler, exp_wide) in direct {
+        let mut short = std::vec![0x3cu8; LEN - 1];
+        short[0] = 1;
+        let orig = short.clone();
+        assert_eq!(handler(&mut short), status::INVALID_PARAM_STRUCT);
+        assert_eq!(short, orig);
+        let mut wide = std::vec![0xccu8; LEN + 4];
+        wide[0..4].copy_from_slice(&[1, 0xaa, 0xbb, 0xdd]);
+        assert_eq!(handler(&mut wide), exp_wide);
+        assert_eq!(&wide[0..4], &[1, 0xaa, 0xbb, 0xdd]);
+        assert_eq!(&wide[LEN..], &[0xcc; 4]);
+    }
+}
+
+#[test]
+fn pmgr_pwr_policy_tgp_limit_arb_a629_a62b_matches_stock_across_boards() {
+    use crate::rmapi::nvml_ctrl::{
+        pmgr_pwr_policy_idx_tgp_limit_arb_input_get, pmgr_pwr_policy_idx_tgp_limit_arb_output_get,
+        pmgr_pwr_policy_without_limit,
+    };
+
+    const A629: u32 = CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_INPUT_GET;
+    const A62B: u32 = CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET;
+    let boards = [
+        (0x1400_00a1, 0x1db5_10de, false, false, 0, 2),
+        (0x1340_00a1, 0x1bb3_10de, false, false, 0, 2),
+        (0x1300_00a1, 0x15f8_10de, true, false, 1, 3),
+        (0x1300_00a1, 0x15f9_10de, false, false, 0, 2),
+        (0x1370_00a1, 0x1c8c_10de, false, true, 0, 0),
+    ];
+    for (boot0, pci_id, is_p100, no_limit, exp_a629_ok, exp_a62b_ok) in boards {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci_id);
+        sub.facts().vbios_no_pwr_limit = no_limit;
+        let mut a618 = std::vec![0u8; 8620];
+        assert_eq!(sub.control(CMD_PMGR_PWR_POLICY_GET_INFO, &mut a618), 0);
+
+        let (mut a629_ok, mut a62b_ok) = (0, 0);
+        for idx in 0u8..=18 {
+            let slot = a618[0x44 + idx as usize];
+            let mut r29 = std::vec![0xa5u8; 12];
+            r29[0] = idx;
+            r29[1] = 0xfe;
+            let orig29 = r29.clone();
+            let st29 = sub.control(A629, &mut r29);
+            assert_eq!(r29, orig29, "a629 idx={idx} pci={pci_id:#x}");
+            let want29 = if is_p100 && !no_limit && idx == 1 {
+                a629_ok += 1;
+                0
+            } else {
+                status::NOT_SUPPORTED.0
+            };
+            assert_eq!(st29, want29, "a629 idx={idx} slot={slot} pci={pci_id:#x}");
+
+            if is_p100 && !no_limit && idx == 1 {
+                for client_idx in [0x00u8, 0xff] {
+                    let mut rc = std::vec![0xa5u8; 12];
+                    rc[0] = idx;
+                    rc[1] = client_idx;
+                    let origc = rc.clone();
+                    assert_eq!(sub.control(A629, &mut rc), 0, "client={client_idx:#x}");
+                    assert_eq!(rc, origc, "client={client_idx:#x}");
+                }
+            }
+
+            let mut r2b = std::vec![0x5au8; 8];
+            r2b[0] = idx;
+            let orig2b = r2b.clone();
+            let st2b = sub.control(A62B, &mut r2b);
+            assert_eq!(r2b, orig2b, "a62b idx={idx} pci={pci_id:#x}");
+            let want2b = if slot == 0xff {
+                status::NOT_SUPPORTED.0
+            } else {
+                a62b_ok += 1;
+                0
+            };
+            assert_eq!(st2b, want2b, "a62b idx={idx} slot={slot} pci={pci_id:#x}");
+        }
+        assert_eq!(
+            (a629_ok, a62b_ok),
+            (exp_a629_ok, exp_a62b_ok),
+            "{pci_id:#x}"
+        );
+        for bad in [19u8, 0xff] {
+            let mut r29 = std::vec![0x3cu8; 12];
+            r29[0] = bad;
+            assert_eq!(sub.control(A629, &mut r29), status::NOT_SUPPORTED.0);
+            assert_eq!(&r29[1..], &[0x3c; 11]);
+            let mut r2b = std::vec![0x3cu8; 8];
+            r2b[0] = bad;
+            assert_eq!(sub.control(A62B, &mut r2b), status::NOT_SUPPORTED.0);
+            assert_eq!(&r2b[1..], &[0x3c; 7]);
+        }
+        for (cmd, len) in [(A629, 12usize), (A62B, 8usize)] {
+            for bad_len in [len - 1, len + 4] {
+                let mut buf = std::vec![0x77u8; bad_len];
+                buf[0] = 1;
+                let orig = buf.clone();
+                assert_eq!(sub.control(cmd, &mut buf), status::INVALID_ARGUMENT.0);
+                assert_eq!(buf, orig);
+            }
+        }
+    }
+    let direct: [(
+        usize,
+        fn(&mut [u8]) -> nv_rs_abi::NvStatus,
+        nv_rs_abi::NvStatus,
+    ); 6] = [
+        (
+            12,
+            |b| pmgr_pwr_policy_idx_tgp_limit_arb_input_get(false, b),
+            status::NOT_SUPPORTED,
+        ),
+        (
+            12,
+            |b| pmgr_pwr_policy_idx_tgp_limit_arb_input_get(true, b),
+            status::OK,
+        ),
+        (
+            12,
+            |b| pmgr_pwr_policy_without_limit(A629, b),
+            status::NOT_SUPPORTED,
+        ),
+        (
+            8,
+            |b| pmgr_pwr_policy_idx_tgp_limit_arb_output_get(false, b),
+            status::OK,
+        ),
+        (
+            8,
+            |b| pmgr_pwr_policy_idx_tgp_limit_arb_output_get(true, b),
+            status::OK,
+        ),
+        (
+            8,
+            |b| pmgr_pwr_policy_without_limit(A62B, b),
+            status::NOT_SUPPORTED,
+        ),
+    ];
+    for (len, handler, exp_wide) in direct {
+        let mut short = std::vec![0x99u8; len - 1];
+        short[0] = 1;
+        let orig = short.clone();
+        assert_eq!(handler(&mut short), status::INVALID_PARAM_STRUCT);
+        assert_eq!(short, orig);
+        let mut wide = std::vec![0xccu8; len + 4];
+        wide[0] = 1;
+        let orig = wide.clone();
+        assert_eq!(handler(&mut wide), exp_wide);
+        assert_eq!(wide, orig);
+    }
+}
+
 /// Runs `cmd` on a fresh subdevice of a GPU with the given `PMC_BOOT_0` and PCI device id,
 /// with a caller-filled parameter block, and returns `(status, reply)`.
 fn subdevice_control_on(boot0: u32, device_id: u16, cmd: u32, params: Vec<u8>) -> (u32, Vec<u8>) {
@@ -18350,6 +18682,27 @@ fn gv11b_clock_defaults_follow_bpmp_dvfs_policy() {
     assert_eq!(facts.live_gpc_khz, base);
     assert_eq!(facts.live_mclk_khz, 0);
     assert_eq!(facts.power_limit_mw, GV11B_PWR_LIMITS.default_mw);
+}
+
+#[test]
+fn the_l2_cache_is_write_back_only_on_the_tegra_chip() {
+    // (boot0, device id, write mode): GTX 750 Ti and Tesla V100 as stock, GV11B as NVIDIA's public source.
+    for (boot0, device_id, mode) in [
+        (0x1170_00a2, 0x1380, 0u32),
+        (0x1400_00a1, 0x1db1, 0),
+        (0x15b0_00a2, 0x15b0, 1),
+    ] {
+        let (st, reply) = subdevice_control_on(
+            boot0,
+            device_id,
+            CMD_FB_GET_GPU_CACHE_INFO,
+            std::vec![0xffu8; 16],
+        );
+        assert_eq!(st, status::OK.0, "{boot0:#x}");
+        let mut expected = [0u8; 16];
+        expected[4..8].copy_from_slice(&mode.to_le_bytes());
+        assert_eq!(reply[..], expected[..], "{boot0:#x}");
+    }
 }
 
 #[test]
@@ -21982,6 +22335,38 @@ fn gm107_throttle_reason_words_come_from_the_board() {
             status::OK.0
         );
         assert_eq!(params[..4], 0x004c_0006u32.to_le_bytes());
+    }
+}
+
+/// NVML's two clock controls answer on GM107 only, and `0x2080a079` only with a VBIOS that names
+/// the rated TDP P-state. Elsewhere the replies are those of before.
+#[test]
+fn clocks_event_reason_controls_are_those_of_gm107() {
+    use crate::rmapi::ctrl_ext4::{CMD_CLK_9014, CMD_PERF_A079};
+    let ask = |boot0: u32, points: u32| {
+        let mut gpu = Gp100Subdevice::with_chip(boot0, 0x1380_10de);
+        gpu.facts().vbios_perf_points = Some(points);
+        gpu.facts().vbios_clocks = Some(crate::rmapi::nvml_ctrl::VbiosP0Clocks {
+            base_gpc_khz: 1_019_500,
+            boost_gpc_khz: 1_084_500,
+            cuda_max_gpc_khz: 0,
+            p0_gpc_max_khz: 0,
+            p0_mclk_khz: 2_700_000,
+        });
+        let mut domain = std::vec![0u8; 648];
+        (domain[4], domain[12]) = (1, 1);
+        let mut limit = std::vec![0u8; 83972];
+        (limit[0], limit[4]) = (1, 0x3d);
+        (
+            gpu.control(CMD_CLK_9014, &mut domain),
+            gpu.control(CMD_PERF_A079, &mut limit),
+        )
+    };
+    let [ok, argument, state] = [status::OK, status::INVALID_ARGUMENT, status::INVALID_STATE];
+    assert_eq!(ask(0x1170_00a2, 0x0f), (ok.0, ok.0));
+    assert_eq!(ask(0x1170_00a2, 0x0b), (ok.0, state.0), "no rated row");
+    for boot0 in [0x1180_00a2, 0x1240_00a1, 0x1340_00a1, 0x1400_00a1] {
+        assert_eq!(ask(boot0, 0x0f), (argument.0, state.0), "{boot0:#x}");
     }
 }
 
@@ -38292,6 +38677,32 @@ fn pre_gsp_caps_node(boot0: u32, pci_id: u32) -> (Box<Node>, Call, u32, u32, u32
     (node, call, owner, device, subdevice)
 }
 
+/// `0x90e70113`, the last BBX flush: stock 580.196.07 answers `NOT_SUPPORTED` on a Tesla M10 [O].
+#[test]
+fn tesla_m10_has_no_bbx_flush_info() {
+    for (boot0, id, subsystem, want) in [
+        (0x1170_00a2, 0x13bd, 0x1160, status::NOT_SUPPORTED), // Tesla M10
+        (0x1170_00a2, 0x1380, 0, status::NOT_READY),          // GTX 750 Ti: unchanged
+        (0x1400_00a1, 0x1db5, 0x1249, status::NOT_READY),     // Tesla V100: unchanged
+    ] {
+        let (mut node, call, owner, _, subdevice) = pre_gsp_caps_node(boot0, id << 16 | 0x10de);
+        let facts = node.gpus.facts_mut(v100(0).card.gpu_id).unwrap();
+        facts.pci_subsystem_id = subsystem << 16 | 0x10de;
+        let (rc, inforom) = alloc(&mut node, &call.caller, subdevice, 0x90e7, &[]);
+        assert_eq!(rc, 0, "{id:#x}");
+        let got = capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [owner, inforom],
+            CMD_INFOROM_BBX_GET_FLUSH_INFO,
+            &mut [0; 16],
+            &mut [],
+        );
+        assert_eq!(got, want.0, "{id:#x}");
+    }
+}
+
 /// Exercise the native converter directly, without the live GSP pre-dispatch check.
 /// Stock R580 TU102/AD102 wrote eight bytes and left the header and tail intact.
 #[test]
@@ -41531,6 +41942,203 @@ fn tesla_clock_controls_switch_together_or_not_at_all() {
     }
 }
 
+#[test]
+fn tesla_perf_pstates_get_control_0x2080a0a9_matches_stock_layout() {
+    use crate::le::idx::put_u32;
+    use crate::rmapi::ctrl_ext4::CMD_PERF_A0A9 as CMD;
+    use crate::rmapi::nvml_ctrl::perf_pstates_control_tesla;
+    const LEN: usize = 17_676;
+    const FLAGS: [u8; 9] = [5, 6, 5, 6, 6, 3, 3, 5, 6];
+
+    for (ids, rom, expected_rails) in [
+        (P4_IDS, P4_ROM.prom(), 0x3u32),
+        (P40_IDS, P40_ROM.prom(), 0x1u32),
+    ] {
+        let tables = tesla_tables(&rom);
+        assert!(tables.read);
+        assert_eq!(tables.rail_mask, expected_rails);
+        let mut sub = tesla_subdevice(ids.0, ids.1, &rom);
+
+        // Cross-check against 0x2080a0a7 GET_INFO on the same subdevice.
+        let mut info_buf = std::vec![0u8; 14_988];
+        assert_eq!(
+            sub.control(CMD_PERF_PSTATES_GET_INFO, &mut info_buf),
+            status::OK.0
+        );
+
+        // Full mask (0x9: slot 0 = P8, slot 3 = P0) on sentinel-filled buffer: verifies
+        // written bytes and preserved caller mask / padding / untouched slots 1..3 & 4..31.
+        let mut buf = std::vec![0xaau8; LEN];
+        put_u32(&mut buf, 4, 0x9);
+        assert_eq!(sub.control(CMD, &mut buf), status::OK.0);
+        assert_eq!((buf[0], buf[1], buf[2], buf[3]), (0x04, 0xaa, 0xaa, 0xaa));
+        assert_eq!(word(&buf, 4), 0x9);
+        assert_eq!((buf[8], buf[9], buf[10], buf[11]), (0x30, 0xaa, 0xaa, 0xaa));
+        for (state, (slot, info_rows)) in [(0usize, 0x20usize), (3, 0x59c)].into_iter().enumerate()
+        {
+            let base = 0x0c + slot * 0x228;
+            assert_eq!((buf[base], buf[base + 1]), (3, 3));
+            assert_eq!(&buf[base + 2..base + 0x10], &[0xaa; 14]);
+            // Present voltage rails (`tables.rail_mask`, P4 = 0x3, P40 = 0x1): type=2 at +0,
+            // +1=0, logicalVoltageuV at +4 (0 per SD-4875), voltOffsetuV at +12 (0).
+            for rail in 0..4usize {
+                let vent = base + 0x10 + rail * 0x24;
+                let end = (vent + 0x24).min(base + 0x98);
+                if (expected_rails & (1u32 << rail)) != 0 {
+                    assert_eq!(
+                        (buf[vent], buf[vent + 1], buf[vent + 2], buf[vent + 3]),
+                        (2, 0, 0xaa, 0xaa)
+                    );
+                    assert_eq!(word(&buf, vent + 4), 0);
+                    assert_eq!(&buf[vent + 8..vent + 12], &[0xaa; 4]);
+                    assert_eq!(word(&buf, vent + 12), 0);
+                    assert!(buf[vent + 16..end].iter().all(|&b| b == 0xaa));
+                } else {
+                    assert!(buf[vent..end].iter().all(|&b| b == 0xaa));
+                }
+            }
+            for (dom, &fl) in FLAGS.iter().enumerate() {
+                let scale = if dom == 8 { 1 } else { 1000 };
+                let [min, max, nom] = tables.pstates[state][dom].map(|v| u32::from(v) * scale);
+                let row = base + 0x98 + dom * 0x10;
+                let irow = info_rows + dom * 0x1c;
+                assert_eq!(
+                    (buf[row], buf[row + 1], buf[row + 2], buf[row + 3]),
+                    (fl, 0xaa, 0xaa, 0xaa)
+                );
+                assert_eq!(
+                    (
+                        word(&buf, row + 4),
+                        word(&buf, row + 8),
+                        word(&buf, row + 12)
+                    ),
+                    (min, max, nom)
+                );
+                assert_eq!(
+                    (
+                        word(&info_buf, irow + 4),
+                        word(&info_buf, irow + 12),
+                        word(&info_buf, irow + 20)
+                    ),
+                    (min, max, nom)
+                );
+            }
+            assert!(buf[base + 0x98 + 9 * 0x10..base + 0x228]
+                .iter()
+                .all(|&b| b == 0xaa));
+        }
+        for slot in (0..32).filter(|&s| s != 0 && s != 3) {
+            let base = 0x0c + slot * 0x228;
+            assert!(buf[base..base + 0x228].iter().all(|&b| b == 0xaa));
+        }
+
+        // Subset masks (P8-only 0x1, P0-only 0x8) and empty mask (0x0): only selected slots write.
+        for mask in [0u32, 1, 8] {
+            let mut sub_buf = std::vec![0x55u8; LEN];
+            put_u32(&mut sub_buf, 4, mask);
+            assert_eq!(sub.control(CMD, &mut sub_buf), status::OK.0);
+            assert_eq!(
+                (sub_buf[0], word(&sub_buf, 4), sub_buf[8]),
+                (0x04, mask, 0x30)
+            );
+            assert_eq!(
+                (&sub_buf[1..4], &sub_buf[9..12]),
+                (&[0x55; 3][..], &[0x55; 3][..])
+            );
+            if mask == 0 {
+                assert!(sub_buf[0x0c..].iter().all(|&b| b == 0x55));
+            }
+            for slot in [0usize, 3] {
+                let base = 0x0c + slot * 0x228;
+                if (mask & (1u32 << slot)) != 0 {
+                    assert_eq!((sub_buf[base], sub_buf[base + 1]), (3, 3));
+                    assert_eq!((sub_buf[base + 0x10], sub_buf[base + 0x98]), (2, FLAGS[0]));
+                } else {
+                    assert!(sub_buf[base..base + 0x228].iter().all(|&b| b == 0x55));
+                }
+            }
+        }
+
+        // Out-of-mask bits (including valid+invalid 0xb and high bits) -> INVALID_ARGUMENT untouched.
+        for bad_mask in [0x2u32, 0x4, 0xb, 0x10, 0x8000_0000, 0xffff_fff0] {
+            let mut bad = std::vec![0x77u8; LEN];
+            put_u32(&mut bad, 4, bad_mask);
+            let before = bad.clone();
+            assert_eq!(sub.control(CMD, &mut bad), status::INVALID_ARGUMENT.0);
+            assert_eq!(bad, before);
+        }
+
+        // Short and oversized buffers: RM enforces exact 17676 B; direct handler accepts >= 17676 B.
+        let mut short = std::vec![0x33u8; LEN - 1];
+        let short_before = short.clone();
+        assert_eq!(sub.control(CMD, &mut short), status::INVALID_ARGUMENT.0);
+        assert_eq!(
+            perf_pstates_control_tesla(&tables, &mut short),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(short, short_before);
+
+        let mut over = std::vec![0x44u8; LEN + 4];
+        put_u32(&mut over, 4, 0x8);
+        let over_before = over.clone();
+        assert_eq!(sub.control(CMD, &mut over), status::INVALID_ARGUMENT.0);
+        assert_eq!(over, over_before);
+        assert_eq!(perf_pstates_control_tesla(&tables, &mut over), status::OK);
+        assert_eq!(&over[LEN..], &[0x44; 4]);
+
+        // Coupled switch-off (missing gpc_mask, vbios_clocks, or vbios_tesla_clocks) untouched.
+        let mut bare = std::vec![0x99u8; LEN];
+        put_u32(&mut bare, 4, 0x9);
+        let bare_before = bare.clone();
+        sub.facts().gpc_mask = None;
+        assert_eq!(sub.control(CMD, &mut bare), status::INVALID_STATE.0);
+        assert_eq!(bare, bare_before);
+        sub.facts().gpc_mask = Some(0xf);
+        sub.facts().vbios_clocks = None;
+        assert_eq!(sub.control(CMD, &mut bare), status::INVALID_STATE.0);
+        assert_eq!(bare, bare_before);
+        sub.facts().vbios_tesla_clocks = None;
+        assert_eq!(sub.control(CMD, &mut bare), status::INVALID_STATE.0);
+        assert_eq!(bare, bare_before);
+    }
+
+    // Rail-mask boundaries (0, 0xf, high bits masked to 4 rails): rail 3 ends at +0x8c < +0x98.
+    let mut custom = tesla_tables(&P40_ROM.prom());
+    for (rail_mask, active_rails) in [(0u32, 0u32), (0xf, 0xf), (0xffff_ffff, 0xf)] {
+        custom.rail_mask = rail_mask;
+        let mut rbuf = std::vec![0xbbu8; LEN];
+        put_u32(&mut rbuf, 4, 0x1);
+        assert_eq!(perf_pstates_control_tesla(&custom, &mut rbuf), status::OK);
+        let base = 0x0c;
+        assert_eq!(rbuf[base + 0x98], FLAGS[0]);
+        for rail in 0..4usize {
+            let vent = base + 0x10 + rail * 0x24;
+            let end = (vent + 0x24).min(base + 0x98);
+            if (active_rails & (1u32 << rail)) != 0 {
+                assert_eq!((rbuf[vent], rbuf[vent + 1]), (2, 0));
+                assert_eq!((word(&rbuf, vent + 4), word(&rbuf, vent + 12)), (0, 0));
+                assert!(rbuf[vent + 16..end].iter().all(|&b| b == 0xbb));
+            } else {
+                assert!(rbuf[vent..end].iter().all(|&b| b == 0xbb));
+            }
+        }
+    }
+
+    // Non-P4/P40 GP102, non-P4 GP104, and GV100 stay on ctrl_ext4 INVALID_STATE untouched.
+    for (pmc, dev) in [
+        (0x1320_00a1u32, 0x1b06_10deu32),
+        (0x1340_00a1, 0x1b80_10de),
+        (0x1400_00a1, 0x1db5_10de),
+    ] {
+        let mut other = tesla_subdevice(pmc, dev, &P40_ROM.prom());
+        let mut buf = std::vec![0x66u8; LEN];
+        put_u32(&mut buf, 4, 0x9);
+        let before = buf.clone();
+        assert_eq!(other.control(CMD, &mut buf), status::INVALID_STATE.0);
+        assert_eq!(buf, before);
+    }
+}
+
 /// `0x20809019` gives the mask of active GPCs. Without that mask all replies stay those of a board
 /// without the tables, also on a P40.
 #[test]
@@ -41704,6 +42312,148 @@ fn tesla_p4_clock_steps_match_stock() {
         &mut faulted,
     );
     assert!(faulted.read && !faulted.clock_steps_read);
+}
+
+#[test]
+fn tesla_p4_clk_progs_control_matches_stock_0x2080901f() {
+    use crate::le::idx::{put_u16, put_u32};
+    use crate::rmapi::ctrl_ext4::CMD_CLK_901F;
+    const PROG_OFF: usize = 0xc00;
+    const SUB: (u8, u8, u8, u8) = (3, 4, 2, 2);
+    const STRIDE: usize = 5 + 3 * 4 + 2 * 2;
+    let mut rom = P4_ROM.prom();
+    #[rustfmt::skip]
+    let mut entries = std::vec![
+        (0x11, 405), (0x01, 405), (0x01, 810), (0x81, 2505), (0x81, 3003), (0xa0, 3822),
+        (0x12, 810), (0x02, 1), (0x02, 2), (0x02, 3), (0x02, 3), (0x22, 3695), (0x22, 3417),
+    ];
+    entries.resize(33, (0x00, 0));
+    write_clock_prog_table(&mut rom, PROG_OFF, SUB, &entries);
+    let set_sub = |rom: &mut [u8], idx: usize, s: usize, dom: u8, word: u16| {
+        let at = PROG_OFF + 8 + idx * STRIDE + 5 + s * 3;
+        rom[at] = dom;
+        put_u16(rom, at + 1, word);
+    };
+    set_sub(&mut rom, 0, 0, 0x04, 810 | 0xc000);
+    for (idx, g) in [(1, 1u16), (2, 2), (3, 3), (4, 3)] {
+        set_sub(&mut rom, idx, 0, 0x08, g);
+    }
+    set_sub(&mut rom, 5, 0, 0x01, 0x0561);
+    set_sub(&mut rom, 5, 1, 0x03, 0x005a);
+
+    let mut p4 = tesla_subdevice(P4_IDS.0, P4_IDS.1, &rom);
+    assert!(p4.facts().tesla_clocks().is_some_and(|c| c.clk_progs_read));
+    let call_mask = |sub: &mut Gp100Subdevice, mask: [u32; 8], st: u32| {
+        let mut buf = std::vec![0xa5u8; 19_416];
+        for (w, word) in mask.into_iter().enumerate() {
+            put_u32(&mut buf, 4 + w * 4, word);
+        }
+        let hdr = buf[1..0x24].to_vec();
+        assert_eq!(sub.control(CMD_CLK_901F, &mut buf), st);
+        assert_eq!((buf[0], &buf[1..0x24]), (0xff, hdr.as_slice()));
+        buf
+    };
+    fn slot(buf: &[u8], idx: usize) -> &[u8] {
+        &buf[0x24 + idx * 0x4c..0x24 + (idx + 1) * 0x4c]
+    }
+    // Independent raw-byte stock 580.178.04 expectations for master-table, master-ratio, and slave.
+    let raw_entry = |kind: u8, sl_off: usize, slaves: &[u8]| {
+        let mut e = [0xa5u8; 0x4c];
+        (e[0], e[1]) = (kind, kind);
+        if kind == 3 || kind == 4 {
+            e[8..0x30].fill(0);
+            e[sl_off..sl_off + slaves.len()].copy_from_slice(slaves);
+        }
+        e
+    };
+    #[rustfmt::skip]
+    const E0_SL: [u8; 24] = [
+        4, 0, 0x2a, 3, 0xff, 0, 0xff, 0x3f, 0xff, 0, 0xff, 0x3f,
+        0xff, 0, 0xff, 0x3f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    ];
+    #[rustfmt::skip]
+    const E5_SL: [u8; 12] = [1, 0x61, 3, 0x5a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    let (ok, inv) = (status::OK.0, status::INVALID_DATA.0);
+    let got = call_mask(&mut p4, [u32::MAX, 1, 0, 0, 0, 0, 0, 0], ok);
+    assert_eq!(slot(&got, 0), &raw_entry(4, 0x32, &E0_SL));
+    for (idx, g) in [(1, 1u8), (2, 2), (3, 3), (4, 3)] {
+        let mut sl = E0_SL;
+        (sl[0], sl[2], sl[3]) = (8, g, 0);
+        assert_eq!(slot(&got, idx), &raw_entry(4, 0x32, &sl));
+    }
+    assert_eq!(slot(&got, 5), &raw_entry(3, 0x31, &E5_SL));
+    for i in 6..=12 {
+        assert_eq!(slot(&got, i), &raw_entry(1, 0, &[]));
+    }
+    for i in 13..33 {
+        assert_eq!(slot(&got, i), &raw_entry(3, 0x31, &[0xff; 12]));
+    }
+    let unt = |b: &[u8]| b.iter().all(|&x| x == 0xa5);
+    assert!(unt(&got[0x24 + 33 * 0x4c..]));
+    let part = call_mask(&mut p4, [0x61, 1, 0, 0, 0, 0, 0, 0], ok);
+    for i in 0..255 {
+        let want = if matches!(i, 0 | 5 | 6 | 32) {
+            slot(&got, i)
+        } else {
+            &[0xa5; 0x4c][..]
+        };
+        assert_eq!(slot(&part, i), want);
+    }
+    // Empty, bit-255-ignored, out-of-range, and mixed valid+invalid masks leave all entries untouched.
+    for (mask, st) in [
+        ([0; 8], ok),
+        ([0, 0, 0, 0, 0, 0, 0, 1 << 31], ok),
+        ([0, 2, 0, 0, 0, 0, 0, 0], inv),
+        ([0x21, 2, 0, 0, 0, 0, 0, 0], inv),
+        ([0, 0, 1, 0, 0, 0, 0, 0], inv),
+        ([0, 0, 0, 0, 0, 0, 0, 1 << 30], inv),
+    ] {
+        assert!(unt(&call_mask(&mut p4, mask, st)[0x24..]));
+    }
+    // Full BOARDOBJGRP_E255 (255 entries, indices 0..=254) capacity + P40 routing check.
+    let (mut rom255, mut e255) = (P40_ROM.prom(), entries.clone());
+    rom255.resize(0x2800, 0);
+    e255.resize(255, (0x00, 0));
+    e255[254] = (0x11, 405);
+    write_clock_prog_table(&mut rom255, PROG_OFF, SUB, &e255);
+    set_sub(&mut rom255, 254, 0, 0x04, 810);
+    let mut p40_255 = tesla_subdevice(P40_IDS.0, P40_IDS.1, &rom255);
+    let c255 = p40_255.facts().tesla_clocks().unwrap();
+    assert!(c255.clk_progs_read && c255.clk_prog_count == 255);
+    let g255 = call_mask(&mut p40_255, [1, 0, 1, 0, 0, 0, 0, 1 << 30], ok);
+    assert_eq!(slot(&g255, 64), &raw_entry(3, 0x31, &[0xff; 12]));
+    assert_eq!(slot(&g255, 254), &raw_entry(4, 0x32, &E0_SL));
+
+    let mut short = std::vec![0xa5u8; 19_415];
+    assert!(p4.control(CMD_CLK_901F, &mut short) == status::INVALID_ARGUMENT.0 && unt(&short));
+    // Fault entry 5 sub 0 and entry 32 sub 3 (sub_off=0xeb6, high byte of ratio u16 in 0xeb8).
+    let sub_addr = 0x30_0000 + ((PROG_OFF + 8 + 5 * STRIDE + 5) & !3) as u64;
+    let hi_addr = 0x30_0000 + (PROG_OFF + 8 + 32 * STRIDE + 5 + 3 * 3 + 2) as u64;
+    use super::nvml_ctrl::{read_prom_vbios_tesla_clocks as rd_clocks, VbiosTeslaClocks};
+    for addr in [sub_addr, hi_addr] {
+        for fail in [None, Some(0xbad0_0100)] {
+            let mut r = tesla_try_reader(&rom);
+            let mut f = VbiosTeslaClocks::EMPTY;
+            rd_clocks(|a| if a == addr { fail } else { r(a) }, &mut f);
+            assert!(f.read && f.clock_steps_read && !f.clk_progs_read);
+            assert!((f.clk_prog_count, f.clk_progs[0][0]) == (0, 0));
+        }
+    }
+    #[rustfmt::skip]
+    let bads = [(PROG_OFF + 5, 7u8), (PROG_OFF + 8 + 13 * STRIDE, 3), (PROG_OFF + 8 + 13 * STRIDE, 0x30)];
+    for (off, val) in bads {
+        let mut bad_rom = rom.clone();
+        bad_rom[off] = val;
+        let t = tesla_tables(&bad_rom);
+        assert!(t.read && !t.clk_progs_read && t.clk_prog_count == 0 && t.clk_progs[0][0] == 0);
+    }
+    p4.facts().props.is_virtual = true;
+    #[rustfmt::skip]
+    let fallbacks = [p4, tesla_subdevice(P4_IDS.0, P4_IDS.1, &P4_ROM.prom()), Gp100Subdevice::with_chip(0x1400_00a1, 0x1db4_10de)];
+    for mut sub in fallbacks {
+        let mut buf = std::vec![0xa5u8; 19_416];
+        assert!(sub.control(CMD_CLK_901F, &mut buf) == ok && buf.iter().all(|&b| b == 0xa5));
+    }
 }
 
 fn p4_nafll_rom() -> std::vec::Vec<u8> {
@@ -42107,6 +42857,141 @@ fn tesla_p40_clock_steps_and_parser_edges() {
     assert_eq!(buf, expected);
 }
 
+#[test]
+fn tesla_p4_and_p40_therm_monitors_info() {
+    use super::ctrl_ext4::CMD_THERM_8543 as CMD;
+    use super::nvml_ctrl::{
+        read_prom_vbios_tesla_clocks as rd, therm_monitors_info_tesla as info, VbiosTeslaClocks,
+    };
+    const OFF: u32 = 0xd80;
+    let patch = |rom: &mut Vec<u8>, ptr: u32, table: &[u8]| {
+        rom[TeslaRom::PERF_TOKEN + 0x94..TeslaRom::PERF_TOKEN + 0x98]
+            .copy_from_slice(&ptr.to_le_bytes());
+        if !table.is_empty() {
+            rom[ptr as usize..ptr as usize + table.len()].copy_from_slice(table);
+        }
+    };
+    let call = |ids: (u32, u32), rom: &[u8], fill: u8| {
+        let mut buf = std::vec![fill; 76];
+        let st = tesla_subdevice(ids.0, ids.1, rom).control(CMD, &mut buf);
+        (st, buf)
+    };
+    let rolled_back = |t: &VbiosTeslaClocks| {
+        assert!(t.read && !t.therm_monitors_read && t.therm_monitor_mask == 0);
+        assert!(t.therm_monitors.iter().all(|m| *m == [0, 0]));
+    };
+
+    // 1. Exact Tesla P4 VBIOS Thermal Monitor Table 1.0 (`board.rom` BIT 'P' +0x94 -> 0x30904):
+    // 4 entries, all class_id 0xff (INVALID) -> empty E32 group (`mask=0`, `utilsClkFreqKhz=0`).
+    let mut p4_rom = P4_ROM.prom();
+    let p4_tbl = [0x10, 4, 2, 4, 0xff, 0, 0xff, 0, 0xff, 0, 0xff, 0];
+    patch(&mut p4_rom, OFF, &p4_tbl);
+    let (st, buf) = call(P4_IDS, &p4_rom, 0x5a);
+    let mut want_empty = std::vec![0x5au8; 76];
+    want_empty[0] = 0xff;
+    want_empty[4..12].fill(0);
+    assert_eq!((st, buf), (0, want_empty));
+
+    // 2. Tesla P40 active entries (0: 0x00/2, 3: 0x0b/7, 31: 0x01/0; hsz=6, esz=4; skips 0xff/0x0c).
+    let mut tbl = std::vec![0x11, 6, 4, 32, 0xaa, 0xbb];
+    for idx in 0..32u8 {
+        tbl.extend_from_slice(&match idx {
+            0 => [0x00, 0x02, 0x11, 0x22],
+            1 => [0x0c, 0x05, 0, 0],
+            3 => [0x0b, 0x07, 0x33, 0x44],
+            31 => [0x01, 0x00, 0x55, 0x66],
+            _ => [0xff, 0x00, 0, 0],
+        });
+    }
+    let mut p40_rom = P40_ROM.prom();
+    patch(&mut p40_rom, OFF, &tbl);
+    let (st, active_buf) = call(P40_IDS, &p40_rom, 0xa5);
+    let mut want_active = std::vec![0xa5u8; 76];
+    want_active[0] = 0xff;
+    want_active[4..12].copy_from_slice(&[9, 0, 0, 0x80, 0xe0, 0xa5, 1, 0]);
+    for (off, pair) in [(0x0c, [1, 2]), (0x12, [12, 7]), (0x4a, [2, 0])] {
+        want_active[off..off + 2].copy_from_slice(&pair);
+    }
+    assert_eq!((st, active_buf), (0, want_active));
+
+    // 3. Absent ptr (`0`), short BIT 'P' (0x94 < 0x98, no read of 0x30_0394), `ecnt == 0`,
+    // `ecnt == 34` with trailing 0xff at slots >= 32, and expansion-ROM delta (`0x1100 -> 0x1900`).
+    let zero_ptr = tesla_tables(&P4_ROM.prom());
+    assert!(zero_ptr.read && zero_ptr.therm_monitors_read && zero_ptr.therm_monitor_mask == 0);
+    let mut short_tok = P4_ROM.prom();
+    short_tok[0x114..0x116].copy_from_slice(&0x94u16.to_le_bytes());
+    let (mut short_t, mut inner) = (VbiosTeslaClocks::EMPTY, tesla_try_reader(&short_tok));
+    let mut no_read_94 = |a: u64| {
+        assert_ne!(a, 0x30_0394);
+        inner(a)
+    };
+    rd(&mut no_read_94, &mut short_t);
+    assert!(short_t.read && short_t.therm_monitors_read && short_t.therm_monitor_mask == 0);
+    let (mut ecnt0, mut trail_rom, mut exp_rom) = (P4_ROM.prom(), P4_ROM.prom(), P4_ROM.prom());
+    patch(&mut ecnt0, OFF, &[0x10, 4, 2, 0]);
+    let ecnt0_t = tesla_tables(&ecnt0);
+    assert!(ecnt0_t.therm_monitors_read && ecnt0_t.therm_monitor_mask == 0);
+    let mut trail_ff = std::vec![0x10, 4, 2, 34, 0x00, 0x04];
+    trail_ff.extend(std::iter::repeat_n([0xff, 0], 33).flatten());
+    patch(&mut trail_rom, OFF, &trail_ff);
+    let trail_t = tesla_tables(&trail_rom);
+    assert!(trail_t.read && trail_t.therm_monitors_read && trail_t.therm_monitor_mask == 1);
+    assert_eq!(trail_t.therm_monitors[0], [1, 4]);
+    exp_rom.resize(0x2000, 0);
+    for (img, blks, kind, last) in [(0usize, 8u8, 0u8, 0u8), (0x1000, 4, 3, 0x80)] {
+        exp_rom[img..img + 2].copy_from_slice(&[0x55, 0xaa]);
+        exp_rom[img + 0x18..img + 0x20].copy_from_slice(&[0x1c, 0, 0, 0, b'P', b'C', b'I', b'R']);
+        exp_rom[img + 0x2c..img + 0x32].copy_from_slice(&[blks, 0, 0, 0, kind, last]);
+    }
+    patch(&mut exp_rom, 0x1100, &[]);
+    exp_rom[0x1900..0x1906].copy_from_slice(&[0x10, 4, 2, 1, 0x02, 0x05]);
+    let exp_t = tesla_tables(&exp_rom);
+    assert!(exp_t.read && exp_t.therm_monitors_read && exp_t.therm_monitor_mask == 1);
+    assert_eq!(exp_t.therm_monitors[0], [3, 5]);
+
+    // 4. Malformed tables, OOB base/extent, & mid-table PROM faults fail closed with full rollback.
+    let mut bad_idx32 = std::vec![0x10, 4, 2, 33];
+    bad_idx32.extend(std::iter::repeat_n([0xff, 0], 32).flatten());
+    bad_idx32.extend_from_slice(&[0x00, 0x01]);
+    let p40_base = tesla_tables(&p40_rom);
+    assert!(p40_base.therm_monitors_read && p40_base.therm_monitor_mask != 0);
+    let bad_cases: [(u32, &[u8]); 6] = [
+        (OFF, &[0x20, 4, 2, 1, 0, 0]),
+        (OFF, &[0x10, 3, 2, 1, 0, 0]),
+        (OFF, &[0x10, 4, 1, 1, 0, 0]),
+        (OFF, &bad_idx32),
+        (0x000f_fffe, &[]),
+        (0x000f_fff8, &[]),
+    ];
+    for (ptr, bad) in bad_cases {
+        let mut rom = P40_ROM.prom();
+        if ptr == 0x000f_fff8 {
+            rom.resize(0x10_0000, 0);
+            rom[0x000f_fff8..0x000f_fffc].copy_from_slice(&[0x10, 4, 2, 4]);
+        }
+        patch(&mut rom, ptr, bad);
+        let mut stale = p40_base;
+        rd(tesla_try_reader(&rom), &mut stale);
+        rolled_back(&stale);
+        assert_eq!(call(P40_IDS, &rom, 0x3c), (0x56, std::vec![0x3c; 76]));
+    }
+    let fault_addr = 0x30_0000 + (OFF + 4) as u64;
+    for failure in [None, Some(0xbad0_0100)] {
+        let (mut stale, mut r) = (p40_base, tesla_try_reader(&p40_rom));
+        rd(|a| if a == fault_addr { failure } else { r(a) }, &mut stale);
+        rolled_back(&stale);
+    }
+
+    // 5. Short buffer -> `INVALID_PARAM_STRUCT` untouched; non-Tesla board -> `NOT_SUPPORTED`.
+    let mut short_buf = [0x7eu8; 75];
+    assert_eq!(info(&p40_base, &mut short_buf).0, 0x3a);
+    assert!(short_buf.iter().all(|&b| b == 0x7e));
+    assert_eq!(
+        call((0x1340_00a1, 0x1bb0_10de), &p40_rom, 0x2b),
+        (0x56, std::vec![0x2b; 76])
+    );
+}
+
 fn tesla_tables_need_every_read_of(rom: &[u8]) {
     let mut reads = 0usize;
     let mut count = tesla_try_reader(rom);
@@ -42118,16 +43003,18 @@ fn tesla_tables_need_every_read_of(rom: &[u8]) {
         },
         &mut tables,
     );
-    assert!(tables.read && reads > 0);
+    assert!(tables.read && tables.therm_monitors_read && reads > 0);
     for failure in [None, Some(0xbad0_0100)] {
         for failing in 0..reads {
             let mut inner = tesla_try_reader(rom);
             let mut index = 0usize;
+            let mut fault_addr = 0u64;
             super::nvml_ctrl::read_prom_vbios_tesla_clocks(
                 |address| {
                     index += 1;
                     let word = inner(address);
                     if index == failing + 1 {
+                        fault_addr = address;
                         failure
                     } else {
                         word
@@ -42135,7 +43022,15 @@ fn tesla_tables_need_every_read_of(rom: &[u8]) {
                 },
                 &mut tables,
             );
-            assert!(!tables.read, "read {failing} of {reads}, {failure:x?}");
+            let optional_therm = fault_addr == 0x30_0000 + (TeslaRom::PERF_TOKEN + 0x94) as u64;
+            assert_eq!(
+                tables.read, optional_therm,
+                "read {failing} ({fault_addr:#x})"
+            );
+            assert!(
+                !tables.therm_monitors_read,
+                "read {failing} ({fault_addr:#x})"
+            );
         }
     }
     super::nvml_ctrl::read_prom_vbios_tesla_clocks(tesla_try_reader(rom), &mut tables);
@@ -45193,4 +46088,496 @@ fn vbios_volt_policies_match_stock_tesla_p4_0x2080b209() {
     }
     let mut empty = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
     assert_eq!(empty.control(CMD, &mut out), status::NOT_SUPPORTED.0);
+}
+
+#[test]
+fn semsurf_slot_mode_reconstruct_and_status_helpers() {
+    use super::gpu::*;
+    use super::memory::{MappingContext, OsMemory, OsToken};
+    use super::status::*;
+    use nv_rs_abi::NvStatus;
+
+    const {
+        assert!(SEMSURF_WAITERS_PER_CLIENT == 128 && MAX_SEMSURF_WAITERS == 512);
+        assert!(SEMSURF_KERNEL_WAITER_RESERVE == 128 && MAX_BUFFERED_RESCAN_SLOTS == 128);
+        assert!(MAX_UNBUFFERED_RESCAN_SLOTS == 64 && MAX_UNBUFFERED_RESCAN_SLOTS_ON_FAILURE == 8);
+        assert!(MAX_SPLIT_ROLLBACK_SCAN_SLOTS == 16);
+    }
+    assert!(ThresholdRescanResult::Complete != ThresholdRescanResult::Paused(0));
+
+    for bits in 0u8..8 {
+        let (a, b, c) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+        assert_eq!(semsurf_uses_64bit_slot(a, b, c), a || (!b && !c));
+    }
+    for (m, lo, want) in [
+        (0x2_0000_0050, 0x20, 0x2_0000_0020),
+        (0x2_0000_0010, 0xffff_fffe, 0x1_ffff_fffe),
+        (5, 0x10, 0x10),
+        (u64::MAX, u32::MAX, u64::MAX),
+    ] {
+        assert_eq!(reconstruct_split_64(m, lo), want);
+    }
+
+    for st in [BUSY_RETRY, NO_MEMORY] {
+        assert!(is_transient_semsurf_status(st) && !is_permanent_semsurf_waiter_error(st));
+        assert!(semsurf_threshold_needs_retry(st, u64::MAX));
+    }
+    assert!(
+        !is_transient_semsurf_status(OK)
+            && !is_permanent_semsurf_waiter_error(OK)
+            && !semsurf_threshold_needs_retry(OK, 0)
+    );
+    let perms = [
+        INVALID_STATE,
+        NOT_SUPPORTED,
+        INSUFFICIENT_RESOURCES,
+        OBJECT_NOT_FOUND,
+        INVALID_OBJECT_HANDLE,
+        INVALID_ARGUMENT,
+        OUT_OF_RANGE,
+        INVALID_INDEX,
+    ];
+    for p in perms {
+        assert!(!is_transient_semsurf_status(p) && is_permanent_semsurf_waiter_error(p));
+        assert!(
+            semsurf_threshold_needs_retry(p, 42) && !semsurf_threshold_needs_retry(p, u64::MAX)
+        );
+    }
+
+    type R<T> = Result<T, NvStatus>;
+    struct RetryOs(bool, usize, NvStatus, usize, Option<u64>);
+    impl OsMemory for RetryOs {
+        fn alloc_pages(&mut self, _: u32, _: u64, _: u64, _: bool, _: u32, _: i32) -> R<OsToken> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {}
+        fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> R<()> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+        fn user_map(&mut self, _: OsToken, _: u64, _: u32, _: u64, _: u32) -> R<u64> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn user_unmap(&mut self, _: OsToken, _: u64) {}
+        fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+            None
+        }
+        fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> R<OsToken> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool) -> R<OsToken> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn flush_gpu_cache(&mut self, _: u32) -> R<()> {
+            Ok(())
+        }
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> R<u64> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+        fn kernel_write_retries_busy(&self) -> bool {
+            self.0
+        }
+        fn kernel_write(&mut self, _: u32, _: OsToken, _: u64, src: &[u8]) -> NvStatus {
+            self.3 += 1;
+            if self.1 > 0 {
+                self.1 -= 1;
+                return status::BUSY_RETRY;
+            }
+            if self.2 == status::OK {
+                self.4 = Some(u64::from_le_bytes(src.try_into().unwrap()));
+            }
+            self.2
+        }
+    }
+
+    let (ok, busy, bad) = (status::OK, status::BUSY_RETRY, status::INVALID_STATE);
+    for (rb, bc, fin, want_st, want_n, want_v) in [
+        (false, 3, ok, ok, 4, Some(0xdead_beef)),
+        (false, 4, ok, busy, 4, None),
+        (true, 1, ok, busy, 1, None),
+        (false, 0, bad, bad, 1, None),
+    ] {
+        let mut os = RetryOs(rb, bc, fin, 0, None);
+        assert_eq!(
+            write_semsurf_threshold(&mut os, 0, 1, 0x10, 0xdead_beef),
+            want_st
+        );
+        assert_eq!((os.3, os.4), (want_n, want_v));
+    }
+}
+
+#[test]
+fn semsurf_waiter_mask_pop_order_and_pending_thresholds() {
+    use super::gpu::*;
+
+    let mut mask: SemSurfWaiterMask = [0; MAX_SEMSURF_WAITERS.div_ceil(64)];
+    for slot in [0, 63, 64, 127, MAX_SEMSURF_WAITERS - 1] {
+        assert!(!waiter_mask_contains(&mask, slot));
+        waiter_mask_insert(&mut mask, slot);
+        assert!(waiter_mask_contains(&mask, slot));
+        waiter_mask_remove(&mut mask, slot);
+        assert!(!waiter_mask_contains(&mask, slot));
+    }
+    waiter_mask_insert(&mut mask, MAX_SEMSURF_WAITERS);
+    assert!(!waiter_mask_contains(&mask, MAX_SEMSURF_WAITERS));
+    waiter_mask_remove(&mut mask, MAX_SEMSURF_WAITERS);
+
+    let mk = |wait_val, order| SemSurfWaiter {
+        semsurf_id: 1,
+        gpu: 0,
+        client: 1,
+        handle: 1,
+        index: 0,
+        wait_val,
+        new_val: 0,
+        notify_handle: 0,
+        callback_fn: 0,
+        callback_arg: 0,
+        os_record: 0,
+        order,
+        threshold_pending: false,
+    };
+    let mut waiters = [None; 130];
+    for (slot, wv, ord) in [(70, 20, 1), (5, 10, 3), (129, 10, 2), (64, 10, 2)] {
+        waiters[slot] = Some(mk(wv, ord));
+    }
+    for slot in [70, 5, 129, 64, 99] {
+        waiter_mask_insert(&mut mask, slot);
+    }
+    // Slot 99 is None and cleared; order is (wait_val, order, slot_idx).
+    for want in [Some(64), Some(129), Some(5), Some(70), None] {
+        assert_eq!(pop_next_ready_semsurf_waiter(&waiters, &mut mask), want);
+        if let Some(s) = want {
+            assert!(!waiter_mask_contains(&mask, s));
+        }
+    }
+    assert!(!waiter_mask_contains(&mask, 99));
+
+    let mut q: PendingSemSurfThresholds = PendingSemSurfThresholds::default();
+    assert!(q.is_empty() && q.front().is_none());
+    q.finish_front(false);
+    let t = |pages, slot_index| PendingSemSurfThreshold { pages, slot_index };
+    assert!(q.reserve_extra(4));
+    crate::rmapi::slab::without_growth(|| {
+        for (p, i, ok) in [
+            (1, 0, true),
+            (2, 1, true),
+            (1, 2, true),
+            (3, 3, true),
+            (4, 4, false),
+        ] {
+            assert_eq!(q.push(t(p, i)), ok);
+        }
+    });
+    assert!(q.len() == 4 && q.contains(t(2, 1)) && !q.contains(t(4, 4)));
+    assert_eq!(q.front(), Some(t(1, 0)));
+    q.finish_front(true);
+    assert_eq!(q.front(), Some(t(2, 1)));
+    q.remove_backing(1);
+    assert!(q.len() == 2 && q.front() == Some(t(2, 1)));
+    q.finish_front(false);
+    assert_eq!(q.front(), Some(t(3, 3)));
+    q.remove_backing(3);
+    assert!(q.is_empty() && q.front().is_none());
+}
+
+#[test]
+fn therm_8545_slowdown_factor_domain_map_and_bar0_decode() {
+    use crate::le::idx::put_u32;
+    use crate::rmapi::ctrl_ext4::CMD_THERM_8545 as CMD;
+    use crate::rmapi::nvml_ctrl::therm_slowdown_factor_with_regs as eval;
+    use nv_rs_abi::NvStatus;
+
+    let call = |sub: &mut Gp100Subdevice, dom: u32| -> (u32, u32, u32) {
+        let mut p = std::vec![0u8; 12];
+        put_u32(&mut p, 0, dom);
+        (sub.control(CMD, &mut p), word(&p, 4), word(&p, 8))
+    };
+    let (mut p4, mut gv100) = (
+        Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de),
+        Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de),
+    );
+    let cases = [
+        (
+            &mut p4,
+            [0, 0x1000, 0x8000, 0x2000],
+            [1, 4, 0x10, 0x4000, !0],
+        ),
+        (
+            &mut gv100,
+            [0, 1, 4, 0x2000],
+            [0x1000, 0x8000, 0x10, 0x4000, !0],
+        ),
+    ];
+    for (sub, ok_doms, skip_doms) in cases {
+        for dom in ok_doms {
+            assert_eq!(call(sub, dom), (0, 0x100, 0x100));
+        }
+        for dom in skip_doms {
+            assert_eq!(call(sub, dom), (0, 1, 1));
+        }
+    }
+    let mut ga102 = Gp100Subdevice::with_chip(0x1720_00a1, 0x2206_10de);
+    assert_eq!(call(&mut ga102, 0x1000), (0, 0x100, 0x100)); // GSP-RM keeps ctrl_ext4 fallback
+    assert_eq!(
+        eval(0x130, None, &mut [0u8; 8]),
+        status::INVALID_PARAM_STRUCT
+    );
+    for arch in [0x150, 0x160] {
+        assert_eq!(eval(arch, None, &mut [0u8; 12]), status::NOT_SUPPORTED);
+    }
+
+    // SW slowdown (0x20180 + 4*clk_idx) & HW override (0x20160 bit 7) + _nv059081rm rounding.
+    let run = |arch: u32, dom: u32, regs: &[(u64, u32)]| -> (NvStatus, u32, u32) {
+        let mut p = [0u8; 12];
+        put_u32(&mut p, 0, dom);
+        put_u32(&mut p, 4, 0xcafe_babe);
+        put_u32(&mut p, 8, 0xdead_beef);
+        let mut rd = |off: u64| regs.iter().find(|&&(a, _)| a == off).map(|&(_, v)| v);
+        (eval(arch, Some(&mut rd), &mut p), word(&p, 4), word(&p, 8))
+    };
+    let ev_regs = |c, sw, p, u, ov, r, f| {
+        [
+            (0x2_0128, c),
+            (0x2_0180, sw),
+            (0x2_0780, p),
+            (0x2_0798, u),
+            (0x2_0160, ov),
+            (r, f),
+        ]
+    };
+    let hw_ov = ev_regs(0, 2, 4, 4, 0x86, 0x2_0700, 0);
+    let hi_f = [
+        (0x2_0128, 4),
+        (0x2_0780, 33),
+        (0x2_0798, 33),
+        (0x2_0160, 0),
+        (0x2_0714, 6 << 24),
+        (0x2_0700, 2 << 24),
+    ];
+    let sw_hw: &[(u32, &[(u64, u32)], u32)] = &[
+        (0x1000, &[(0x2_0128, 1), (0x2_0180, 2)], 0x80),
+        (0x8000, &[(0x2_0128, 1), (0x2_0184, 1)], 0xab),
+        (0x2000, &[(0x2_0128, 5), (0x2_018c, 63)], 0x100),
+        (0x1000, &hw_ov[..5], 0x40),
+        (0x1000, &hi_f, 0x40),
+    ];
+    for &(dom, regs, exp) in sw_hw {
+        assert_eq!(run(0x130, dom, regs), (status::OK, exp, 0x100));
+    }
+    let bad = (status::INVALID_INDEX, 0xcafe_babe, 0xdead_beef);
+    let bit28 = ev_regs(4, 0, 1 << 28, 1 << 28, 0, 0x2_0770, 6 << 24);
+    assert_eq!(run(0x130, 0x1000, &bit28), bad);
+    assert_eq!(run(0x140, 0x1, &bit28), (status::OK, 0x40, 0x100));
+    for m in [1u32 << 15, 1u32 << 29] {
+        let regs = [(0x2_0128, 4), (0x2_0780, m), (0x2_0798, m), (0x2_0160, 0)];
+        for (arch, dom) in [(0x130, 0x1000), (0x140, 0x1)] {
+            assert_eq!(run(arch, dom, &regs), bad);
+        }
+    }
+    // GM10x ignores bit 9 (pPmu+0x99f) and decodes >>8; GM20x keeps bit 9 (_nv059330rm).
+    let gm = ev_regs(4, 0, 1 << 9, 1 << 9, 0, 0x2_0724, 6 << 8);
+    assert_eq!(run(0x110, 0x1000, &gm), (status::OK, 0x100, 0x100));
+    assert_eq!(run(0x120, 0x1000, &gm), (status::OK, 0x40, 0x100));
+    // Initial or mid-sequence PRI fault (missing reg or nonzero-payload marker) falls back to 0.
+    let ev = ev_regs(0, 6, 1, 1, 0, 0x2_0700, 0);
+    for regs in [
+        &[(0x2_0128, 0xbadf_1200)][..],
+        &[(0x2_0128, 1)],
+        &[(0x2_0128, 1), (0x2_0180, 0xbadf_1245)],
+        &ev[..2],
+        &ev[..3],
+        &ev[..4],
+        &ev[..5],
+        &ev_regs(0, 0, 0xbadf_1201, 1, 0, 0x2_0700, 6 << 24),
+        &ev_regs(0, 0, 1, 1, 0, 0x2_0700, 0xbadf_1245),
+    ] {
+        assert_eq!(run(0x130, 0x1000, regs), (status::OK, 0x100, 0x100));
+    }
+    // Live Bound::control BAR0 wiring: physical GP104 reads NV_THERM; virtual GP104 skips BAR0.
+    let mut eng = super::channel_tests::RecordingEngine::default();
+    eng.bar0 = [(0x2_0128, 1), (0x2_0180, 6)].into();
+    let ctx = Call {
+        caller: p4.who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    for (is_virt, exp, reads) in [
+        (false, 0x40, &[0x2_0128u32, 0x2_0180][..]),
+        (true, 0x100, &[][..]),
+    ] {
+        p4.facts().props.is_virtual = is_virt;
+        eng.bar0_reads.clear();
+        let mut buf = [0u8; 12];
+        put_u32(&mut buf, 0, 0x1000);
+        let st = capability_control(
+            &mut p4.node,
+            &mut eng,
+            &ctx,
+            [p4.client, p4.subdevice],
+            CMD,
+            &mut buf,
+            &mut [],
+        );
+        assert_eq!((st, word(&buf, 4), word(&buf, 8)), (0, exp, 0x100));
+        assert_eq!(eng.bar0_reads, reads);
+    }
+}
+
+#[test]
+fn thermal_policy_status_852b_matches_stock_layout_and_edge_cases() {
+    use crate::le::idx::put_u32;
+    use crate::rmapi::nvml_ctrl::{
+        thermal_policy_status_for_gpu, PwrLimits, VbiosTableRef as Tbl, VbiosThermalChannel as Ch,
+        VbiosThermalDevice as Dev, VbiosThermalPolicy as Pol,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    const CMD: u32 = CMD_THERMAL_POLICY_GET_STATUS;
+    const LEN: usize = 2836;
+    fn fm(s: &mut Gp100Subdevice) -> &mut crate::rmapi::gpu::GpuFacts {
+        s.node.gpus.facts_mut(s.gpu_id).unwrap()
+    }
+    let req = |b: &mut [u8], r4: u32, r8: u32| {
+        put_u32(b, 4, r4);
+        put_u32(b, 8, r8);
+    };
+    let call = |s: &mut Gp100Subdevice, b: &mut Vec<u8>, r4: u32, r8: u32| {
+        req(b, r4, r8);
+        s.control(CMD, b)
+    };
+    let slot = |b: &[u8], i: usize| {
+        let o = 0x114 + i * 0xa0;
+        (b[o], word(b, o + 4), word(b, o + 0x84), b[o + 0x88])
+    };
+    let mk_tp = |mask: u32, no_rtp: bool, rows: &[(u8, u8, u8)]| {
+        let mut tp = Pol::EMPTY;
+        (tp.policy_mask, tp.no_thermal_pwr_policy) = (mask, no_rtp);
+        for (i, &(pt, ch, ppt)) in rows.iter().enumerate() {
+            let e = &mut tp.entries[i];
+            (e.policy_type, e.ch_idx, e.pwr_policy_type) = (pt, ch, ppt);
+        }
+        Some(Tbl::Static(Box::leak(Box::new(tp))))
+    };
+    // Two Live handles sharing one non-reentrant lock verify callbacks never nest on pool mutex.
+    static LOCK: AtomicBool = AtomicBool::new(false);
+    fn ltp(_: u32, _: u64, f: &mut dyn FnMut(Option<&Pol>)) {
+        assert!(!LOCK.swap(true, SeqCst));
+        let mut tp = Pol::EMPTY;
+        let e = &mut tp.entries[0];
+        (tp.policy_mask, e.policy_type, e.ch_idx) = (1, 4, 0);
+        f(Some(&tp));
+        LOCK.store(false, SeqCst);
+    }
+    fn lch(_: u32, _: u64, f: &mut dyn FnMut(Option<&Ch>)) {
+        assert!(!LOCK.swap(true, SeqCst));
+        let mut ch = Ch::EMPTY;
+        let e = &mut ch.entries[0];
+        (ch.channel_mask, e.ch_type, e.offset_sw_fxp) = (1, 1, -0x200);
+        f(Some(&ch));
+        LOCK.store(false, SeqCst);
+    }
+    let ch_ref = Some(Tbl::Live {
+        gpu_id: 0,
+        generation: 1,
+        with_table: lch,
+    });
+    let tp_ref = Some(Tbl::Live {
+        gpu_id: 0,
+        generation: 1,
+        with_table: ltp,
+    });
+    let mut p4 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    let mut p4_dev = Dev::EMPTY;
+    (p4_dev.device_mask, p4_dev.entries[0].dev_type) = (1, 1);
+    let f = fm(&mut p4);
+    (f.temp_celsius, f.vbios_thermal_policy) = (44, tp_ref);
+    f.vbios_thermal_channel = ch_ref;
+    f.vbios_thermal_device = Some(&*Box::leak(Box::new(p4_dev)));
+    f.set_vbios_pwr_limits(PwrLimits {
+        min_mw: 37_500,
+        default_mw: 75_000,
+        max_mw: 75_000,
+    });
+    let (die_t, mut b, w) = ((44 << 8) - 0x200, std::vec![0xa5u8; LEN], word);
+    assert!(call(&mut p4, &mut b, 1, 0) == 0 && !LOCK.load(SeqCst));
+    assert_eq!((w(&b, 0), w(&b, 4), w(&b, 8)), (0xff, 1, 0));
+    assert_eq!(slot(&b, 0), (4, die_t, 75_000, 4));
+    assert!(b[0x0c..0x114].iter().all(|&x| x == 0) && b[0x11c..0x198].iter().all(|&x| x == 0));
+    assert!(b[0x19d..].iter().all(|&x| x == 0));
+    // Legacy policyMask (+0x08), req4 precedence, empty mask, error rollback, and short buffer.
+    b.fill(0x5a);
+    for (r4, r8, e4, e8, e_pt) in [(0, 1, 1, 1, 4), (1, 2, 1, 2, 4), (0, 0, 0, 0, 0)] {
+        assert_eq!(call(&mut p4, &mut b, r4, r8), 0);
+        assert_eq!((w(&b, 4), w(&b, 8), b[0x114]), (e4, e8, e_pt));
+    }
+    b.fill(0x33);
+    req(&mut b, 2, 0);
+    let snap = b.clone();
+    assert!(p4.control(CMD, &mut b) == status::INVALID_ARGUMENT.0 && b == snap);
+    let mut exp = snap;
+    put_u32(&mut exp, 8, 2);
+    assert!(call(&mut p4, &mut b, 0, 2) == status::INVALID_ARGUMENT.0 && b == exp);
+    let mut short = std::vec![0x77u8; LEN - 1];
+    let st = thermal_policy_status_for_gpu(p4.node.gpus.facts(p4.gpu_id).unwrap(), &mut short);
+    assert!(st == status::INVALID_PARAM_STRUCT && short.iter().all(|&x| x == 0x77));
+    fm(&mut p4).vbios_pwr_limits_not_tgp = true;
+    assert!(call(&mut p4, &mut b, 1, 0) == 0 && slot(&b, 0) == (4, die_t, 0, 0xff));
+    fm(&mut p4).vbios_thermal_channel = Some(Tbl::Unavailable);
+    assert!(call(&mut p4, &mut b, 1, 0) == 0 && slot(&b, 0).1 == 0);
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let (t41, t58) = (41 << 8, 58 << 8);
+    (fm(&mut v100).temp_celsius, fm(&mut v100).hbm_celsius) = (41, Some(58));
+    assert!(call(&mut v100, &mut b, 3, 0) == 0 && slot(&b, 0) == (4, t41, 300_000, 4));
+    assert_eq!(slot(&b, 1), (4, t58, 300_000, 4));
+    fm(&mut v100).hbm_celsius = None;
+    assert!(call(&mut v100, &mut b, 2, 0) == 0 && slot(&b, 1).1 == 0);
+    for (no_rtp, s1) in [(true, (4, t41, 0, 0xff)), (false, (4, t41, 300_000, 5))] {
+        fm(&mut v100).vbios_thermal_policy = mk_tp(3, no_rtp, &[(4, 1, 0), (4, 0, 1)]);
+        assert!(call(&mut v100, &mut b, 3, 0) == 0 && slot(&b, 0) == (4, t41, 300_000, 4));
+        assert_eq!(slot(&b, 1), s1);
+    }
+    let mut p100 = Gp100Subdevice::with_chip(0x1300_00a1, 0x15f8_10de);
+    let mut m10 = Gp100Subdevice::with_chip(0x1170_00a2, 0x13bd_10de);
+    fm(&mut m10).vbios_thermal_policy = Some(Tbl::Static(&Pol::EMPTY));
+    for sub in [&mut p100, &mut m10] {
+        let mut s = std::vec![0x44u8; LEN];
+        assert!(call(sub, &mut s, 0, 0) == 0 && w(&s, 0) == 0xff && s[4..].iter().all(|&x| x == 0));
+        assert!(call(sub, &mut s, 0, 1) == status::INVALID_ARGUMENT.0 && w(&s, 4) == 1);
+    }
+    let mut emp = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    fm(&mut emp).vbios_thermal_policy = Some(Tbl::Unavailable);
+    let mut s = std::vec![0x44u8; LEN];
+    req(&mut s, 0, 0);
+    let s0 = s.clone();
+    assert!(emp.control(CMD, &mut s) == status::INVALID_STATE.0 && s == s0);
+    assert!(call(&mut emp, &mut s, 0, 1) == status::INVALID_ARGUMENT.0 && w(&s, 4) == 1);
+    let f = fm(&mut p4);
+    (f.vbios_thermal_channel, f.vbios_pwr_limits_not_tgp) = (ch_ref, false);
+    let cases = [
+        ((1, 0, 0), (1, die_t, u32::MAX, 0xff)),
+        ((3, 1, 0), (3, 0, u32::MAX, 0xff)),
+        ((4, 0, 1), (4, die_t, 75_000, 5)),
+        ((4, 0, 2), (4, die_t, 0, 0xff)),
+        ((4, 0, 7), (4, die_t, 0, 0xff)),
+        ((7, 0, 0), (7, die_t, 0, 0)),
+    ];
+    f.vbios_thermal_policy = mk_tp(0x1_003f, false, &cases.map(|c| c.0));
+    assert!(call(&mut p4, &mut b, 1 << 16, 0) == status::INVALID_ARGUMENT.0);
+    assert_eq!(call(&mut p4, &mut b, 0x3f, 0), 0);
+    for (i, (_, want)) in cases.into_iter().enumerate() {
+        assert_eq!(slot(&b, i), want);
+    }
+    assert!(w(&b, 0x19c) == u32::MAX && w(&b, 0x1a0) == u32::MAX && w(&b, 0x240) == u32::MAX);
 }

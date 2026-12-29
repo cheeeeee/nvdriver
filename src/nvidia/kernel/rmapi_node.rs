@@ -33,6 +33,8 @@ use nv_rs_core::rmapi::gpu;
 use nv_rs_core::rmapi::gpu::{GpuFacts, PciBars};
 use nv_rs_core::rmapi::memory::{os_desc_prepin_ioctl, OsDescPin};
 use nv_rs_core::rmapi::node::{self, Call, ControlNode, FileRole, Step, ATTACH_REGISTERS};
+#[cfg(not(nv_rs_edu_guest))]
+use nv_rs_core::rmapi::prom_copy::PromCopy;
 use nv_rs_core::rmapi::server::Caller;
 use nv_rs_core::rmapi::system::{Gpu, ESC_CHECK_VERSION_STR};
 use nv_rs_core::uvm::interface_dispatch::{UvmPageDirectoryRoot, UvmSysmemBacking};
@@ -524,6 +526,36 @@ pub(crate) struct Ga10xVbiosFacts {
     pub(crate) reopened: bool,
 }
 
+/// Memory for the [`PromCopy`] of one activation. Without memory the readers read BAR0 themselves.
+#[cfg(not(nv_rs_edu_guest))]
+struct PromBuffer(Option<crate::devinit_bringup::HeapBuf>);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl PromBuffer {
+    fn new() -> Self {
+        Self(crate::devinit_bringup::HeapBuf::alloc(PromCopy::BYTES))
+    }
+
+    fn copy(&mut self) -> Option<PromCopy<'_>> {
+        PromCopy::new(self.0.as_mut()?.as_mut_slice())
+    }
+}
+
+/// Reads a word for a VBIOS reader: from `prom` when it has the word, or else through `try_rd`.
+/// Not for the InfoROM: its readers compare two reads of the same word.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(always)]
+fn read_prom_copy(
+    prom: Option<PromCopy<'_>>,
+    address: u64,
+    try_rd: impl FnOnce(u64) -> Option<u32>,
+) -> Option<u32> {
+    match prom {
+        Some(prom) => prom.read(address, try_rd),
+        None => try_rd(address),
+    }
+}
+
 /// Reads the VBIOS-derived facts a GSP-RM GPU publishes (`BIOSDATA` version, P0 clocks, perf
 /// test spec, ECC gate, `PWR_POLICY` power envelope and chip SKU) from the GPU PROM, with the
 /// same ACPI `_ROM` fallback as the pre-GSP activation path. Reads only; no register writes.
@@ -533,13 +565,14 @@ pub(crate) struct Ga10xVbiosFacts {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn ga10x_read_vbios_facts(pci: *mut core::ffi::c_void) -> Ga10xVbiosFacts {
-    let rd = |off: u64| -> u32 {
+    let try_rd = |off: u64| -> Option<u32> {
         let mut v = 0u32;
         // SAFETY: Caller guarantees `pci` is a live PCI adapter handle.
-        let _ = unsafe { nv_rs_pci_read32(pci, off, &mut v) };
-        v
+        (unsafe { nv_rs_pci_read32(pci, off, &mut v) } == 0).then_some(v)
     };
-    read_ga10x_vbios_facts_from(pci, rd)
+    let mut prom_buffer = PromBuffer::new();
+    let prom = prom_buffer.copy();
+    read_ga10x_vbios_facts_from(pci, |off| read_prom_copy(prom, off, try_rd).unwrap_or(0))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5061,12 +5094,16 @@ fn reset_vbios_thermal_policy_slot_locked(gpu_id: u32) {
 }
 
 /// Publishes (or clears) `GpuFacts::vbios_thermal_policy` and the shared slot table atomically
-/// under `nv_rs_rmapi_node_lock` (`nv_rs_rm_api_lock` -> `nv_rs_rmapi_node_lock`).
+/// under `nv_rs_rmapi_node_lock` (`nv_rs_rm_api_lock` -> `nv_rs_rmapi_node_lock`). When
+/// `fail_closed_on_none` is true, decode or pool-publication failure stores
+/// `Some(VbiosTableRef::Unavailable)` so non-GP100 callers fail closed instead of falling back
+/// to the GV100 baseline.
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn publish_vbios_thermal_policy(
     node: *mut Node,
     gpu_id: u32,
     decoded: Option<&nv_rs_core::rmapi::nvml_ctrl::VbiosThermalPolicy>,
+    fail_closed_on_none: bool,
 ) {
     // SAFETY: `nv_rs_rmapi_node_lock` is held by `_node_guard` for `facts_mut` and owner publication.
     let _node_guard = unsafe { RmapiNodeLockGuard::acquire() };
@@ -5078,7 +5115,9 @@ unsafe fn publish_vbios_thermal_policy(
         // GPU was removed concurrently: never claim a slot for a departed GPU.
         return;
     };
-    facts.vbios_thermal_policy = None;
+    let fallback = fail_closed_on_none
+        .then_some(nv_rs_core::rmapi::nvml_ctrl::VbiosTableRef::Unavailable);
+    facts.vbios_thermal_policy = fallback;
     match decoded {
         Some(src) => {
             if let Some(generation) = VBIOS_THERMAL_POLICY.publish(
@@ -7202,10 +7241,10 @@ mod recovery_tests {
         // gpu_id=0 and absent/removed GPUs never claim a slot; publication takes the node lock.
         let locks_before = test_node_locks();
         // SAFETY: `raw` is a valid test `Node` pointer.
-        unsafe { publish_vbios_thermal_policy(raw, 0, Some(empty)) };
+        unsafe { publish_vbios_thermal_policy(raw, 0, Some(empty), true) };
         assert_eq!(test_node_locks(), locks_before + 1);
         // SAFETY: `raw` is a valid test `Node` pointer.
-        unsafe { publish_vbios_thermal_policy(raw, 50, Some(empty)) };
+        unsafe { publish_vbios_thermal_policy(raw, 50, Some(empty), true) };
         assert_eq!(test_node_locks(), locks_before + 2);
         assert!(!VBIOS_THERMAL_POLICY.contains_owner(50));
 
@@ -7218,7 +7257,7 @@ mod recovery_tests {
             let _ = (*RACE_NODE).gpus.remove(40u32 << 8);
         });
         // SAFETY: `raw` is a valid test `Node` pointer.
-        unsafe { publish_vbios_thermal_policy(raw, race_id, Some(empty)) };
+        unsafe { publish_vbios_thermal_policy(raw, race_id, Some(empty), true) };
         assert!(!VBIOS_THERMAL_POLICY.contains_owner(race_id));
 
         // Fill all 32 slots, verify 33rd fails before slot release, verify copied `GpuFacts`
@@ -7227,11 +7266,12 @@ mod recovery_tests {
         for bus in 1..=n {
             let gid = add_test_gpu(raw, bus, 0x1bb3, 0x1340_00a1);
             // SAFETY: `raw` is a valid test `Node` pointer.
-            unsafe { publish_vbios_thermal_policy(raw, gid, Some(empty)) };
+            unsafe { publish_vbios_thermal_policy(raw, gid, Some(empty), true) };
             // SAFETY: `raw` is a valid test `Node` pointer.
-            assert!(unsafe { (*raw).gpus.facts(gid) }
-                .and_then(|f| f.vbios_thermal_policy)
-                .is_some());
+            assert!(matches!(
+                unsafe { (*raw).gpus.facts(gid) }.and_then(|f| f.vbios_thermal_policy),
+                Some(nv_rs_core::rmapi::nvml_ctrl::VbiosTableRef::Live { .. })
+            ));
         }
         // SAFETY: `raw` is a valid test `Node` pointer.
         let stale_facts_copy = *unsafe { (*raw).gpus.facts(1u32 << 8) }.unwrap();
@@ -7239,7 +7279,14 @@ mod recovery_tests {
         assert_eq!(unsafe { (*raw).gpus.remove(1u32 << 8) }, Ok(()));
         let extra = add_test_gpu(raw, n + 1, 0x1bb3, 0x1340_00a1);
         // SAFETY: `raw` is a valid test `Node` pointer.
-        unsafe { publish_vbios_thermal_policy(raw, extra, Some(empty)) };
+        unsafe { publish_vbios_thermal_policy(raw, extra, Some(empty), true) };
+        // SAFETY: `raw` is a valid test `Node` pointer.
+        assert_eq!(
+            unsafe { (*raw).gpus.facts(extra) }.and_then(|f| f.vbios_thermal_policy),
+            Some(nv_rs_core::rmapi::nvml_ctrl::VbiosTableRef::Unavailable)
+        );
+        // SAFETY: `raw` is a valid test `Node` pointer.
+        unsafe { publish_vbios_thermal_policy(raw, extra, Some(empty), false) };
         // SAFETY: `raw` is a valid test `Node` pointer.
         assert!(unsafe { (*raw).gpus.facts(extra) }
             .and_then(|f| f.vbios_thermal_policy)
@@ -7260,25 +7307,36 @@ mod recovery_tests {
             .with_table(|tp| assert!(tp.is_some()));
         assert_eq!(test_node_locks(), locks_before_read);
         // SAFETY: `raw` is a valid test `Node` pointer.
-        unsafe { publish_vbios_thermal_policy(raw, extra, Some(empty)) };
+        unsafe { publish_vbios_thermal_policy(raw, extra, Some(empty), true) };
         // SAFETY: `raw` is a valid test `Node` pointer.
-        assert!(unsafe { (*raw).gpus.facts(extra) }
-            .and_then(|f| f.vbios_thermal_policy)
-            .is_some());
+        assert!(matches!(
+            unsafe { (*raw).gpus.facts(extra) }.and_then(|f| f.vbios_thermal_policy),
+            Some(nv_rs_core::rmapi::nvml_ctrl::VbiosTableRef::Live { .. })
+        ));
 
         // SAFETY: `raw` is a valid test `Node` pointer.
         assert_eq!(unsafe { nv_rs_rmapi_gpu_remove(raw, 0, 2, 0) }, 0);
         assert!(!VBIOS_THERMAL_POLICY.contains_owner(2u32 << 8));
         let extra2 = add_test_gpu(raw, n + 2, 0x1bb3, 0x1340_00a1);
         // SAFETY: `raw` is a valid test `Node` pointer.
-        unsafe { publish_vbios_thermal_policy(raw, extra2, Some(empty)) };
+        unsafe { publish_vbios_thermal_policy(raw, extra2, Some(empty), true) };
         // SAFETY: `raw` is a valid test `Node` pointer.
-        assert!(unsafe { (*raw).gpus.facts(extra2) }
-            .and_then(|f| f.vbios_thermal_policy)
-            .is_some());
+        assert!(matches!(
+            unsafe { (*raw).gpus.facts(extra2) }.and_then(|f| f.vbios_thermal_policy),
+            Some(nv_rs_core::rmapi::nvml_ctrl::VbiosTableRef::Live { .. })
+        ));
+        assert!(VBIOS_THERMAL_POLICY.contains_owner(extra2));
 
         // SAFETY: `raw` is a valid test `Node` pointer.
-        unsafe { publish_vbios_thermal_policy(raw, extra2, None) };
+        unsafe { publish_vbios_thermal_policy(raw, extra2, None, true) };
+        // SAFETY: `raw` is a valid test `Node` pointer.
+        assert_eq!(
+            unsafe { (*raw).gpus.facts(extra2) }.and_then(|f| f.vbios_thermal_policy),
+            Some(nv_rs_core::rmapi::nvml_ctrl::VbiosTableRef::Unavailable)
+        );
+        assert!(!VBIOS_THERMAL_POLICY.contains_owner(extra2));
+        // SAFETY: `raw` is a valid test `Node` pointer.
+        unsafe { publish_vbios_thermal_policy(raw, extra2, None, false) };
         // SAFETY: `raw` is a valid test `Node` pointer.
         assert!(unsafe { (*raw).gpus.facts(extra2) }
             .and_then(|f| f.vbios_thermal_policy)
@@ -7295,7 +7353,7 @@ mod recovery_tests {
         //    during rapid publication and reset stays race-free.
         let copy_gid = add_test_gpu(raw, 1, 0x1bb3, 0x1340_00a1);
         // SAFETY: `raw` is a valid test `Node` pointer.
-        unsafe { publish_vbios_thermal_policy(raw, copy_gid, Some(empty)) };
+        unsafe { publish_vbios_thermal_policy(raw, copy_gid, Some(empty), true) };
         let live_copy =
             // SAFETY: `raw` is a valid test `Node` pointer.
             unsafe { (*raw).gpus.facts(copy_gid) }
@@ -7335,8 +7393,8 @@ mod recovery_tests {
             for _ in 0..64 {
                 // SAFETY: `raw` is a valid test `Node` pointer.
                 unsafe {
-                    publish_vbios_thermal_policy(raw, copy_gid, Some(empty));
-                    publish_vbios_thermal_policy(raw, copy_gid, None);
+                    publish_vbios_thermal_policy(raw, copy_gid, Some(empty), true);
+                    publish_vbios_thermal_policy(raw, copy_gid, None, true);
                 }
             }
             while reader_iters.load(core::sync::atomic::Ordering::Acquire) == iters_before_writes {
@@ -7346,8 +7404,8 @@ mod recovery_tests {
                 );
                 // SAFETY: `raw` is a valid test `Node` pointer.
                 unsafe {
-                    publish_vbios_thermal_policy(raw, copy_gid, Some(empty));
-                    publish_vbios_thermal_policy(raw, copy_gid, None);
+                    publish_vbios_thermal_policy(raw, copy_gid, Some(empty), true);
+                    publish_vbios_thermal_policy(raw, copy_gid, None, true);
                 }
                 std::thread::yield_now();
             }
@@ -7371,7 +7429,7 @@ mod recovery_tests {
         policy_b.therm_channel_mask = 0x3;
         let gid_a = add_test_gpu(raw, 1, 0x1bb3, 0x1340_00a1);
         // SAFETY: `raw` is a valid test `Node` pointer.
-        unsafe { publish_vbios_thermal_policy(raw, gid_a, Some(&policy_a)) };
+        unsafe { publish_vbios_thermal_policy(raw, gid_a, Some(&policy_a), true) };
         let handle_a =
             // SAFETY: `raw` is a valid test `Node` pointer.
             unsafe { (*raw).gpus.facts(gid_a) }
@@ -7383,7 +7441,7 @@ mod recovery_tests {
         let gid_b = add_test_gpu(raw, 1, 0x1bb3, 0x1340_00a1);
         assert_eq!(gid_a, gid_b);
         // SAFETY: `raw` is a valid test `Node` pointer.
-        unsafe { publish_vbios_thermal_policy(raw, gid_b, Some(&policy_b)) };
+        unsafe { publish_vbios_thermal_policy(raw, gid_b, Some(&policy_b), true) };
         let handle_b =
             // SAFETY: `raw` is a valid test `Node` pointer.
             unsafe { (*raw).gpus.facts(gid_b) }
@@ -7608,11 +7666,6 @@ unsafe fn finish_runtime_activation(
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
             f.gv100_gr_static_info_loaded =
                 (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some();
-            let rd = |off: u64| -> u32 {
-                let mut v = 0u32;
-                let _ = nv_rs_pci_read32(pci, off, &mut v);
-                v
-            };
             let try_rd = |off: u64| -> Option<u32> {
                 let mut v = 0u32;
                 if nv_rs_pci_read32(pci, off, &mut v) != 0 {
@@ -7629,8 +7682,12 @@ unsafe fn finish_runtime_activation(
             set_live_ecc_expected_mask(gpu_id, gen_id, f.known_live_ecc_subp_mask());
             f.l2_layout = nv_rs_core::rmapi::l2_layout::L2Layout::read(f.arch()[0], try_rd);
             let policy_slot = f.is_gv100().then_some(&mut thermal_policy);
+            let mut prom_buffer = PromBuffer::new();
+            let prom = prom_buffer.copy();
+            let prom_try_rd = |off: u64| read_prom_copy(prom, off, try_rd);
+            let prom_rd = |off: u64| prom_try_rd(off).unwrap_or(0);
             let (vbios, power_limits) =
-                read_vbios_facts(pci, f, rd, try_rd, true, None, policy_slot, None);
+                read_vbios_facts(pci, f, prom_rd, prom_try_rd, true, None, policy_slot, None);
             bios = vbios;
             vbios_power_limits = power_limits;
             f.thermal_event_regs =
@@ -7695,7 +7752,7 @@ unsafe fn finish_runtime_activation(
         }
         publish_bios_version(node_ptr, gpu_id, bios);
         if let Some(policy) = thermal_policy.as_ref() {
-            publish_vbios_thermal_policy(node_ptr, gpu_id, Some(policy.as_ref()));
+            publish_vbios_thermal_policy(node_ptr, gpu_id, Some(policy.as_ref()), false);
         }
         flush_gpu_cache(node_ptr, gpu_id);
     }
@@ -10186,11 +10243,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
         };
         let mut legacy_impl = 0u32;
         let mut legacy_ecc = false;
-        let rd = |off: u64| -> u32 {
-            let mut v = 0u32;
-            let _ = nv_rs_pci_read32(pci, off, &mut v);
-            v
-        };
         let try_rd = |off: u64| -> Option<u32> {
             let mut v = 0u32;
             if nv_rs_pci_read32(pci, off, &mut v) != 0 {
@@ -10217,12 +10269,16 @@ pub(crate) unsafe fn activate_legacy_runtime(
             // replacing a valid ACPI thermal-device table with a PROM pair on GP100.
             let thermal_channel_slot =
                 (!matches!(facts.arch(), [0x130, 0, _])).then_some(&mut decoded_thermal_channel);
+            let mut prom_buffer = PromBuffer::new();
+            let prom = prom_buffer.copy();
+            let prom_try_rd = |off: u64| read_prom_copy(prom, off, try_rd);
+            let prom_rd = |off: u64| prom_try_rd(off).unwrap_or(0);
             bios = read_legacy_vbios_facts(
                 pci,
                 facts,
                 gpu_id,
-                rd,
-                try_rd,
+                prom_rd,
+                prom_try_rd,
                 Some(&mut decoded_thermal_device),
                 Some(&mut decoded_thermal_policy),
                 thermal_channel_slot,
@@ -10312,7 +10368,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let is_gp100 = profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100;
         if let Err(err) = retired_pages {
             publish_vbios_thermal_device(node_ptr, gpu_id, None);
-            publish_vbios_thermal_policy(node_ptr, gpu_id, None);
+            publish_vbios_thermal_policy(node_ptr, gpu_id, None, !is_gp100);
             publish_vbios_thermal_channel(node_ptr, gpu_id, None, !is_gp100);
             publish_vbios_pwr_devices_storage(node_ptr, gpu_id, None);
             publish_vbios_pwr_topology_storage(node_ptr, gpu_id, None);
@@ -10337,6 +10393,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             node_ptr,
             gpu_id,
             decoded_thermal_policy.as_ref().map(VbiosThermalPolicyStorage::as_ref),
+            !is_gp100,
         );
         publish_vbios_thermal_channel(
             node_ptr,
@@ -16249,7 +16306,9 @@ fn bios_version_publication_is_one_node_lock_section() {
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 #[test]
 fn ga10x_facts_publishes_vbios_facts_from_prom() {
-    use crate::rmapi_node::{apply_ga10x_vbios_facts, read_ga10x_vbios_facts_from};
+    use crate::rmapi_node::{
+        apply_ga10x_vbios_facts, read_ga10x_vbios_facts_from, read_prom_copy, PromBuffer,
+    };
     use nv_rs_core::gpu::ga10x_gsp::GcxSupport;
     use nv_rs_core::rmapi::nvml_ctrl::{PerfTestSpec, PwrLimits, VbiosP0Clocks};
 
@@ -16316,7 +16375,28 @@ fn ga10x_facts_publishes_vbios_facts_from_prom() {
             0
         }
     };
-    let vbios = read_ga10x_vbios_facts_from(ptr::null_mut(), rd);
+    let direct = read_ga10x_vbios_facts_from(ptr::null_mut(), rd);
+
+    // Through the shared copy: the same facts, and a second pass reads no PROM word again.
+    let reads = core::cell::Cell::new(0u32);
+    let mut prom_buffer = PromBuffer::new();
+    let copy = prom_buffer.copy();
+    assert!(copy.is_some());
+    let through_copy = |addr: u64| {
+        read_prom_copy(copy, addr, |addr| {
+            reads.set(reads.get() + 1);
+            Some(rd(addr))
+        })
+        .unwrap_or(0)
+    };
+    let vbios = read_ga10x_vbios_facts_from(ptr::null_mut(), through_copy);
+    assert_eq!(vbios.bios, direct.bios);
+    assert_eq!(vbios.clocks, direct.clocks);
+    assert_eq!(vbios.pwr_limits, direct.pwr_limits);
+    assert_eq!(vbios.chip_sku, direct.chip_sku);
+    assert_ne!(reads.replace(0), 0);
+    let _ = read_ga10x_vbios_facts_from(ptr::null_mut(), through_copy);
+    assert_eq!(reads.get(), 0);
 
     let expected_clocks = VbiosP0Clocks {
         base_gpc_khz: 0,
@@ -19160,9 +19240,11 @@ unsafe fn execute(
                     {
                         if matches!(
                             cmd,
-                            0x2080_a618
+                            0x2080_852b
+                                | 0x2080_a618
                                 | 0x2080_a619
                                 | 0x2080_a61a
+                                | 0x2080_a61c
                                 | 0x2080_a61d
                                 | 0x2080_a61f
                                 | 0x2080_e61d
