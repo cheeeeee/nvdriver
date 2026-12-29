@@ -663,7 +663,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         handle: u32,
         gpu_id: u32,
     ) -> NvStatus {
-        if let Err(st) = self.server.may_share(caller, client, handle) {
+        if let Err(st) = self
+            .server
+            .may_share_with_parent(caller, client, handle, |c, h| {
+                self.classes.find(c, h).map(|e| e.parent)
+            })
+        {
             return st;
         }
         self.uvm_bridge_on_gpu(client, handle, gpu_id)

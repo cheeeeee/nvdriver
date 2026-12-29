@@ -2548,7 +2548,11 @@ pub(crate) unsafe fn uvm_may_use_rm_object(
             gpu_access: 0,
             pinned: false,
         };
-        match (&*ptr).server.may_share(&caller, client, handle) {
+        match (&*ptr)
+            .server
+            .may_share_with_parent(&caller, client, handle, |c, h| {
+                (&*ptr).classes.find(c, h).map(|e| e.parent)
+            }) {
             Ok(()) => nv_rs_core::rmapi::status::OK,
             Err(st) => st,
         }

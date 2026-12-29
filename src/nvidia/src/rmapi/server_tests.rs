@@ -6274,6 +6274,67 @@ fn native_fallback_is_gated_to_freed_native_subtree_and_true_dependants_invalida
         .is_ok());
 }
 
+#[test]
+fn may_share_with_parent_resolves_diverged_parent_and_fails_closed_when_missing() {
+    #[derive(Default)]
+    struct Tree {
+        parents: std::vec::Vec<(u32, u32, u32)>,
+    }
+    impl Tree {
+        fn set_parent(&mut self, c: u32, h: u32, p: u32) {
+            self.parents.retain(|&(cl, obj, _)| !(cl == c && obj == h));
+            self.parents.push((c, h, p));
+        }
+        fn class_parent(&self, c: u32, h: u32) -> Option<u32> {
+            self.parents
+                .iter()
+                .find(|(cl, obj, _)| *cl == c && *obj == h)
+                .map(|&(_, _, p)| p)
+        }
+    }
+
+    let (mut server, _, owner, root, _, _, stranger) = share_fixture();
+    let mut tree = Tree::default();
+    let (mut old_parent, mut new_parent, mut h) = (0x610u32, 0x611u32, 0x612u32);
+    server
+        .import_resource(&owner, root, root, &mut old_parent, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, root, &mut new_parent, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, old_parent, &mut h, 0x80, 0xe0ac20, false)
+        .unwrap();
+    tree.set_parent(root, old_parent, root);
+    tree.set_parent(root, new_parent, root);
+    tree.set_parent(root, h, new_parent);
+    // Confirmed reallocation moves `h` under `new_parent` (diverging from `old_parent`).
+    server.reset_confirmed_share_policy_with(root, new_parent, h, |cl, obj| {
+        tree.class_parent(cl, obj)
+    });
+    assert_eq!(
+        server.share_resource_with(&owner, root, h, 0, 1, 0, ACCESS_DUP_OBJECT, |cl, obj| {
+            tree.class_parent(cl, obj)
+        }),
+        status::OK
+    );
+    // Resolver-free `may_share` stays fail-closed on a diverged parent.
+    assert_eq!(
+        server.may_share(&stranger, root, h),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    // Unresolved parent lookup also stays fail-closed.
+    assert_eq!(
+        server.may_share_with_parent(&stranger, root, h, |_, _| None),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    // Confirmed class-parent lookup allows the freshly granted share.
+    assert_eq!(
+        server.may_share_with_parent(&stranger, root, h, |cl, obj| tree.class_parent(cl, obj)),
+        Ok(())
+    );
+}
+
 /// 0x100 is `RMCTRL_FLAGS_API_LOCK_READONLY`, 0x40 `ROUTE_TO_PHYSICAL`, 0x40_0000 `NO_API_LOCK`.
 #[test]
 fn parked_controls_are_under_stocks_read_lock() {

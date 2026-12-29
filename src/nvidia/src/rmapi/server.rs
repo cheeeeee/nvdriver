@@ -1672,7 +1672,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
 
     /// Whether `caller` may take a reference to `(client, handle)` under the share policy in
-    /// [`Self::may_share_from`], after checking the object exists. Returns the resource slot.
+    /// [`Self::may_share_from_handle`], after checking the object exists. Returns the resource slot.
     fn share_check(
         &self,
         caller: &Caller,
@@ -1680,19 +1680,38 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         dst_client: Option<u32>,
         handle: u32,
     ) -> Result<usize, NvStatus> {
+        self.share_check_opt(
+            caller,
+            client,
+            dst_client,
+            handle,
+            None::<&fn(u32, u32) -> Option<u32>>,
+        )
+    }
+
+    fn share_check_opt(
+        &self,
+        caller: &Caller,
+        client: u32,
+        dst_client: Option<u32>,
+        handle: u32,
+        parent_of: Option<&impl Fn(u32, u32) -> Option<u32>>,
+    ) -> Result<usize, NvStatus> {
         let Some(slot) = self.resource_slot(client, handle) else {
             return Err(status::OBJECT_NOT_FOUND);
         };
         if self.resources[slot].is_none() {
             return Err(status::OBJECT_NOT_FOUND);
         }
-        if !self.may_share_from(
+        if !self.may_share_from_handle(
             caller,
             client,
             dst_client,
             Some(slot),
+            handle,
             client::ACCESS_DUP_OBJECT,
             false,
+            parent_of,
         ) {
             return Err(status::INSUFFICIENT_PERMISSIONS);
         }
@@ -1704,6 +1723,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// `uvm_rm_user_object_t` arguments, which the original dups through RM).
     pub fn may_share(&self, caller: &Caller, client: u32, handle: u32) -> Result<(), NvStatus> {
         self.share_check(caller, client, None, handle).map(|_| ())
+    }
+
+    /// [`Self::may_share`] resolving ancestor links via `parent_of` when a handle has no
+    /// `Server` mirror or its confirmed parent changed after handle reuse. Fails closed
+    /// when `parent_of` cannot resolve a diverged parent.
+    pub fn may_share_with_parent(
+        &self,
+        caller: &Caller,
+        client: u32,
+        handle: u32,
+        parent_of: impl Fn(u32, u32) -> Option<u32>,
+    ) -> Result<(), NvStatus> {
+        self.share_check_opt(caller, client, None, handle, Some(&parent_of))
+            .map(|_| ())
     }
 
     /// Validates destination ownership, source lookup, destination parent, `resCanCopy`, and
