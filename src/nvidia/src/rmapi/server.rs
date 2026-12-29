@@ -2424,10 +2424,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return;
         };
         // Confirmed allocation replaces the firmware object occupying this handle, so advance
-        // `instance_id` even on same-parent reuse to invalidate stale UVM bridge references.
+        // `instance_id` (invalidating stale UVM bridge references) and clear any retained
+        // `invalidated` marker even on same-parent reuse.
         let new_id = self.alloc_instance_id();
         if let Some(res) = self.resources[slot].as_mut() {
             res.instance_id = new_id;
+            res.invalidated = false;
         }
         let Some((res_parent, share_modified, child_count, parent_diverged)) =
             self.resources[slot].as_ref().map(|r| {

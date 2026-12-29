@@ -6335,6 +6335,93 @@ fn may_share_with_parent_resolves_diverged_parent_and_fails_closed_when_missing(
     );
 }
 
+#[test]
+fn reset_confirmed_share_policy_clears_invalidated_and_advances_instance_id() {
+    const DEVICE: u32 = 0x100;
+    const SUBDEVICE: u32 = 0x101;
+    const SPACE: u32 = 0x110;
+    const CMD: u32 = 0x2080_0102;
+    let mut server = std::boxed::Box::new(Server::<4, 64>::new());
+    let mut objects = Dependant {
+        dependant: SUBDEVICE,
+        owner: SPACE,
+        controlled: Vec::new(),
+    };
+    let mut request = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut request, false, &mut [], &mut objects),
+        status::OK
+    );
+    let root = request.new;
+    for (parent, handle, class) in [
+        (root, DEVICE, 0x80),
+        (DEVICE, SUBDEVICE, 0x2080),
+        (DEVICE, SPACE, 0x90f1),
+    ] {
+        let size = resources::parameter_size(class, true).unwrap() as usize;
+        let mut params = std::vec![0u8; size];
+        let mut alloc = Alloc {
+            root,
+            parent,
+            new: handle,
+            class,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut alloc, true, &mut params, &mut objects),
+            status::OK
+        );
+    }
+    let old_id = server.resource_instance_id(root, SUBDEVICE).unwrap();
+    assert_eq!(
+        server.free(&CALLER, root, SPACE, &mut objects).status,
+        status::OK
+    );
+    assert_eq!(server.resource_instance_id(root, SUBDEVICE), None);
+    let ctrl_req = Control {
+        client: root,
+        object: SUBDEVICE,
+        cmd: CMD,
+        flags: 0,
+        params_size: 564,
+        pointer_nonnull: true,
+    };
+    assert_eq!(
+        server.control(
+            &CALLER,
+            &ctrl_req,
+            &mut [0; 564],
+            &EMPTY,
+            &mut objects,
+            &mut UserWrites::default(),
+        ),
+        status::RESOURCE_LOST
+    );
+
+    server.reset_confirmed_share_policy(root, DEVICE, SUBDEVICE);
+    let new_id = server
+        .resource_instance_id(root, SUBDEVICE)
+        .expect("confirmed alloc clears invalidated");
+    assert_ne!(new_id, old_id);
+    assert_eq!(
+        server.control(
+            &CALLER,
+            &ctrl_req,
+            &mut [0; 564],
+            &EMPTY,
+            &mut objects,
+            &mut UserWrites::default(),
+        ),
+        status::OK
+    );
+}
+
 /// 0x100 is `RMCTRL_FLAGS_API_LOCK_READONLY`, 0x40 `ROUTE_TO_PHYSICAL`, 0x40_0000 `NO_API_LOCK`.
 #[test]
 fn parked_controls_are_under_stocks_read_lock() {
