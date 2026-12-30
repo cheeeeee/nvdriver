@@ -2434,7 +2434,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
 
     /// Resets share policy state after firmware confirms a replacement allocation at `handle`.
     /// Returns `true` when `class` matched or replaced the resource's host mirror metadata (so
-    /// `invalidated` could be cleared and a matching class-table entry may adopt `class`).
+    /// `invalidated` could be cleared).
     pub fn reset_confirmed_share_policy_with_class(
         &mut self,
         client: u32,
@@ -2443,32 +2443,55 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         class: Option<u32>,
         parent_of: impl Fn(u32, u32) -> Option<u32>,
     ) -> bool {
+        self.reset_confirmed_share_policy_with_class_checked(
+            client, parent, handle, class, false, parent_of,
+        )
+    }
+
+    /// Like [`Self::reset_confirmed_share_policy_with_class`], but accepts an explicit
+    /// `class_mismatch` signal from callers that know a confirmed class conflicts with the
+    /// existing host mirror or class-table entry (without overloading `class = None`, which also
+    /// represents an unknown class on wrappers and `rm_dup_object`).
+    pub fn reset_confirmed_share_policy_with_class_checked(
+        &mut self,
+        client: u32,
+        parent: u32,
+        handle: u32,
+        class: Option<u32>,
+        class_mismatch: bool,
+        parent_of: impl Fn(u32, u32) -> Option<u32>,
+    ) -> bool {
         let Some(slot) = self.resource_slot(client, handle) else {
             return false;
         };
         // Confirmed allocation replaces the firmware object occupying this handle, so advance
         // `instance_id` even on same-parent reuse to invalidate stale UVM bridge references.
         // Clear `invalidated` only when the confirmed class matches or can replace the mirror's
-        // class metadata, keeping unknown/unmirrored replacements fail-closed.
+        // class metadata, keeping unknown/unmirrored/mismatched replacements fail-closed.
         let new_id = self.alloc_instance_id();
         let mut class_applied = false;
         if let Some(res) = self.resources[slot].as_mut() {
             res.instance_id = new_id;
-            match class {
-                Some(new_class) if new_class == res.class => {
+            match (class, class_mismatch) {
+                (_, true) => {
+                    res.invalidated = true;
+                }
+                (Some(new_class), false) if new_class == res.class => {
                     res.invalidated = false;
                     class_applied = true;
                 }
-                Some(new_class) => {
+                (Some(new_class), false) => {
                     if let Some(descriptor) = gsp_mirror_descriptor(new_class) {
                         res.class = new_class;
                         res.internal_class = descriptor.internal_class;
                         res.high_priority = descriptor.free_priority != 0;
                         res.invalidated = false;
                         class_applied = true;
+                    } else {
+                        res.invalidated = true;
                     }
                 }
-                None => {}
+                (None, false) => {}
             }
         }
         let Some((res_parent, share_modified, child_count, parent_diverged)) =

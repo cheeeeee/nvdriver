@@ -10895,17 +10895,6 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
         }
     }
-    /// Updates the recorded class of an existing class-keyed `(client, handle)` entry when
-    /// firmware confirms a replacement allocation with a different class.
-    pub fn set_entry_class(&mut self, client: u32, handle: u32, class: u32) {
-        if let Some(slot) = self.entry_slot(client, handle) {
-            if let Some(entry) = self.entries[slot].as_mut() {
-                if matches!(entry.kind, Kind::BinaryApi | Kind::SmcSession) {
-                    entry.instance = class;
-                }
-            }
-        }
-    }
     fn find_device(&self, client: u32, handle: u32) -> Option<Entry> {
         if handle == 0 {
             return None;

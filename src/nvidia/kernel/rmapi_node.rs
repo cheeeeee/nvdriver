@@ -3610,21 +3610,18 @@ pub(crate) unsafe fn on_gsp_object_alloc_confirmed(
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
             let node = &mut *ptr;
-            let effective_class = match (
+            // Refuse any class change when a class-table entry already occupies `(client, object)`
+            // so `Server` class metadata and `GpuClasses` `Kind` (e.g. `BinaryApi` vs `Subdevice`
+            // or `SmcSession`) can never diverge; mark the retained mirror invalidated instead.
+            let (effective_class, class_mismatch) = match (
                 class,
                 node.server.resource_meta(client, object),
                 node.classes.find(client, object),
             ) {
-                (Some(new_class), Some((old_class, _, _)), Some(entry))
-                    if new_class != old_class
-                        && !matches!(
-                            entry.kind,
-                            gpu::Kind::BinaryApi | gpu::Kind::SmcSession
-                        ) =>
-                {
-                    None
+                (Some(new_class), Some((old_class, _, _)), Some(_)) if new_class != old_class => {
+                    (None, true)
                 }
-                (cls, _, _) => cls,
+                (cls, _, _) => (cls, false),
             };
             node.classes.set_entry_parent(client, object, parent);
             node.gpu_nice.remove_object(client, object);
@@ -3632,18 +3629,14 @@ pub(crate) unsafe fn on_gsp_object_alloc_confirmed(
                 .clear_share_suspended_with(client, object, |c, h| {
                     node.classes.find(c, h).map(|e| e.parent)
                 });
-            let class_applied = node.server.reset_confirmed_share_policy_with_class(
+            let _ = node.server.reset_confirmed_share_policy_with_class_checked(
                 client,
                 parent,
                 object,
                 effective_class,
+                class_mismatch,
                 |c, h| node.classes.find(c, h).map(|e| e.parent),
             );
-            if class_applied {
-                if let Some(new_class) = effective_class {
-                    node.classes.set_entry_class(client, object, new_class);
-                }
-            }
         }
     }
 }

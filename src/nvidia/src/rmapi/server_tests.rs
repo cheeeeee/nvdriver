@@ -6479,6 +6479,145 @@ fn reset_confirmed_share_policy_clears_invalidated_and_advances_instance_id() {
 }
 
 #[test]
+fn live_mirror_invalidates_only_on_explicit_mismatch_or_unmirrored_class() {
+    const DEVICE: u32 = 0x100;
+    const SUBDEVICE: u32 = 0x101;
+    const CMD: u32 = 0x2080_0102;
+    let mut server = std::boxed::Box::new(Server::<4, 64>::new());
+    let mut objects = Dependant {
+        dependant: 0,
+        owner: 0,
+        controlled: Vec::new(),
+    };
+    let mut request = Alloc {
+        root: 0,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&CALLER, &mut request, false, &mut [], &mut objects),
+        status::OK
+    );
+    let root = request.new;
+    for (parent, handle, class) in [(root, DEVICE, 0x80), (DEVICE, SUBDEVICE, 0x2080)] {
+        let size = resources::parameter_size(class, true).unwrap() as usize;
+        let mut params = std::vec![0u8; size];
+        let mut alloc = Alloc {
+            root,
+            parent,
+            new: handle,
+            class,
+            flags: 0,
+        };
+        assert_eq!(
+            server.alloc(&CALLER, &mut alloc, true, &mut params, &mut objects),
+            status::OK
+        );
+    }
+    let ctrl_req = Control {
+        client: root,
+        object: SUBDEVICE,
+        cmd: CMD,
+        flags: 0,
+        params_size: 564,
+        pointer_nonnull: true,
+    };
+    // Unknown class (`None`, `class_mismatch = false`) leaves a live mirror usable.
+    assert!(!server.reset_confirmed_share_policy_with_class_checked(
+        root,
+        DEVICE,
+        SUBDEVICE,
+        None,
+        false,
+        |_, _| None,
+    ));
+    assert!(server.resource_instance_id(root, SUBDEVICE).is_some());
+    assert_eq!(
+        server.control(
+            &CALLER,
+            &ctrl_req,
+            &mut [0; 564],
+            &EMPTY,
+            &mut objects,
+            &mut UserWrites::default(),
+        ),
+        status::OK
+    );
+
+    // Explicit `class_mismatch = true` invalidates the live mirror without mutating its class.
+    assert!(!server.reset_confirmed_share_policy_with_class_checked(
+        root,
+        DEVICE,
+        SUBDEVICE,
+        None,
+        true,
+        |_, _| None,
+    ));
+    assert_eq!(server.resource_instance_id(root, SUBDEVICE), None);
+    assert_eq!(
+        server.resource_meta(root, SUBDEVICE).map(|(c, _, _)| c),
+        Some(0x2080)
+    );
+    assert_eq!(
+        server.control(
+            &CALLER,
+            &ctrl_req,
+            &mut [0; 564],
+            &EMPTY,
+            &mut objects,
+            &mut UserWrites::default(),
+        ),
+        status::RESOURCE_LOST
+    );
+
+    // A later matching confirmation clears `invalidated`.
+    assert!(server.reset_confirmed_share_policy_with_class_checked(
+        root,
+        DEVICE,
+        SUBDEVICE,
+        Some(0x2080),
+        false,
+        |_, _| None,
+    ));
+    assert!(server.resource_instance_id(root, SUBDEVICE).is_some());
+    assert_eq!(
+        server.control(
+            &CALLER,
+            &ctrl_req,
+            &mut [0; 564],
+            &EMPTY,
+            &mut objects,
+            &mut UserWrites::default(),
+        ),
+        status::OK
+    );
+
+    // Unmirrored replacement class on a live mirror also invalidates it.
+    assert!(!server.reset_confirmed_share_policy_with_class_checked(
+        root,
+        DEVICE,
+        SUBDEVICE,
+        Some(0xdead_beef),
+        false,
+        |_, _| None,
+    ));
+    assert_eq!(server.resource_instance_id(root, SUBDEVICE), None);
+    assert_eq!(
+        server.control(
+            &CALLER,
+            &ctrl_req,
+            &mut [0; 564],
+            &EMPTY,
+            &mut objects,
+            &mut UserWrites::default(),
+        ),
+        status::RESOURCE_LOST
+    );
+}
+
+#[test]
 fn compose_require_on_child_copies_strip_grants_from_suspended_parent() {
     let (mut server, _, owner, root, _b, _c, stranger) = share_fixture();
     let mut parents: std::vec::Vec<(u32, u32, u32)> = std::vec::Vec::new();
