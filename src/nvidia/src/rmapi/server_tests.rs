@@ -6404,7 +6404,43 @@ fn reset_confirmed_share_policy_clears_invalidated_and_advances_instance_id() {
         status::RESOURCE_LOST
     );
 
-    server.reset_confirmed_share_policy(root, DEVICE, SUBDEVICE);
+    // Unknown (`None`) or unmirrored classes keep the retained mirror fail-closed.
+    assert!(!server.reset_confirmed_share_policy_with_class(
+        root,
+        DEVICE,
+        SUBDEVICE,
+        None,
+        |_, _| None
+    ));
+    assert_eq!(server.resource_instance_id(root, SUBDEVICE), None);
+    assert_eq!(
+        server.control(
+            &CALLER,
+            &ctrl_req,
+            &mut [0; 564],
+            &EMPTY,
+            &mut objects,
+            &mut UserWrites::default(),
+        ),
+        status::RESOURCE_LOST
+    );
+    assert!(!server.reset_confirmed_share_policy_with_class(
+        root,
+        DEVICE,
+        SUBDEVICE,
+        Some(0xdead_beef),
+        |_, _| None,
+    ));
+    assert_eq!(server.resource_instance_id(root, SUBDEVICE), None);
+
+    // Same-class confirmation clears `invalidated`, advances `instance_id`, and restores control.
+    assert!(server.reset_confirmed_share_policy_with_class(
+        root,
+        DEVICE,
+        SUBDEVICE,
+        Some(0x2080),
+        |_, _| None,
+    ));
     let new_id = server
         .resource_instance_id(root, SUBDEVICE)
         .expect("confirmed alloc clears invalidated");
@@ -6419,6 +6455,150 @@ fn reset_confirmed_share_policy_clears_invalidated_and_advances_instance_id() {
             &mut UserWrites::default(),
         ),
         status::OK
+    );
+
+    // Different-class confirmation replaces `class`, `internal_class`, and `high_priority`.
+    let expected_desc = resources::lookup(0x0080).unwrap();
+    assert!(server.reset_confirmed_share_policy_with_class(
+        root,
+        DEVICE,
+        SUBDEVICE,
+        Some(0x0080),
+        |_, _| None,
+    ));
+    let diff_id = server.resource_instance_id(root, SUBDEVICE).unwrap();
+    assert_ne!(diff_id, new_id);
+    assert_eq!(
+        server.resource_meta(root, SUBDEVICE),
+        Some((
+            0x0080,
+            expected_desc.internal_class,
+            expected_desc.free_priority != 0
+        ))
+    );
+}
+
+#[test]
+fn compose_require_on_child_copies_strip_grants_from_suspended_parent() {
+    let (mut server, _, owner, root, _b, _c, stranger) = share_fixture();
+    let mut parents: std::vec::Vec<(u32, u32, u32)> = std::vec::Vec::new();
+    let lookup = |ps: &[(u32, u32, u32)], c: u32, h: u32| {
+        ps.iter()
+            .rev()
+            .find(|(cl, obj, _)| *cl == c && *obj == h)
+            .map(|&(_, _, p)| p)
+    };
+    let (mut p, mut h, mut c) = (0x631u32, 0x632u32, 0x633u32);
+    server
+        .import_resource(&owner, root, root, &mut p, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, p, &mut h, 0x80, 0xe0ac20, false)
+        .unwrap();
+    parents.extend([(root, p, root), (root, h, p)]);
+
+    // Suspend ancestor `p`, grant temporary ALL dup access on `h`, then import child `c` under `h`.
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree_with(root, p, |cl, obj| lookup(&parents, cl, obj));
+    assert_eq!(
+        server.share_resource_with(&owner, root, h, 0, 1, 0, ACCESS_DUP_OBJECT, |cl, obj| {
+            lookup(&parents, cl, obj)
+        }),
+        status::OK
+    );
+    assert!(server.strip_grants_on_unsuspend_for_test(root, h));
+    server
+        .import_resource(&owner, root, h, &mut c, 0x2, 0x2, false)
+        .unwrap();
+    parents.push((root, c, h));
+
+    // Applying COMPOSE REQUIRE on `c` copies `h`'s temporary grant and must propagate
+    // `strip_grants_on_unsuspend` so recovery strips the copied grant while keeping REQUIRE.
+    assert_eq!(
+        server.share_resource_with(
+            &owner,
+            root,
+            c,
+            0,
+            1,
+            u16::from(crate::rmapi::client::SHARE_ACTION_COMPOSE)
+                | u16::from(crate::rmapi::client::SHARE_ACTION_REQUIRE),
+            ACCESS_DUP_OBJECT,
+            |cl, obj| lookup(&parents, cl, obj),
+        ),
+        status::OK
+    );
+    assert!(server.strip_grants_on_unsuspend_for_test(root, c));
+
+    // Unsuspending `p` strips the temporary grant on both `h` and `c`.
+    server.clear_share_suspended_with(root, p, |cl, obj| lookup(&parents, cl, obj));
+    assert!(!server.strip_grants_on_unsuspend_for_test(root, h));
+    assert!(!server.strip_grants_on_unsuspend_for_test(root, c));
+    assert!(
+        !server.may_dup_from_device_with_parent(&stranger, 0, root, h, false, |cl, obj| {
+            lookup(&parents, cl, obj)
+        })
+    );
+    assert!(
+        !server.may_dup_from_device_with_parent(&stranger, 0, root, c, false, |cl, obj| {
+            lookup(&parents, cl, obj)
+        })
+    );
+
+    // Also confirm a copied temporary grant with a REQUIRE CLIENT restriction strips the grant
+    // on unsuspend while preserving the REQUIRE restriction against later ALL grants.
+    let mut c2 = 0x634u32;
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree_with(root, p, |cl, obj| lookup(&parents, cl, obj));
+    assert_eq!(
+        server.share_resource_with(&owner, root, h, 0, 1, 0, ACCESS_DUP_OBJECT, |cl, obj| {
+            lookup(&parents, cl, obj)
+        }),
+        status::OK
+    );
+    server
+        .import_resource(&owner, root, h, &mut c2, 0x2, 0x2, false)
+        .unwrap();
+    parents.push((root, c2, h));
+    assert_eq!(
+        server.share_resource_with(
+            &owner,
+            root,
+            c2,
+            root,
+            crate::rmapi::client::SHARE_TYPE_CLIENT,
+            u16::from(crate::rmapi::client::SHARE_ACTION_COMPOSE)
+                | u16::from(crate::rmapi::client::SHARE_ACTION_REQUIRE),
+            ACCESS_DUP_OBJECT,
+            |cl, obj| lookup(&parents, cl, obj),
+        ),
+        status::OK
+    );
+    assert!(server.strip_grants_on_unsuspend_for_test(root, c2));
+    server.clear_share_suspended_with(root, p, |cl, obj| lookup(&parents, cl, obj));
+    assert!(!server.strip_grants_on_unsuspend_for_test(root, c2));
+    assert!(
+        !server.may_dup_from_device_with_parent(&stranger, 0, root, c2, false, |cl, obj| {
+            lookup(&parents, cl, obj)
+        })
+    );
+    assert_eq!(
+        server.share_resource_with(
+            &owner,
+            root,
+            c2,
+            0,
+            crate::rmapi::client::SHARE_TYPE_ALL,
+            u16::from(crate::rmapi::client::SHARE_ACTION_COMPOSE),
+            ACCESS_DUP_OBJECT,
+            |cl, obj| lookup(&parents, cl, obj),
+        ),
+        status::OK
+    );
+    assert!(
+        !server.may_dup_from_device_with_parent(&stranger, 0, root, c2, false, |cl, obj| {
+            lookup(&parents, cl, obj)
+        })
     );
 }
 

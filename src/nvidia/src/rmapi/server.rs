@@ -293,6 +293,14 @@ pub(crate) const fn is_non_copyable_class(class: u32) -> bool {
     ) || super::channel::is_gr_class(class)
 }
 
+fn gsp_mirror_descriptor(class: u32) -> Option<&'static ResourceDescriptor> {
+    resources::lookup(class).or_else(|| {
+        matches!(class, 0xc76f | 0xcb6f)
+            .then(|| resources::lookup(0xc56f))
+            .flatten()
+    })
+}
+
 /// Classes that take no child objects here. `NV9010_VBLANK_CALLBACK` is a CPU-only reservation whose release must
 /// stay a leaf free: no pending-free list growth and no event cancellation (which waits for a running callback) under
 /// the RM locks. Stock accepts any-parent classes such as events (`0x78`) beneath a `VblankCallback`
@@ -2420,16 +2428,48 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         handle: u32,
         parent_of: impl Fn(u32, u32) -> Option<u32>,
     ) {
+        let _ =
+            self.reset_confirmed_share_policy_with_class(client, parent, handle, None, parent_of);
+    }
+
+    /// Resets share policy state after firmware confirms a replacement allocation at `handle`.
+    /// Returns `true` when `class` matched or replaced the resource's host mirror metadata (so
+    /// `invalidated` could be cleared and a matching class-table entry may adopt `class`).
+    pub fn reset_confirmed_share_policy_with_class(
+        &mut self,
+        client: u32,
+        parent: u32,
+        handle: u32,
+        class: Option<u32>,
+        parent_of: impl Fn(u32, u32) -> Option<u32>,
+    ) -> bool {
         let Some(slot) = self.resource_slot(client, handle) else {
-            return;
+            return false;
         };
         // Confirmed allocation replaces the firmware object occupying this handle, so advance
-        // `instance_id` (invalidating stale UVM bridge references) and clear any retained
-        // `invalidated` marker even on same-parent reuse.
+        // `instance_id` even on same-parent reuse to invalidate stale UVM bridge references.
+        // Clear `invalidated` only when the confirmed class matches or can replace the mirror's
+        // class metadata, keeping unknown/unmirrored replacements fail-closed.
         let new_id = self.alloc_instance_id();
+        let mut class_applied = false;
         if let Some(res) = self.resources[slot].as_mut() {
             res.instance_id = new_id;
-            res.invalidated = false;
+            match class {
+                Some(new_class) if new_class == res.class => {
+                    res.invalidated = false;
+                    class_applied = true;
+                }
+                Some(new_class) => {
+                    if let Some(descriptor) = gsp_mirror_descriptor(new_class) {
+                        res.class = new_class;
+                        res.internal_class = descriptor.internal_class;
+                        res.high_priority = descriptor.free_priority != 0;
+                        res.invalidated = false;
+                        class_applied = true;
+                    }
+                }
+                None => {}
+            }
         }
         let Some((res_parent, share_modified, child_count, parent_diverged)) =
             self.resources[slot].as_ref().map(|r| {
@@ -2441,7 +2481,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 )
             })
         else {
-            return;
+            return class_applied;
         };
         if res_parent != parent || parent_diverged {
             // Check suspension against the newly confirmed `parent` (not the stale native
@@ -2449,7 +2489,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             let suspended = self.is_share_suspended(client, handle)
                 || self.is_share_chain_suspended_with(client, parent, parent_of);
             self.apply_policy_reset_outcome(slot, share_modified, suspended, true, true);
-            return;
+            return class_applied;
         }
         let suspended = self.is_share_chain_suspended_with(client, handle, parent_of);
         self.apply_policy_reset_outcome(
@@ -2459,6 +2499,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             false,
             false,
         );
+        class_applied
     }
 
     fn finish_pending_policy_reset_with(
@@ -2696,6 +2737,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         {
             return status::NO_MEMORY;
         }
+        let copied_strip_grants = !modified
+            && matches!(
+                base,
+                Some(ActiveShareList::Resource(src_slot))
+                    if self.resources[src_slot].is_some_and(|r| r.strip_grants_on_unsuspend)
+            );
         if !modified {
             if let Some(list) = base {
                 self.copy_share_list(client, list, slot);
@@ -2710,13 +2757,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         // while keeping recorded restrictions intact.
         if let Some(res) = self.resources[slot].as_mut() {
             // Preserve a pending replacement reset across every edit made while an ancestor
-            // is suspended (including COMPOSE REQUIRE/REVOKE), and mark grants added during
-            // explicit suspension so unsuspension strips them while preserving restrictions.
+            // is suspended (including COMPOSE REQUIRE/REVOKE), propagate temporary-grant state
+            // when copying an inherited list (even on restriction edits), and mark grants added
+            // during explicit suspension so unsuspension strips them while preserving restrictions.
             if !suspended {
                 res.pending_policy_reset = false;
             }
             if !compose {
                 res.strip_grants_on_unsuspend = false;
+            } else if copied_strip_grants {
+                res.strip_grants_on_unsuspend = true;
             }
             if explicit_suspended && is_grant {
                 res.strip_grants_on_unsuspend = true;
@@ -3600,11 +3650,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         handle: u32,
         class: u32,
     ) -> NvStatus {
-        let Some(descriptor) = resources::lookup(class).or_else(|| {
-            matches!(class, 0xc76f | 0xcb6f)
-                .then(|| resources::lookup(0xc56f))
-                .flatten()
-        }) else {
+        let Some(descriptor) = gsp_mirror_descriptor(class) else {
             return status::INVALID_CLASS;
         };
         let Some(client_slot) = self.client_slot(root) else {

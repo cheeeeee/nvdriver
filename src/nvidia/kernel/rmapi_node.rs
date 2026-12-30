@@ -3592,31 +3592,58 @@ pub(crate) unsafe fn reserve_gsp_object_free_suspension(count: usize) -> bool {
     }
 }
 
-/// Updates class-table parent state and resets/clears share policy suspension after GSP-RM
+/// Updates class-table parent/class state and resets/clears share policy suspension after GSP-RM
 /// confirms allocation of `(client, object)` under `parent`.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock` and no other `&Node`/`&mut Node` borrow is active.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn on_gsp_object_alloc_confirmed(client: u32, parent: u32, object: u32) {
+pub(crate) unsafe fn on_gsp_object_alloc_confirmed(
+    client: u32,
+    parent: u32,
+    object: u32,
+    class: Option<u32>,
+) {
     // SAFETY: Caller holds `nv_rs_rmapi_lock` exclusively with no active `Node` references, so
     // `RMAPI_NODE_PTR` (when non-null) is valid for mutable access.
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
             let node = &mut *ptr;
+            let effective_class = match (
+                class,
+                node.server.resource_meta(client, object),
+                node.classes.find(client, object),
+            ) {
+                (Some(new_class), Some((old_class, _, _)), Some(entry))
+                    if new_class != old_class
+                        && !matches!(
+                            entry.kind,
+                            gpu::Kind::BinaryApi | gpu::Kind::SmcSession
+                        ) =>
+                {
+                    None
+                }
+                (cls, _, _) => cls,
+            };
             node.classes.set_entry_parent(client, object, parent);
             node.gpu_nice.remove_object(client, object);
             node.server
                 .clear_share_suspended_with(client, object, |c, h| {
                     node.classes.find(c, h).map(|e| e.parent)
                 });
-            node.server.reset_confirmed_share_policy_with(
+            let class_applied = node.server.reset_confirmed_share_policy_with_class(
                 client,
                 parent,
                 object,
+                effective_class,
                 |c, h| node.classes.find(c, h).map(|e| e.parent),
             );
+            if class_applied {
+                if let Some(new_class) = effective_class {
+                    node.classes.set_entry_class(client, object, new_class);
+                }
+            }
         }
     }
 }

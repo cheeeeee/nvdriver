@@ -4345,7 +4345,12 @@ pub fn forward_escape(
                     // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
                     // `&Node`/`&mut Node` borrow inside this path.
                     unsafe {
-                        crate::rmapi_node::on_gsp_object_alloc_confirmed(client, parent, object)
+                        crate::rmapi_node::on_gsp_object_alloc_confirmed(
+                            client,
+                            parent,
+                            object,
+                            Some(class),
+                        )
                     };
                     let _ = ws.legacy_objects.record(client, parent, object, class);
                     if class != 0x0080 {
@@ -4496,6 +4501,7 @@ pub fn forward_escape(
                         payload.client,
                         payload.parent,
                         payload.object,
+                        None,
                     )
                 };
                 let _ = ws
