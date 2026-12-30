@@ -4715,10 +4715,10 @@ impl<A: RmAlloc> Table<A> {
             }
             if first_rm_in_group {
                 let mut failed_sibling: Option<(u32, NvStatus)> = None;
-                for other in self
-                    .members(request.client, ch_group)
-                    .filter(|other| other.handle != request.parent)
-                {
+                for other in self.members(request.client, ch_group) {
+                    if other.handle == request.parent {
+                        continue;
+                    }
                     let other_ext = resolver
                         .space(request.client, other.space)
                         .is_ok_and(|space| space.space.externally_owned);
@@ -4734,10 +4734,10 @@ impl<A: RmAlloc> Table<A> {
                     }
                 }
                 if let Some((failed_handle, sibling_st)) = failed_sibling {
-                    for other in self
-                        .members(request.client, ch_group)
-                        .filter(|other| other.handle != request.parent)
-                    {
+                    for other in self.members(request.client, ch_group) {
+                        if other.handle == request.parent {
+                            continue;
+                        }
                         if other.handle == failed_handle {
                             break;
                         }
@@ -5807,11 +5807,15 @@ impl<A: RmAlloc> Table<A> {
         };
         // Restore debt left on a member by an earlier call still counts, so the group flag
         // is recomputed here rather than only ever set.
-        let restore_debt = restore_failed
-            || mode_unverified
-            || self
-                .members(client, group_handle)
-                .any(|ch| ch.compute_preemption_restore_pending);
+        let mut restore_debt = restore_failed || mode_unverified;
+        if !restore_debt {
+            for ch in self.members(client, group_handle) {
+                if ch.compute_preemption_restore_pending {
+                    restore_debt = true;
+                    break;
+                }
+            }
+        }
         if let Some(group) = self.group_mut(client, group_handle) {
             if mode_applied {
                 group.compute_preemption = mode;
