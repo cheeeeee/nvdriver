@@ -557,6 +557,15 @@ stock `240:0` node left from a previous stock module load makes `cuInit` fail wi
 with the sysfs link present; replace it with the bind mount or symlink to `/dev/nvidia-rs-uvm`. When
 the UVM node has stock's kind of number (next section), `nvidia-modprobe` repairs a stale node itself.
 
+**Stale `/dev/nvidia-modeset` node after a live swap.** After unloading stock `nvidia_modeset`
+without rebooting, devtmpfs can keep stock's old `195:254` `/dev/nvidia-modeset` node even though
+`nvidia_rs_modeset` registers misc `/dev/nvidia-rs-modeset` and logs
+`registered /dev/nvidia-rs-modeset and /dev/nvidia-modeset`. Opening `/dev/nvidia-modeset` then
+fails with `ENXIO`, and `vulkaninfo --summary` can hit `vkGetPhysicalDeviceDisplayPropertiesKHR`
+`ERROR_UNKNOWN` and segfault in `libnvidia-eglcore.so.620.85.02` during `__cxa_finalize` (see
+`#2167` for the `display_present=0` case). Bind-mount `/dev/nvidia-rs-modeset` onto
+`/dev/nvidia-modeset` (or run through `tools/rmapi_namespace_launcher.py`, or reboot).
+
 ### `nvidia-smi` works but `cuInit(0)` returns 3 (CUDA_ERROR_NOT_INITIALIZED)
 
 Working NVML telemetry does not establish that CUDA initialization or UVM works.
