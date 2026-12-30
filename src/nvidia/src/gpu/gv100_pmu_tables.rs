@@ -192,6 +192,12 @@ pub struct Vbios<'a> {
 }
 
 impl<'a> Vbios<'a> {
+    fn pwr_sensor_rows(&self) -> Option<(usize, u8, RomRows<'a>)> {
+        let offset = self.table(0x28)?;
+        let table = self.rom.get(offset..)?;
+        Some((offset, *table.first()?, RomRows::new(table, 3, 2, 4, 13)?))
+    }
+
     /// `bit`: offset of the BIT header (`rom_bit::locate`).
     pub fn new(rom: &'a [u8], bit: u32, base: u32, expansion: u32) -> Option<Self> {
         let directory =
@@ -1886,7 +1892,7 @@ fn vfe_equ<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
 
 /// What the VPSTATE table must have in its header: version 2.0, at least 11 bytes and a base entry that is not empty, as
 /// in stock (`_nv000271rm` `0x282a6a`, `_nv013055rm` `0x27eb47`, `0x27eb7a`, `0x27ec50`), and a whole word in a sub-entry.
-const fn vpstate_header_is_valid(ver: u8, hs: usize, es: usize, ss: usize) -> bool {
+pub(crate) const fn vpstate_header_is_valid(ver: u8, hs: usize, es: usize, ss: usize) -> bool {
     ver == 0x20 && hs >= 11 && es != 0 && ss >= 4
 }
 
@@ -1931,7 +1937,7 @@ fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
         // here such a row stays, with level 0. None is known on a GV100.
         let id = vb.b(rec)?;
         if id != 0 && id <= 0x0f {
-            o.u8(e + 6, vpstate_level(vb, id)?)?;
+            o.u8(e + 6, pstate_rank(vb, id)?.0)?;
         }
         let mut mask = 0u32;
         let mut d = 0;
@@ -1951,6 +1957,8 @@ fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
     }
     Some(())
 }
+
+use super::gp100_perf_tables::ClockBounds;
 
 fn pstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
     let t = vb.table(0x00)?;
@@ -1987,14 +1995,14 @@ fn pstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
             let mut d = 0;
             while d < sn {
                 let sb = rec + bs + d * ss;
-                let nom = u32::from(vb.u16(sb)?);
+                let nom = vb.u16(sb)?;
                 let mm = vb.u32(sb + 2)?;
                 if nom != 0 || mm != 0 {
-                    let (lo, hi) = (mm & 0x3fff, (mm >> 14) & 0x3fff);
+                    let clocks = ClockBounds::from_pstate_words(nom, mm);
                     let k = if d < 8 { 1000 } else { 1 }; // [O] domain 8 is not a clock
-                    o.u32(e + 0x14 + d * 12, nom * k)?;
-                    o.u32(e + 0x18 + d * 12, lo * k)?;
-                    o.u32(e + 0x1c + d * 12, hi * k)?;
+                    o.u32(e + 0x14 + d * 12, u32::from(clocks.nominal_mhz) * k)?;
+                    o.u32(e + 0x18 + d * 12, u32::from(clocks.min_mhz) * k)?;
+                    o.u32(e + 0x1c + d * 12, u32::from(clocks.max_mhz) * k)?;
                 }
                 d += 1;
             }
@@ -2041,7 +2049,7 @@ fn pstate_flags(rom: u8) -> u32 {
 /// Level (rank among the valid P-states, lowest first) a VPSTATE row belongs to: the first
 /// level at least as fast as the row's P-state, or the last level when there is none
 /// (`_nv013055rm` 0x27ed35..0x27ed95; its bound `group+0x190` is the last level's index).
-fn vpstate_level(vb: &Vbios<'_>, id: u8) -> Option<u8> {
+fn pstate_rank(vb: &Vbios<'_>, id: u8) -> Option<(u8, Option<usize>)> {
     let number = pstate_number(id)?;
     let t = vb.table(0x00)?;
     let (hs, bs, n, ss, sn) = (
@@ -2051,19 +2059,32 @@ fn vpstate_level(vb: &Vbios<'_>, id: u8) -> Option<u8> {
         usize::from(vb.b(t + 4)?),
         usize::from(vb.b(t + 5)?),
     );
-    let (mut fit, mut levels) = (None, 0u8);
+    let (mut fit, mut disp, mut levels) = (None, None, 0u8);
     let mut i = 0;
     while i < n {
-        let row = vb.b(t + hs + i * (bs + ss * sn))?;
+        let at = t + hs + i * (bs + ss * sn);
+        let row = vb.b(at)?;
         if row != 0xff {
             if fit.is_none() && pstate_number(row)? <= number {
                 fit = Some(levels);
+                if bs >= 3 && ss >= 6 && sn > 7 {
+                    disp = Some(at + bs + 7 * ss);
+                }
             }
             levels += 1;
         }
         i += 1;
     }
-    Some(fit.unwrap_or(levels.saturating_sub(1)))
+    Some((fit.unwrap_or(levels.saturating_sub(1)), disp))
+}
+
+/// P0 rank and nominal DISP kHz for the PERF notice. Only the nominal word is needed.
+pub fn p0_notice_data(vb: &Vbios<'_>) -> Option<(u8, u32)> {
+    let (rank, disp) = pstate_rank(vb, 0x0f)?;
+    Some((
+        rank,
+        u32::from(ClockBounds::pstate_mhz(vb.u16(disp?)?)) * 1000,
+    ))
 }
 
 // ------------------------------------------------------------------- PMGR
@@ -2301,17 +2322,19 @@ fn pwr_sensor_class(raw_type: u8) -> u8 {
     raw_type & 0x0f
 }
 
+fn pwr_sensor_shunt(row: &[u8], channel: usize) -> u16 {
+    le::idx::u16(row, 5 + 2 * channel)
+}
+
 fn pwr_sensor<S: FnMut(u32, u8)>(
     vb: &Vbios<'_>,
     support: PmgrSensorSupport,
     o: &mut Out<'_, S>,
 ) -> Option<()> {
-    let t = vb.table(0x28)?;
-    let table = vb.rom.get(t..)?;
-    let rows = RomRows::new(table, 3, 2, 4, 13)?;
+    let (t, version, rows) = vb.pwr_sensor_rows()?;
     // _nv000252rm dispatches by major version. This encodes the v2
     // 1b3d, 1b4d and 1b5d families (stock divergence SD-54).
-    if t == 0 || table[0] & 0xf0 != 0x20 || rows.stride > 44 || rows.iter().len() > 32 {
+    if t == 0 || version & 0xf0 != 0x20 || rows.stride > 44 || rows.iter().len() > 32 {
         return None;
     }
     let dcb = vb.pmgr_dcb()?;
@@ -2352,7 +2375,7 @@ fn pwr_sensor<S: FnMut(u32, u8)>(
                     let fxp8_8 = u16::from(row[2] & 1);
                     for c in 0..3 {
                         o.u16(e + 0x0e + 4 * c, fxp8_8)?;
-                        o.u16(e + 0x10 + 4 * c, le::idx::u16(row, 5 + 2 * c))?;
+                        o.u16(e + 0x10 + 4 * c, pwr_sensor_shunt(row, c))?;
                     }
                     o.u16(e + 0x1a, le::idx::u16(row, 11))?;
                     if row.len() >= 17 {
@@ -2408,6 +2431,16 @@ struct PwrDevices {
     /// VBIOS `PWR_CHRELATIONSHIP` table; for synthetic tables without one, true only
     /// when type-2 `(a, b)` input pairs do not collide).
     subgroup_safe: bool,
+}
+
+impl PwrDevices {
+    fn channel_offset(&self, channel: usize) -> usize {
+        self.t + self.hs + channel * self.es
+    }
+
+    fn relationship_offset(&self, relationship: usize) -> usize {
+        self.channel_offset(self.n) + relationship * self.rel_es
+    }
 }
 
 fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
@@ -2537,7 +2570,7 @@ fn pwr_channel_poll_mask(vb: &Vbios<'_>, channels: &PwrDevices) -> Option<u32> {
         if channels.phys_mask & bit == 0 {
             continue;
         }
-        let channel = channels.t + channels.hs + i * channels.es;
+        let channel = channels.channel_offset(i);
         let index = usize::from(vb.b(channel + 14)?);
         // _nv015452rm forwards the query to the underlying device. The
         // INA3221 channels, including Quadro's channel 10, are polled.
@@ -2561,10 +2594,9 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     // (`+0x20`) of type-2 (SUMMATION) channels, matching stock 580.178.04 capture.
     let mut rel_ch = [0xffu8; 32];
     if d.has_rel_table {
-        let rel_base = d.t + d.hs + d.n * d.es;
         let mut j = 0;
         while j < d.rel_n {
-            let r = rel_base + j * d.rel_es;
+            let r = d.relationship_offset(j);
             if vb.b(r)? != 0 {
                 rel_ch[j] = vb.b(r + 1)?;
             }
@@ -2575,7 +2607,7 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     if d.has_rel_table {
         let mut i = 0;
         while i < d.n {
-            let v = d.t + d.hs + i * d.es;
+            let v = d.channel_offset(i);
             if vb.b(v)? == 0x02 {
                 let (first, last) = (usize::from(vb.b(v + 14)?), usize::from(vb.b(v + 15)?));
                 let mut j = first;
@@ -2617,7 +2649,7 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
 
     let mut i = 0;
     while i < d.n {
-        let v = d.t + d.hs + i * d.es;
+        let v = d.channel_offset(i);
         let ty = vb.b(v)?;
         if d.mask & 1 << i != 0 {
             let e = 0x30 + i * 0x150;
@@ -2659,10 +2691,9 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     // halts if this header (`01 ff ff 00`) is missing.
     let sub = 0x30 + 32 * 0x150;
     if d.has_rel_table {
-        let rel_base = d.t + d.hs + d.n * d.es;
         let mut j = 0;
         while j < d.rel_n {
-            let r = rel_base + j * d.rel_es;
+            let r = d.relationship_offset(j);
             if vb.b(r)? == 1 {
                 let ch = u32::from(vb.b(r + 1)?);
                 let weight = vb.u32(r + 2)?;
@@ -2674,7 +2705,7 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     } else if d.subgroup_safe {
         let mut i = 0;
         while i < d.n {
-            let v = d.t + d.hs + i * d.es;
+            let v = d.channel_offset(i);
             if vb.b(v)? == 0x02 {
                 let (a, b) = (usize::from(vb.b(v + 14)?), usize::from(vb.b(v + 15)?));
                 o.u32(sub + 0x10 + a * 0x40 + 4, 1)?;
@@ -3384,10 +3415,136 @@ pub const COPY_OUT: Group = Group {
     region: 0xe20,
 };
 
+const COPY_OUT_SLOT_POWER: u32 = 0x0c;
+
+fn copy_out_slot_at(channel: u8) -> u32 {
+    COPY_OUT.surface + 0x10 + 0x60 * u32::from(channel)
+}
+
 /// Where in the super-surface the PMU puts the power of a `channel` (0..=31) in mW, then its current
 /// in mA: one record of 0x60 bytes for each channel.
 pub fn copy_out_power_at(channel: u8) -> u32 {
-    COPY_OUT.surface + 0x1c + 0x60 * u32::from(channel)
+    copy_out_slot_at(channel) + COPY_OUT_SLOT_POWER
+}
+
+/// The two aggregate input readings identified by the Quadro GV100 and Tesla V100 PCIe ROMs.
+#[derive(Clone, Copy)]
+#[repr(u32)]
+pub enum PcieInputRail {
+    Slot,
+    External,
+}
+
+impl PcieInputRail {
+    pub const ALL: [Self; 2] = [Self::Slot, Self::External];
+
+    const fn channel(self) -> u8 {
+        match self {
+            Self::Slot => 3,
+            Self::External => 6,
+        }
+    }
+
+    const fn rom_identity(self) -> [u8; 2] {
+        match self {
+            Self::Slot => [1, 0xff],
+            Self::External => [2, 0xfb],
+        }
+    }
+
+    pub fn copy_out_offset(self) -> u32 {
+        copy_out_slot_at(self.channel())
+    }
+
+    /// Decode a completed, already-qualified COPY_OUT slot. A matching type word is required
+    /// even at zero power because the host zeroes these slots before asking the firmware.
+    pub fn decode_mw(self, mut read: impl FnMut(u32) -> Option<u32>) -> Option<u32> {
+        let expected_type = match self {
+            Self::Slot => 3,
+            Self::External => 1,
+        };
+        if read(self.copy_out_offset())? != expected_type {
+            return None;
+        }
+        let mw = read(copy_out_power_at(self.channel()))?;
+        (mw <= super::thermal_power::VALID_POWER_MW_MAX).then_some(mw)
+    }
+}
+
+/// Qualifies the label-to-slot mapping using the same ROM as the PMU SET and COPY_OUT
+/// shape. The two observed layouts differ by a polled sensor at Quadro channel 10,
+/// which shares the external subtotal's rail code but has a different type.
+#[inline(never)]
+pub fn verified_pcie_input_rails(vb: &Vbios<'_>, request_mask: u32) -> bool {
+    verified_pcie_input_layout(vb, request_mask).is_some()
+}
+
+fn verified_pcie_input_layout(vb: &Vbios<'_>, request_mask: u32) -> Option<()> {
+    let expected_poll = match request_mask {
+        0x83ff => 0xff,
+        0x87ff => 0x4ff,
+        _ => return None,
+    };
+    let d = pwr_devices(vb)?;
+    if vb.b(d.t)? != 0x20
+        || d.es != 22
+        || !d.has_rel_table
+        || d.rel_n < 3
+        || d.mask != request_mask
+        || pwr_channel_poll_mask(vb, &d)? != expected_poll
+    {
+        return None;
+    }
+
+    for rail in PcieInputRail::ALL {
+        for other in 0..d.n {
+            if other != usize::from(rail.channel()) && e32_contains(expected_poll, other as u8) {
+                let at = d.channel_offset(other);
+                if [vb.b(at)?, vb.b(at + 1)?] == rail.rom_identity() {
+                    return None;
+                }
+            }
+        }
+    }
+    // The slot and the two external inputs are ports 0, 1 and 2 of the same
+    // polled INA3221. The expected input calibration is unsigned 8.8 mΩ.
+    let (_, version, sensors) = vb.pwr_sensor_rows()?;
+    let sensor = sensors.at(0)?;
+    if version != 0x20 || pwr_sensor_class(sensor[0]) != 1 || sensor[2] & 1 == 0 {
+        return None;
+    }
+    for (provider, identity) in [PcieInputRail::Slot.rom_identity(), [1, 0xfc], [1, 0xfa]]
+        .into_iter()
+        .enumerate()
+    {
+        let channel = usize::from(PcieInputRail::Slot.channel()) + provider;
+        let at = d.channel_offset(channel);
+        if [vb.b(at)?, vb.b(at + 1)?] != identity
+            || [vb.b(at + 14)?, vb.b(at + 15)?] != [0, provider as u8]
+            || vb.u16(at + 6)? != 0x1000
+            || pwr_sensor_shunt(sensor, provider) != 0x0500
+        {
+            return None;
+        }
+        // The board sum includes the slot and both auxiliary shunts once. The external
+        // sum uses only the two auxiliary shunts, at unit weight.
+        let link = d.relationship_offset(provider);
+        if [vb.b(link)?, vb.b(link + 1)?] != [1, channel as u8] || vb.u32(link + 2)? != 0x1000 {
+            return None;
+        }
+    }
+    let board = d.channel_offset(0);
+    let external = d.channel_offset(usize::from(PcieInputRail::External.channel()));
+    if [vb.b(external)?, vb.b(external + 1)?] != PcieInputRail::External.rom_identity()
+        || [vb.b(board)?, vb.b(board + 1)?] != [2, 0xf5]
+        || [vb.b(board + 14)?, vb.b(board + 15)?] != [0, 2]
+        || [vb.b(external + 14)?, vb.b(external + 15)?] != [1, 2]
+        || vb.u16(external + 6)? != 0x1000
+        || vb.u16(board + 6)? != 0x1000
+    {
+        return None;
+    }
+    Some(())
 }
 
 /// Index of the copy-out in [`request_len`] / [`request_byte`] (0..=8 are the SETs).
@@ -3557,6 +3714,8 @@ pub struct VbiosVoltConfig {
     pub default_pwm_dev_idx: u8,
     /// 12-bit hardware PWM period (`108_000_000 / freq_hz`, `1..=0x0fff`) from `param0[23:0]`.
     pub raw_period: u32,
+    /// Raw hardware duty stride. Zero is treated as one when enumerating entries.
+    pub duty_stride: u8,
     /// Signed 22-bit-extended PWM base voltage in µV from `param3[23:0]` (`_nv000275rm`).
     pub volt_base_uv: i32,
     /// Signed 22-bit-extended PWM offset scale in µV from `param4[23:0]` (`_nv000275rm`).
@@ -3639,7 +3798,7 @@ const fn volt_rail_hal(ver_hi: u8, hdr4: u8) -> Option<u8> {
     }
 }
 
-const fn volt_domain_from_idx(hal: u8, idx: u8) -> u8 {
+pub(crate) const fn volt_domain_from_idx(hal: u8, idx: u8) -> u8 {
     match (hal, idx) {
         (0..=2, 0) => VOLT_DOMAIN_LOGIC,
         (1, 1) => 2,
@@ -3655,17 +3814,19 @@ const fn volt_domain_from_idx(hal: u8, idx: u8) -> u8 {
 /// Stock 580.178.04 RM has no pre-sweep `stride * |scale| < raw_period` filter (`_nv000275rm`,
 /// `_nv060676rm`, `_nv016580rm`). Rejects configurations with more than
 /// `VOLT_DEVICE_MAX_ENTRIES` (`256`) in-range entries (`_nv000275rm` `0x2a9d75` ->
-/// `NV_ERR_INVALID_STATE`) or where stock `_nv060679rm` leaves `voltStepuV == 0` (fewer than
-/// two reachable entries in `[min_uv, max_uv]` or equal lowest two sorted entries), avoiding
-/// synthetic single-point fallbacks that could exceed `|scale_uv|`.
-fn volt_pwm_step_uv(
+/// `NV_ERR_INVALID_STATE`), `raw_period == 0`, or (if `!allow_zero_step`) `voltStepuV == 0`.
+pub(crate) fn volt_pwm_step_uv(
     raw_period: u32,
     base_uv: i32,
     scale_uv: i32,
     min_uv: u32,
     max_uv: u32,
     stride: u8,
+    allow_zero_step: bool,
 ) -> Option<u32> {
+    if raw_period == 0 {
+        return None;
+    }
     let step_k = u32::from(if stride == 0 { 1 } else { stride });
     let period_i64 = i64::from(raw_period);
     let base_i64 = i64::from(base_uv);
@@ -3702,10 +3863,10 @@ fn volt_pwm_step_uv(
         k = k.saturating_add(step_k).min(raw_period);
     }
     if count < 2 {
-        return None;
+        return allow_zero_step.then_some(0);
     }
     let step = lo1.saturating_sub(lo0);
-    (step > 0).then_some(step)
+    (allow_zero_step || step > 0).then_some(step)
 }
 
 /// The `LOGIC` rail's row of the `VOLT_RAIL` table: (table version, HAL, row number, row).
@@ -3743,18 +3904,31 @@ pub fn volt_rail_equations(vb: &Vbios<'_>) -> Option<VoltRailEquations> {
 
 /// Intersect the board's default LOGIC device limits with the driver limits.
 pub fn vbios_volt_bounds(vb: &Vbios<'_>) -> Option<(u32, u32)> {
-    use crate::gpu::pmu_volt::{MAX_SAFE_VOLT_UV, MIN_SAFE_VOLT_UV};
+    vbios_volt_authority(vb).map(|(bounds, _)| bounds)
+}
+
+/// Board-intersected limits and eligibility for the standard GV100 rollback PWM grid.
+pub fn vbios_volt_authority(vb: &Vbios<'_>) -> Option<((u32, u32), bool)> {
+    use crate::gpu::gv100_p0_boost::P0_VID_PERIOD;
+    use crate::gpu::pmu_volt::{PwmVoltScale, MAX_SAFE_VOLT_UV, MIN_SAFE_VOLT_UV};
     // Stock divergence SD-215: a usable BIT 'P' with a null device pointer keeps driver limits.
     let p = vb.perf_token(VOLT_BIT_P_MIN_BYTES)?;
     if vb.u32(p + 0x6c)? == 0 {
-        return Some((MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV));
+        // A confirmed absent PWM device uses the standard grid as local SD-215 policy.
+        return Some(((MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV), true));
     }
     let cfg = parse_volt_config(vb)?;
     let (low, high) = (
         cfg.volt_min_uv.max(MIN_SAFE_VOLT_UV),
         cfg.volt_max_uv.min(MAX_SAFE_VOLT_UV),
     );
-    (low <= high).then_some((low, high))
+    let scale = PwmVoltScale::STANDARD;
+    let standard = cfg.raw_period == P0_VID_PERIOD
+        && cfg.volt_base_uv == scale.base_uv
+        && cfg.volt_offset_scale_uv == scale.offset_scale_uv
+        && cfg.duty_stride <= 1
+        && cfg.volt_step_uv == scale.quantum_uv;
+    (low <= high).then_some(((low, high), standard))
 }
 
 /// Parses read-only GV100 VBIOS VOLT 3.x (`BIT 'P'` v2 `VOLT_RAIL` `+0x68` and
@@ -3834,12 +4008,14 @@ pub fn parse_volt_config(vb: &Vbios<'_>) -> Option<VbiosVoltConfig> {
             volt_min_uv,
             volt_max_uv,
             rec[19],
+            false,
         )?;
         found = Some(VbiosVoltConfig {
             volt_domain_hal: hal,
             logic_rail_idx,
             default_pwm_dev_idx: idx as u8,
             raw_period,
+            duty_stride: rec[19],
             volt_base_uv,
             volt_offset_scale_uv,
             volt_min_uv,

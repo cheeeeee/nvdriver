@@ -25,6 +25,7 @@ import subprocess
 import sys
 import uuid
 import xml.etree.ElementTree as ET
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -39,13 +40,17 @@ HWMON_START = "NV_PARITY_HWMON_START"
 HWMON_END = "NV_PARITY_HWMON_END"
 
 # ga10x_cuda_smoke.py output: `NAME: OK ...`, `GA10X_CUDA_SMOKE_PASS`, `GA10X_CUDA_SMOKE_FAIL: <why>`.
-# Custom workloads can also report `NAME: FAIL ...`.
+# Custom workloads can also report `NAME: FAIL ...` (including mixed-case or punctuation in NAME).
 SMOKE_LINE_RE = re.compile(r"^(?:([A-Z][A-Z0-9_]*):\s+(OK|FAIL)\b|(GA10X_CUDA_SMOKE_PASS)$|(GA10X_CUDA_SMOKE_FAIL)\b:?)\s*(.*)$")
+NAMED_FAIL_RE = re.compile(r"^([A-Za-z0-9_.-]+):\s+FAIL(?=\s|$)\s*(.*)$")
 BASELINE_STOCK_VERSION = "580.178.04"  # the only stock driver this parity baseline is defined against
 GSP_INIT_RE = re.compile(r"ga10x:[ \t]*GSP-RM (up|init failed):[^\r\n]*")
 GSP_RESULT_RE = re.compile(r"\bresult[ \t]+([0-9a-fA-F]{1,16})[ \t]+([0-9a-fA-F]{1,8})(?=[ \t]|$)")
 DEVICE_LINE_RE = re.compile(r"^DEVICE:\s+(.+)$")  # name, compute capability, VRAM: must be the same device
 PARITY_LINE_RE = re.compile(r"^\s*(PASS|FAIL|SKIP)\s+([A-Za-z0-9_.:-]+)(?:\s+(.*))?$")
+# `PASS: <name>[ - <detail>]` as cuda_dmabuf_uvm_export_test.c prints it: the name may hold spaces. `FAIL: ...`
+# stays with the unparsed failures, its text is often an expression.
+COLON_LINE_RE = re.compile(r"^\s*(PASS|SKIP):\s+(.+?)(?: -(?: (.*))?)?$")
 
 # driver_version / cuda_version are NOT here: both arms run the same host userspace (580.178.04), so any difference is real.
 VOLATILE_SMI_FIELDS = {
@@ -157,8 +162,9 @@ def parse_nvidia_smi_xml(xml_text: str) -> dict[str, Any]:
     }
 
 
-def parse_hwmon_block(block: str) -> dict[str, dict[str, str]]:
-    """Parse `hwmon_name[@gpu_id]:channel=value` lines emitted inside the guest."""
+def parse_hwmon_block(block: str, duplicates: list[str] | None = None) -> dict[str, dict[str, str]]:
+    """Parse `hwmon_name[@gpu_id]:channel=value` lines emitted inside the guest. The probe prints each channel
+    of a device once; the first reading is kept and every repeated `device:channel` is added to `duplicates`."""
     devices: dict[str, dict[str, str]] = {}
     for raw_line in block.splitlines():
         line = raw_line.strip()
@@ -168,7 +174,12 @@ def parse_hwmon_block(block: str) -> dict[str, dict[str, str]]:
         if ":" not in lhs:
             continue
         dev_key, chan = lhs.rsplit(":", 1)
-        devices.setdefault(dev_key.strip(), {})[chan.strip()] = val.strip()
+        dev_key, chan = dev_key.strip(), chan.strip()
+        channels = devices.setdefault(dev_key, {})
+        if chan not in channels:
+            channels[chan] = val.strip()
+        elif duplicates is not None:
+            duplicates.append(f"{dev_key}:{chan}")
     return devices
 
 
@@ -184,24 +195,34 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
         s = raw_line.strip()
         m = PARITY_LINE_RE.match(s)
         sm = None if m else SMOKE_LINE_RE.match(s)
+        if not (m or sm):
+            m = COLON_LINE_RE.match(s)
         if sm:
             name = sm.group(1) or sm.group(3) or sm.group(4)
             status = "FAIL" if sm.group(2) == "FAIL" or sm.group(4) else "PASS"
             detail = sm.group(5).strip()
+            # The producer sorts and prints exactly one successful reply from each worker.
+            if name == "MULTIPROC_2X" and status == "PASS" and detail != "[(1, 'OK'), (2, 'OK')]":
+                status = "FAIL"
             m = None
-        unparsed = not (m or sm) and re.match(r"FAIL\b", s) is not None  # a FAIL line of any other shape is still a failure
-        dm = DEVICE_LINE_RE.match(s)
-        if dm and not (m or sm):
+        dm = None if (m or sm) else DEVICE_LINE_RE.match(s)
+        nf = None if (m or sm or dm) else NAMED_FAIL_RE.match(s)
+        unparsed = not (m or sm or dm or nf) and re.match(r"FAIL\b", s) is not None  # a FAIL line of any other shape is still a failure
+        if dm:
             name, status, detail = "DEVICE", "INFO", dm.group(1).strip()
-        if m or sm or unparsed or dm:
+        if m or sm or nf or unparsed or dm:
             # Every occurrence is its own instance (per-GPU repeats of one check name must not
             # overwrite each other): name, name#2, name#3 ... in log order.
             if m:
                 name, status, detail = m.group(2), m.group(1), (m.group(3) or "").strip()
+            elif nf:
+                name, status, detail = nf.group(1), "FAIL", nf.group(2).strip()
             elif unparsed:
                 name, status, detail = "FAIL_UNPARSED", "FAIL", s
             n = occurrences[name] = occurrences.get(name, 0) + 1
-            key = name if n == 1 else f"{name}#{n}"
+            # Reserve # for occurrence suffixes, including in literal colon-form names.
+            escaped = name.replace("%", "%25").replace("#", "%23")
+            key = escaped if n == 1 else f"{escaped}#{n}"
             checks[key] = {"status": status, "detail": detail}
     gsp_match = GSP_INIT_RE.search(log_text)
     # Older logs used "up" even on failure. Require both the success label
@@ -612,24 +633,22 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
             out.append({"field": f"config.host_inputs.{arm}", "problem": (
                 "--home-mount/--extra-blk contents are not hashed, so such reports are refused; only the two arms of one "
                 "parity invocation (which passes neither option) are accepted")})
-    # Verify the Rust report's staged rust_module.sha256 is present and matches
-    # config.ignored_inputs["kernel-open/nvidia_rs.ko"].
-    rust_mod = rust_report.get("rust_module")
-    r_ignored = r_cfg.get("ignored_inputs")
-    staged_sha = rust_mod.get("sha256") if isinstance(rust_mod, dict) else None
-    live_sha = r_ignored.get("kernel-open/nvidia_rs.ko") if isinstance(r_ignored, dict) else None
-    if (
-        not isinstance(staged_sha, str)
-        or not re.fullmatch(r"[0-9a-f]{64}", staged_sha)
-        or not isinstance(live_sha, str)
-        or staged_sha != live_sha
-    ):
-        out.append({
-            "field": "rust_module.sha256",
-            "rust_module": staged_sha,
-            "ignored_inputs": live_sha,
-            "problem": "staged rust_module.sha256 missing or does not match config.ignored_inputs['kernel-open/nvidia_rs.ko']",
-        })
+    # Each module the rust guest loaded must be the live one its configuration names.
+    rvg = _rvg()
+    rust_mod, ignored = rust_report.get("rust_module"), r_cfg.get("ignored_inputs")
+    rust_mod = rust_mod if isinstance(rust_mod, dict) else {}
+    ignored = ignored if isinstance(ignored, dict) else {}
+    for rel, key in rvg.RUST_MODULE_DIGESTS.items():
+        if rel == rvg.LIVE_RUST_HELPER and key not in rust_mod and rel not in ignored:
+            continue  # an older runner: nvidia_rs.ko had no helper module
+        staged_sha, live_sha = rust_mod.get(key), ignored.get(rel)
+        if not isinstance(staged_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", staged_sha) or staged_sha != live_sha:
+            out.append({
+                "field": f"rust_module.{key}",
+                "rust_module": staged_sha,
+                "ignored_inputs": live_sha,
+                "problem": f"staged rust_module.{key} missing or does not match config.ignored_inputs[{rel!r}]",
+            })
     return out
 
 
@@ -638,7 +657,7 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
 # without a unit and all words must be equal.
 _VOLATILE_DETAIL = re.compile(
     r"\b(?P<key>elapsed_ms|duration_ms)=-?\d+(?:\.\d+)?"
-    r"|(?<![\w.])-?\d+(?:\.\d+)?\s*(?P<unit>W|C|MHz|GHz|ms|us)(?!\w)")
+    r"|(?<![\w.])-?\d+(?:\.\d+)?\s*(?P<unit>W|C|MHz|GHz|ms|us|ns|s)(?!\w)")
 
 
 def uvm_problem(stock_report: Any) -> tuple[bool | None, dict[str, Any] | None]:
@@ -653,10 +672,16 @@ def uvm_problem(stock_report: Any) -> tuple[bool | None, dict[str, Any] | None]:
     cfg = stock_report.get("config")
     cmd = cfg.get("cmd") if isinstance(cfg, dict) else ""
     cmd = cmd if isinstance(cmd, str) else ""  # a malformed field is just "not the default suite"
+    staged = rec.get("uvm_staged") is True
+    detail = (
+        "nvidia-uvm.ko was staged but the guest did not confirm loading it"
+        if staged
+        else "the stock arm ran WITHOUT UVM (nvidia-uvm.ko missing from its module directory)"
+    )
     if resolve_default_workload_cmd() in cmd:
-        return False, {"field": "stock.uvm_loaded", "problem": "the default suite needs UVM and the stock arm ran without nvidia-uvm.ko: refused"}
+        return False, {"field": "stock.uvm_loaded", "problem": f"the default suite needs UVM and {detail}: refused"}
     return False, {"field": "stock.uvm_loaded", "problem": (
-        "custom command: the stock arm ran WITHOUT UVM (nvidia-uvm.ko missing from its module directory), "
+        f"custom command: {detail}, "
         "so the rust arm was not compared against a stock baseline that could serve UVM: not a pass")}
 
 
@@ -711,8 +736,9 @@ def compare_artifacts(
             return ""
     stock_smi = parse_nvidia_smi_xml(block("stock", stock_log, "smi", SMI_XML_START, SMI_XML_END))
     rust_smi = parse_nvidia_smi_xml(block("rust", rust_log, "smi", SMI_XML_START, SMI_XML_END))
-    stock_hwmon = parse_hwmon_block(block("stock", stock_log, "hwmon", HWMON_START, HWMON_END, True))
-    rust_hwmon = parse_hwmon_block(block("rust", rust_log, "hwmon", HWMON_START, HWMON_END, True))
+    hwmon_dups: dict[str, list[str]] = {"stock": [], "rust": []}
+    stock_hwmon = parse_hwmon_block(block("stock", stock_log, "hwmon", HWMON_START, HWMON_END, True), hwmon_dups["stock"])
+    rust_hwmon = parse_hwmon_block(block("rust", rust_log, "hwmon", HWMON_START, HWMON_END, True), hwmon_dups["rust"])
     for arm, log in (("stock", stock_log), ("rust", rust_log)):
         for field, marker, regex, label, nonzero_fmt in (
             ("hwmon.timeouts", HWMON_END, HWMON_TO_RE, "NV_PARITY_HWMON_TIMEOUTS",
@@ -836,6 +862,12 @@ def compare_artifacts(
     odd = sorted(c for c in set(s_vals) & set(r_vals) if _value_class(s_vals[c]) != _value_class(r_vals[c]))
     if odd:  # a numeric channel that reads as text or N/A in one arm is a difference, not telemetry
         hwmon_strict.append({"field": "hwmon.value_class", "channels": odd})
+
+    for arm, gh in (("stock", stock_gpu_hw), ("rust", rust_gpu_hw)):
+        repeated = sorted({d for d in hwmon_dups[arm] if d.rsplit(":", 1)[0] in gh})  # only the GPU's readings are compared
+        if repeated:  # which reading is the sensor's is unknown: neither may stand for it
+            hwmon_strict.append({"field": f"hwmon.duplicate.{arm}", "channels": repeated,
+                                 "problem": "a GPU hwmon channel is recorded more than once in the probe block"})
 
     if len(stock_report.get("bdfs") or []) > 1:  # several GPUs: every reading must carry a PCI BDF tag (not bare or @hwmon0)
         bdf_re = _rvg()._BDF_RE
@@ -1108,6 +1140,12 @@ def run_vfio_arm(
             stop_err = ""  # any other way out: ask a running runner to stop, never KILL it; an exited one is read as it is
             if proc.poll() is None:
                 _out, stop_err = _stop_runner(proc, signal.SIGTERM)
+            else:
+                # The runner exited before communicate() finished. A surviving child may
+                # still hold the write ends, so close both readers without waiting for EOF.
+                for pipe in (proc.stdout, proc.stderr):
+                    with suppress(OSError):  # a close error must not hide a live child
+                        pipe.close()
             runner = _read_report(report_out)  # what the runner says about its teardown outranks the error in flight
             outcome = runner_outcome(runner, proc.returncode, signal.SIGTERM)
             if outcome in ("live", "live_unknown"):
@@ -1245,9 +1283,11 @@ def _main(argv: list[str] | None, flag: Any) -> int:
         if args.cmd is None and _rvg().USERSPACE_DIR in workload_cmd and not (ROOT / _rvg().USERSPACE_DIR).is_dir():
             ap.error(f"the default workload needs {ROOT / _rvg().USERSPACE_DIR} (the stock 580.178.04 userspace libraries), "
                      "which is missing; install it there or pass --cmd")
-        rust_ko = ROOT / _rvg().LIVE_RUST_MODULE
-        if not rust_ko.is_file():
-            ap.error(f"missing Rust driver module {rust_ko}; build it (`make modules`) before running live parity")
+        for rust_ko in (ROOT / rel for rel in _rvg().RUST_MODULE_DIGESTS):
+            if rust_ko.is_file() and not rust_ko.is_symlink():  # staging for the rust arm does not follow links
+                continue
+            ap.error(f"Rust driver module {rust_ko} is missing or not a regular file; build it (`make modules`) "
+                     "before running live parity")
 
         def do_run() -> dict[str, Any]:
             arms = {}

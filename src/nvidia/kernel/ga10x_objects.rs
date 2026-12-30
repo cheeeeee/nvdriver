@@ -46,7 +46,10 @@ const _: () = assert!(MAX_CHAN <= nv_rs_core::gpu_nice::MAX_TRACKED_CHANNELS);
 // for want of an entry while its channels are live
 const _: () = assert!(MAX_CHAN <= nv_rs_core::uvm::r620_service::INSTANCE_TABLE_ENTRIES);
 const MAX_SHARE: usize = 1024;
-const MAX_VAS: usize = 256;
+/// VA spaces of a GPU, the duplicates included. A Vulkan client holds three or so (its own and those its device
+/// duplicates); with 256, 96 concurrent clients on one GPU ran out and DUP_OBJECT answered `NO_MEMORY`, where stock
+/// has no such table. As many as channel-group shares.
+const MAX_VAS: usize = MAX_SHARE;
 const CHID_MIN: usize = 8;
 /// Where `NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS` of `bytes` bytes has `internalFlags`: the last word of the struct of
 /// 615 (28 bytes) and of 620 and later (32 bytes, `reserved2` before it). 580's 20 bytes have none. The length is the
@@ -691,11 +694,21 @@ impl Objects {
 // ---- system memory for GPU objects (method buffers, the FECS event buffer) ----
 
 const POOL_CHUNK: u64 = 0x20_0000;
-const POOL_CHUNKS: usize = 16;
+/// Up to 96 MiB. Each channel group takes two fault method buffers here (GSP-RM's CE method buffer size each): with
+/// 16 chunks (32 MiB), some of 128 concurrent Vulkan clients' groups on an RTX 3060 were refused with
+/// `NV_ERR_NO_MEMORY`, where stock allocates each buffer on its own. The chunks share the pool's DMA context, which
+/// holds [`DMA_SLOTS`] allocations, with the direct buffers (`alloc_dma_buf`: the memory manager's pool, the GR global
+/// buffers, the scrub ring), so [`DMA_SLOTS_DIRECT`] slots stay theirs.
+const POOL_CHUNKS: usize = DMA_SLOTS - DMA_SLOTS_DIRECT;
+/// `NV_RS_DMA_SLOTS` in `kernel-open/nvidia/dma_adapter.c`.
+const DMA_SLOTS: usize = 64;
+/// Slots of the pool's DMA context left to direct buffers: eight are in use (one memory-manager pool, six GR global
+/// buffers, one scrub ring).
+const DMA_SLOTS_DIRECT: usize = 16;
 const POOL_PAGES: usize = (POOL_CHUNK >> 12) as usize;
 
-/// Coherent system memory handed to GSP-RM for objects: 2 MiB chunks (one DMA context, allocated as needed), 4 KiB
-/// pages, first fit. Valid all-zero.
+/// Coherent system memory handed to GSP-RM for objects: 2 MiB chunks (one DMA context, allocated as needed and kept
+/// until the pool closes, after the firmware has stopped), 4 KiB pages, first fit. Valid all-zero.
 pub(crate) struct SysPool {
     pci: *mut c_void,
     dma: LinuxDma,
@@ -715,8 +728,13 @@ impl SysPool {
         }
         self.host_page_size = host_page_size;
         self.pci = pci;
+        // SAFETY: `pci` is a live driver-owned `nv_rs_pci` lease with negotiated DMA mask,
+        // serialized against concurrent removal/configuration (null `pci` is rejected by
+        // `from_owned_pci`), and the caller keeps this module live until `SysPool::close`.
         let dma = match unsafe { LinuxDma::from_owned_pci(pci, 47) } {
             Ok(d) => Ok(d),
+            // SAFETY: 47-bit DMA mask returned `EBUSY`; retrying with 32-bit mask under the same
+            // live-lease, serialization, and module-lifetime invariants as above.
             Err(e) if e.0 == ga10x_gsp::EBUSY => unsafe { LinuxDma::from_owned_pci(pci, 32) },
             Err(e) => Err(e),
         };
@@ -1337,7 +1355,7 @@ pub(crate) fn ensure_device_vas_kernel_side(
         return Ok((0, v.gsp_handle));
     }
     // Reconcile any retained failed default-VA child associated with this `device` before
-    // reserving another slot so repeated failures cannot accumulate in the shared 256-entry
+    // reserving another slot so repeated failures cannot accumulate in the shared `MAX_VAS`-entry
     // table.
     reconcile_retained_vas_inner(g, client, device, true)?;
     let slot = g.objs.free_vas_slot().ok_or(ENOSPC)?;
@@ -1969,6 +1987,7 @@ pub(crate) fn tsg_alloc(
     } else {
         0
     };
+    // SAFETY: `nv_rs_os_capable_admin` queries current task capability with no pointer args.
     let admin = unsafe { nv_rs_os_capable_admin() };
     {
         let t = &mut g.objs.tsg[slot];
@@ -2132,19 +2151,19 @@ pub(crate) fn channel_alloc(
         return Ok(0x1f); // NV_ERR_INVALID_ARGUMENT: notifier backing too small for slot 1 (32 B)
     }
     let tsg_idx = g.objs.tsg(client, parent);
+    // SAFETY: `nv_rs_os_capable_admin` queries current task capability with no pointer args.
     let admin = unsafe { nv_rs_os_capable_admin() };
     if let Some(t) = tsg_idx {
         if g.objs.tsg[t].privileged != admin {
             return Ok(ST_INSUFFICIENT_PERMISSIONS);
         }
     }
-    let slot = g
-        .objs
-        .chan
-        .iter()
-        .position(|c| c.handle == 0)
-        .ok_or(ENOSPC)?;
-    let chid = g.objs.free_chid(CHID_MIN).ok_or(ENOSPC)? as u32;
+    // `kfifoChidMgrAllocChid_IMPL`: a full ID heap is NV_ERR_NO_MEMORY from `eheapAlloc`, not a broken state.
+    let free = (g.objs.chan.iter().position(|c| c.handle == 0), g.objs.free_chid(CHID_MIN));
+    let (Some(slot), Some(chid)) = free else {
+        return Ok(ST_NO_MEMORY);
+    };
+    let chid = chid as u32;
     let l = channel_layout(g);
     let mut pb = crate::ga10x_mem::params(l.bytes)?;
     let p = &mut pb.get()[..l.bytes];
@@ -2225,7 +2244,9 @@ pub(crate) fn channel_alloc(
     // the name is kept with the pid, as stock prints the name its RM client stored when it was made
     // (`rmclientConstruct`, `client.c:118`), not one looked up by a pid the process may have given up since
     let mut process = ChannelProcess::NONE;
+    // SAFETY: `nv_rs_os_tgid` reads current task TGID with no pointer arguments.
     process.pid = unsafe { nv_rs_os_tgid() };
+    // SAFETY: `process.name` is a valid writable stack byte array of `process.name.len()` bytes.
     unsafe { nv_rs_current_comm(process.name.as_mut_ptr(), process.name.len()) };
     fw::wr32(p, l.process_id, process.pid).map_err(e)?;
     let record_channel = |g: &mut Ga10xGpu, pending: bool| {
@@ -2300,6 +2321,7 @@ pub(crate) fn channel_alloc(
         c.in_subctx = subctx.is_some();
         c.subctx = subctx.unwrap_or(0);
         c.activity = Activity::new(ga10x_gsp::now_ns());
+        // SAFETY: `nv_rs_channel_sample_schedule` takes no pointers and arms the kernel sampler workqueue.
         unsafe { nv_rs_channel_sample_schedule() };
         c.uvm_retain_count = 0;
         c.free_deferred = false;
@@ -2750,6 +2772,7 @@ fn internal_gr_channel_run(
         put_memdesc(p, l.mthdbuf_mem, mthd, mthd_size, 1, 0)?;
         fw::wr32(p, l.h_phys_channel_group, GOLD_GROUP).map_err(e)?;
         fw::wr32(p, l.internal_flags, 0x16).map_err(e)?; // PRIVILEGE KERNEL, notifiers NONE
+        // SAFETY: `nv_rs_os_tgid` reads current task TGID with no pointer arguments.
         fw::wr32(p, l.process_id, unsafe { nv_rs_os_tgid() }).map_err(e)?;
         let st = g.rm_alloc(h.client, GOLD_DEVICE, h.chan, chan_class, p)?;
         ga10x_gsp::note(
@@ -3421,6 +3444,33 @@ pub(crate) fn set_space_running(
     result
 }
 
+/// Whether the control `cmd` of `client` on `object` starts a channel for which `stopped` holds: with its client, VA
+/// space handle and handle. A group can have several handles, and outlive its first one: a start of any group counts for
+/// every channel of the client that is in one.
+#[inline(never)]
+pub(crate) fn starts_channel(
+    g: &Ga10xGpu,
+    (client, object): (u32, u32),
+    cmd: u32,
+    params: &[u8],
+    stopped: impl Fn(u32, u32, u32) -> bool,
+) -> bool {
+    use nv_rs_core::rmapi::channel::{CMD_CHANNEL_SCHEDULE, CMD_SCHEDULE};
+    let on = params.first().is_some_and(|&flag| flag != 0);
+    let word = |at| fw::rd32(params, at).unwrap_or(0);
+    let starts = |ch: &Chan| match cmd {
+        CMD_CHANNEL_SCHEDULE => on && (ch.client, ch.handle) == (client, object),
+        CMD_SCHEDULE => on && ch.client == client && ch.tsg != 0,
+        FIFO_DISABLE_CHANNELS if !on => (0..DISABLE_CHANNELS_MAX.min(word(4) as usize))
+            .any(|i| (word(24 + 4 * i), word(24 + 4 * (DISABLE_CHANNELS_MAX + i))) == (ch.client, ch.handle)),
+        _ => false,
+    };
+    matches!(cmd, CMD_CHANNEL_SCHEDULE | CMD_SCHEDULE | FIFO_DISABLE_CHANNELS)
+        && g.objs.chan[..g.objs.chan_end]
+            .iter()
+            .any(|ch| ch.handle != 0 && starts(ch) && stopped(ch.client, ch.vas, ch.handle))
+}
+
 /// `NVC36F_CTRL_CMD_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX` (0xc36f010a):
 /// Kernel-side only on GSP-RM (mirrors `kchannelCtrlCmdGpfifoSetWorkSubmitTokenNotifIndex_IMPL` +
 /// `kchannelUpdateWorkSubmitTokenNotifIndex_IMPL` in 580.126.09 `kernel_channel.c`).
@@ -3631,14 +3681,22 @@ fn write_notifier_slot(
         && let Some(base) = ch.err_off.checked_add(slot_off)
         && base.checked_add(need).is_some()
     {
+        // SAFETY: `g.mem.regs.0` is the active GPU's live PCI adapter token.
         let gpu_id = unsafe { nv_rs_pci_gpu_id(g.mem.regs.0) };
         let (prefix_len, tail_len) = fw::notifier_prefix_tail(base);
-        let st =
-            unsafe { nv_rs_rmapi_os_kernel_write(gpu_id, ch.err, base, rec.as_ptr(), prefix_len) };
+        let st = {
+            // SAFETY: `rec.as_ptr()` is valid for `prefix_len <= rec.len()` readable bytes; the C
+            // helper validates allocation token `ch.err` and `base..base+prefix_len` bounds and
+            // uses `gpu_id` (from `nv_rs_pci_gpu_id`) only to filter DMA synchronization.
+            unsafe { nv_rs_rmapi_os_kernel_write(gpu_id, ch.err, base, rec.as_ptr(), prefix_len) }
+        };
         if st != 0 {
             return st;
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        // SAFETY: `rec[prefix_len..]` is valid for `tail_len` readable bytes; the C helper
+        // validates allocation token `ch.err` and `(base + prefix_len)..+tail_len` bounds and
+        // uses `gpu_id` (from `nv_rs_pci_gpu_id`) only to filter DMA synchronization.
         return unsafe {
             nv_rs_rmapi_os_kernel_write(
                 gpu_id,
@@ -4392,19 +4450,22 @@ pub(crate) fn bind_channel(
 
 /// Controls whose answer NVIDIA's kernel side shapes from GSP-RM's: `NV2080_CTRL_CMD_GPU_GET_ENGINES_V2`
 /// (0x20800170: only the engines it exposes) and `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` (0x20802a0a: the exposed CEs
-/// present, under 580 the first two non-GR CEs given SYSMEM_READ and SYSMEM_WRITE).
+/// and their capabilities).
 #[inline(never)]
 pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
-    if g.mem.info.engine_caps[0] == 0 {
+    if !g.mem.has_engine_report() {
         return;
     }
     if cmd == 0x2080_0170 && p.len() >= 4 {
         nv_rs_core::gpu::gsp_split_turing::filter_engine_list(g.mem.exposed_engines(), p);
     } else if cmd == 0x2080_2a0a && p.len() >= 0x88 {
         let engines = g.mem.exposed_engines();
-        // Preserve the 580 assignment policy; GMC does not synthesize
-        // SYSMEM_READ/WRITE flags. Existing firmware caps are authoritative.
-        nv_rs_core::gpu::gsp_split_turing::filter_ce_caps(engines, !g.gmc(), p);
+        // R580 kceAssignCeCaps_GP100 needs KernelNvlink, absent on Ada
+        // (NvlinkProfile::for_family). Keep firmware's SYSMEM_READ/WRITE
+        // bits as supplied there and on GMC.
+        let assign_sysmem = !g.gmc()
+            && g.boot_id().arch_family() != Some(nv_rs_core::gpu::chip_arch::ArchFamily::Ada);
+        nv_rs_core::gpu::gsp_split_turing::filter_ce_caps(engines, assign_sysmem, p);
     }
 }
 
@@ -4474,8 +4535,10 @@ pub(crate) fn time_correlation(g: &mut Ga10xGpu, p: &mut [u8]) -> Option<u32> {
             let (mut best, mut cpu, mut gpu) = (u64::MAX, 0u64, 0u64);
             for _ in 0..3 {
                 let hi = r.rd(0x9410);
+                // SAFETY: `nv_rs_os_cpu_clock` reads the kernel clock selected by a plain `u32` ID.
                 let a = unsafe { nv_rs_os_cpu_clock(3) };
                 let lo = r.rd(0x9400);
+                // SAFETY: `nv_rs_os_cpu_clock` reads the kernel clock selected by a plain `u32` ID.
                 let b = unsafe { nv_rs_os_cpu_clock(3) };
                 if r.rd(0x9410) != hi || b < a {
                     continue;
@@ -4487,12 +4550,14 @@ pub(crate) fn time_correlation(g: &mut Ga10xGpu, p: &mut [u8]) -> Option<u32> {
                 }
             }
             if best == u64::MAX {
+                // SAFETY: `nv_rs_os_cpu_clock` reads the kernel clock selected by a plain `u32` ID.
                 cpu = unsafe { nv_rs_os_cpu_clock(3) };
                 gpu = ptimer(g);
             }
             let _ = fw::wr64(p, o, cpu);
             let _ = fw::wr64(p, o + 8, gpu);
         } else {
+            // SAFETY: `nv_rs_os_cpu_clock` reads the kernel clock selected by a plain `u32` ID.
             let _ = fw::wr64(p, o, unsafe { nv_rs_os_cpu_clock(clock) });
             let _ = fw::wr64(p, o + 8, ptimer(g));
         }
@@ -4712,6 +4777,44 @@ pub(crate) fn seed_test_group_channel(g: &mut Ga10xGpu, client: u32, handle: u32
 pub(crate) mod tests {
     use super::*;
 
+    #[test]
+    fn r580_ada_ce_caps_keep_firmware_words_for_exposed_engines() {
+        use nv_rs_core::gpu::chip_arch::BootId;
+
+        // AD102 stock 580.178.04 reports 03e3 03e3 03e2 03e2. Use the
+        // same synthetic topology on TU102 and GMC to isolate the policy.
+        for (boot42, gmc, ce2, ce3) in [
+            (0x1920_00a1, false, 0xe2, 0xe2), // AD102
+            (0x1620_00a1, false, 0xe6, 0xea), // TU102 retains R580 assignment
+            (0x1720_00a1, true, 0xe2, 0xe2),  // GA102 on GMC
+        ] {
+            ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                let gpu = 0x0007_2a0a;
+                gsp.boot_id = BootId::from_pmc_boot(0, boot42);
+                gsp.gmc = gmc;
+                crate::ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = crate::ga10x::get(gpu).unwrap();
+                    g.mem.info.engine_caps[0] = 0x1f << 9;
+                    g.mem.ce_class_db = true;
+                    g.mem.ce_stubbed = 1 << 4;
+                    let mut reply = [0u8; 0x88];
+                    reply[..10].copy_from_slice(&[0xe3, 3, 0xe3, 3, 0xe2, 3, 0xe2, 3, 0xe0, 3]);
+                    reply[0x80] = 0x1f;
+                    kernel_view(g, 0x2080_2a0a, &mut reply);
+                    assert_eq!(&reply[..10], &[0xe3, 3, 0xe3, 3, ce2, 3, ce3, 3, 0, 0]);
+                    assert_eq!(&reply[0x80..], &0x0fu64.to_le_bytes());
+
+                    // Existing assignments survive even when reversed.
+                    if boot42 == 0x1920_00a1 {
+                        reply[4..8].copy_from_slice(&[0xea, 3, 0xe6, 3]);
+                        kernel_view(g, 0x2080_2a0a, &mut reply);
+                        assert_eq!(&reply[4..8], &[0xea, 3, 0xe6, 3]);
+                    }
+                });
+            });
+        }
+    }
+
     fn with_zero_fb_replies(replies: &[(u32, &[u8])], test: impl FnOnce(&mut Ga10xGpu)) {
         unsafe extern "C" {
             fn fixture_pci_create() -> *mut c_void;
@@ -4779,6 +4882,38 @@ pub(crate) mod tests {
                 let mut expected: std::vec::Vec<_> = (0..70).map(|slot| (1, 0x100 + slot)).collect();
                 expected.push((3, 0x100 + 73));
                 assert_eq!(named, expected);
+            }
+        });
+    }
+
+    #[test]
+    fn every_control_that_starts_a_channel_of_a_stopped_space_is_found() {
+        use nv_rs_core::rmapi::channel::{CMD_CHANNEL_SCHEDULE, CMD_SCHEDULE};
+        with_zero_fb_replies(&[], |g| {
+            seed_space_channels(g, 1, 0, 1);
+            seed_space_channels(g, 2, 1, 1);
+            g.objs.chan[0].tsg = 0x50;
+            g.objs.chan[1].tsg = 0x50;
+            let starts = |by, cmd, params: &[u8]| {
+                starts_channel(g, by, cmd, params, |client, vas, handle| test_space_of(client, vas, handle) == 0x1000)
+            };
+            for (client, stopped) in [(1, true), (2, false)] {
+                let channel = 0x100 + client - 1;
+                assert_eq!(starts((client, channel), CMD_CHANNEL_SCHEDULE, &[1, 0, 0]), stopped);
+                assert_eq!(starts((client, 0x50), CMD_SCHEDULE, &[1, 0, 0]), stopped);
+                assert!(!starts((client, channel), CMD_CHANNEL_SCHEDULE, &[0, 0, 0]));
+                assert_eq!(starts((client, 0x51), CMD_SCHEDULE, &[1, 0, 0]), stopped, "another handle of the group");
+                assert!(!starts((client, 0x50), CMD_SCHEDULE, &[0, 0, 0]));
+                assert!(!starts((client, channel), 0, &[1, 0, 0, 0]));
+                // Any client may name the channel here, in any place of the list.
+                let mut list = [0u8; DISABLE_CHANNELS_BYTES];
+                fw::wr32(&mut list, 28, client).unwrap();
+                fw::wr32(&mut list, 284, channel).unwrap();
+                for (disable, count, found) in [(0, 2, stopped), (0, u32::MAX, stopped), (0, 1, false), (1, 2, false)] {
+                    list[0] = disable;
+                    fw::wr32(&mut list, 4, count).unwrap();
+                    assert_eq!(starts((7, 8), FIFO_DISABLE_CHANNELS, &list), found);
+                }
             }
         });
     }
@@ -5249,6 +5384,41 @@ pub(crate) mod tests {
         );
         assert_eq!(res, Ok(0));
         assert!(entry_cleared);
+    }
+
+    /// With every channel ID taken, a new channel is refused as stock refuses one from a full ID heap; with every
+    /// channel record taken, the same. No record or ID changes and nothing is sent.
+    #[test]
+    fn a_channel_past_the_last_channel_id_is_refused_as_stock_refuses_it() {
+        let (gpu_id, client, handle) = (0x0007_0003u32, 0xc1e0_0003u32, 0xc56f_0003u32);
+        for ids_full in [true, false] {
+            // the transport fails the test if a command is queued
+            let st = crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+                crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                    let g = crate::ga10x::get(gpu_id).unwrap();
+                    if ids_full {
+                        (CHID_MIN..CHIDS).for_each(|id| g.objs.chid_set(id, true));
+                    } else {
+                        (0..MAX_CHAN).for_each(|slot| g.objs.test_seed_chan(slot, client, 0, 0xc56f_1000 + slot as u32, 0));
+                    }
+                    let free_record = g.objs.chan.iter().any(|c| c.handle == 0);
+                    assert_eq!((free_record, g.objs.free_chid(CHID_MIN).is_some()), (ids_full, !ids_full));
+                    let records = |g: &Ga10xGpu| {
+                        let all = g.objs.chan.iter().map(|c| (c.client, c.handle, c.chid)).collect::<std::vec::Vec<_>>();
+                        (all, g.objs.chids, g.objs.chan_end, g.objs.next_chan_seq)
+                    };
+                    let before = records(g);
+                    let mut user = [0u8; 0x170];
+                    let st = channel_alloc(
+                        g, client, 0xa06c_0003, handle, 0xc56f, &mut user, 0x10_0000, true, 0, 0, 0, 0,
+                        false, 0, 0, 0, 0,
+                    );
+                    assert!(records(g) == before, "ids_full {ids_full}");
+                    st
+                })
+            });
+            assert_eq!(st, Ok(nv_rs_core::rmapi::status::NO_MEMORY.0), "ids_full {ids_full}");
+        }
     }
 
     #[test]
@@ -7432,6 +7602,44 @@ pub(crate) mod tests {
 
     unsafe extern "C" {
         fn fixture_gsp_regs(on: bool);
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+    }
+
+    /// The pool grows past 16 chunks, keeps its chunks until it closes, and leaves the direct buffers their DMA slots.
+    #[test]
+    fn the_object_pool_grows_past_sixteen_chunks_and_leaves_direct_buffers_their_slots() {
+        // SAFETY: the fixture returns a freshly allocated host test PCI handle (or null, checked below).
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        // SAFETY: an all-zero SysPool is valid (closed, no chunks).
+        let mut sys = unsafe { core::mem::zeroed::<SysPool>() };
+        sys.open(pci, 0x1000).expect("open test syspool");
+        let first = sys.alloc(0x1000).unwrap();
+        let whole: std::vec::Vec<u64> = (1..POOL_CHUNKS).map(|_| sys.alloc(POOL_CHUNK).unwrap()).collect();
+        assert!(POOL_CHUNKS > 16);
+        assert!(sys.chunks.iter().all(|c| c.live));
+        assert_eq!(sys.alloc(POOL_CHUNK), Err(ENOMEM));
+        // SAFETY: an all-zero DmaBuf is valid (not live).
+        let mut direct: [DmaBuf; DMA_SLOTS_DIRECT] = unsafe { core::mem::zeroed() };
+        for b in direct.iter_mut() {
+            sys.alloc_dma_buf(b, 0x1000).expect("a direct buffer beside a full pool");
+        }
+        for b in direct.iter_mut() {
+            sys.free_dma_buf(b);
+        }
+        sys.free(whole[20], POOL_CHUNK);
+        assert!(sys.chunks[21].live, "an empty chunk stays until the pool closes");
+        assert_eq!(sys.alloc(POOL_CHUNK), Ok(whole[20]));
+        sys.free(first, 0x1000);
+        for &a in &whole {
+            sys.free(a, POOL_CHUNK);
+        }
+        assert!(sys.chunks.iter().all(|c| c.live));
+        assert!(sys.close());
+        assert!(sys.chunks.iter().all(|c| !c.live));
+        // SAFETY: `pci` came from `fixture_pci_create` above and the pool no longer uses it.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
     pub(crate) const FB_FLUSH: u32 = 0x7_0000;

@@ -131,7 +131,7 @@ def main(check=False):
     registry_effects = {}
     for key in sorted(set(keys)):
         for value in (1, 5):
-            status, state, unused, unused = init("N", registry={key: value})
+            status, state, _, _ = init("N", registry={key: value})
             if status is None:
                 registry_effects.setdefault(key, []).append({"value": value, "fault": True})
             elif status != 0 or state != baseline:

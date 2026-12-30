@@ -44,6 +44,9 @@ bool nv_rs_pascal_cold_post_unverified(void);
 bool nv_rs_gp100_cold_post(void);
 unsigned int nv_rs_gp100_cold_fb(void);
 bool nv_rs_gp100_signed_gr(void);
+unsigned int nv_rs_gp100_events(void);
+unsigned long nv_rs_gp100_events_lock(void);
+void nv_rs_gp100_events_unlock(unsigned long flags);
 /* Policy only; callers still require the exact target/profile/hash admission. */
 bool nv_rs_preserve_tu106_bar1(void);
 /* Owned immutable CPU bytes, 1..64 MiB, process context only. Output is
@@ -55,6 +58,10 @@ bool nv_rs_uvm_pma_window_enabled(void);
 bool nv_rs_unlock_ada_tensor(void);
 bool nv_rs_gsp_sleep_selftest(void);
 void nv_rs_ada_tensor_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 ss0, u32 ss1);
+bool nv_rs_unlock_ada_tpc(void);
+u32 nv_rs_ada_tpc_drop_ms(void);
+void nv_rs_ada_tpc_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 active_tpcs,
+                              u32 candidate_tpcs, u32 detail);
 bool nv_rs_unlock_nvenc_sessions(void);
 bool nv_rs_disable_cuda_p2(void);
 struct nv_rs_gsp_clk_snapshot {
@@ -124,6 +131,7 @@ bool nv_rs_idle_pcie_gen(void);
 u32 nv_rs_pascal_tlb_ack(void);
 bool nv_rs_ri_inforom(void);
 u32 nv_rs_vram_limit_mb(void);
+u32 nv_rs_gm107_elcg(void);
 u32 nv_rs_v100_internal_vram_mb(void);
 void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz);
 void nv_rs_power_floor_log(u32 gpu_id, u32 floor_khz, bool held, bool input_limits_unknown);
@@ -141,10 +149,23 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
+/* Snapshot of the dedicated worker lifecycle. The caller holds the owner alive. */
+const char *nv_rs_gpu_owner_worker_state(const struct nv_rs_gpu_owner *owner);
+/* Only the runtime worker can acquire a ticket. Zero bytes is a valid sample. */
+u64 nv_rs_runtime_bar1_sample_begin(struct nv_rs_pci *pci);
+void nv_rs_runtime_bar1_sample_publish(u64 ticket, u64 bytes);
+void nv_rs_runtime_bar1_sample_retire(u64 ticket);
+/* The PCI device group pins the owner throughout the read. */
+int nv_rs_gpu_owner_read_bar1_static_bytes(const struct nv_rs_gpu_owner *owner, u64 *bytes);
 /* Set while the runtime worker is parked: it holds its GpuLease, but no runtime-PM reference. The
  * worker clears it before it drops the lease, so read it after the reference count. */
 const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
+bool nv_rs_gpu_owner_aer_recovering(const struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_set_modeset_resume_pending(struct nv_rs_gpu_owner *owner);
+bool nv_rs_gpu_owner_take_modeset_resume_pending(struct nv_rs_gpu_owner *owner);
+void nv_rs_gpu_owner_set_aer_drain_ok(struct nv_rs_gpu_owner *owner, bool ok);
+bool nv_rs_gpu_owner_aer_drain_ok(struct nv_rs_gpu_owner *owner);
 int nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
 void nv_rs_runtime_set_short_wait(struct nv_rs_pci *pci, bool fast);
@@ -172,6 +193,8 @@ u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci);
 int nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci);
 int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen);
 u32 nv_rs_gddr5x_timing_profile(void);
+u32 nv_rs_gm107_cg(void);
+u32 nv_rs_gm107_gddr5_profile(void);
 size_t nv_rs_gddr5x_timing_map_copy(u8 *out, size_t cap);
 void nv_rs_gddr5x_timing_log(u32 profile, u32 from_t0, u32 to_t0, u32 from_t1, u32 to_t1);
 unsigned int nv_rs_gp102_events(void);

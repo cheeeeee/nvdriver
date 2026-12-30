@@ -129,7 +129,10 @@ pub fn resource(class: u32) -> Option<&'static ResourceDescriptor> {
 }
 
 pub fn resource_in(abi: Abi, class: u32) -> Option<&'static ResourceDescriptor> {
-    tables(abi).resources.iter().find(|r| r.class == class)
+    match abi {
+        Abi::R580 => crate::rmapi::resource_lookup::first_by_class(class),
+        Abi::Gmc => tables(abi).resources.iter().find(|r| r.class == class),
+    }
 }
 
 /// `NV2080_CTRL_GR_INFO_MAX_SIZE` (= `NV0080_CTRL_GR_INFO_MAX_SIZE`): the longest GR_GET_INFO list the
@@ -171,6 +174,22 @@ pub const fn embedded_words_refused(count: u32, list: u64) -> bool {
 /// `count` is not `entry_bytes`) and a size above 1 MiB; a count above `0x10_0000 / entry_bytes` covers the last two.
 pub const fn embedded_entries_refused(count: u32, list: u64, entry_bytes: u32) -> bool {
     (count == 0) != (list == 0) || count > 0x10_0000 / entry_bytes
+}
+
+/// Check the embedded list before either the server or a direct GSP route answers the control.
+pub const fn control_list_refused(
+    count: u32,
+    list: u64,
+    entry_bytes: u32,
+    skip_copy: bool,
+) -> bool {
+    if skip_copy {
+        // stock divergence SD-124: Node::nested_plan does not map a longer word list.
+        // The list of encoder sessions is never mapped.
+        entry_bytes == 4 && list != 0 && count > EMBEDDED_WORDS_MAX
+    } else {
+        embedded_entries_refused(count, list, entry_bytes)
+    }
 }
 
 /// Parameter-block size of `NV0073_CTRL_CMD_DP_GET_CAPS` (`0x0073_1369`) under `abi`:

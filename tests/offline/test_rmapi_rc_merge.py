@@ -1,9 +1,10 @@
 """The deferred RC ring's merge of requests for one instance, its insert, its retry of a request and
 its worker with a request that waits (kernel-open/nvidia/rmapi_node.c).
 
-An Xid 31 request is one Pascal MMU fault record (VA_HI:VA_LO in ex_mask:detail, INFO in
-warp_esr), so merging keeps the first record whole: OR-ing the address words of two faults would
-report an address neither had. The other Xids keep their merge rules.
+An Xid 31 request is one non-replayable / Pascal MMU fault record (VA_HI:VA_LO in ex_mask:detail,
+INFO in warp_esr), so only matching fault VAs coalesce (keeping the first record whole), while
+distinct fault VAs remain separate instead of combining address words of different faults. The
+other Xids keep their merge rules.
 """
 
 from pathlib import Path
@@ -48,12 +49,27 @@ static bool merge(struct nv_rs_pgraph_rc_req *slot, u32 xid, u32 ex, u32 det, u3
 int main(void)
 {
     int bad = 0;
-    struct nv_rs_pgraph_rc_req mmu = { .xid_code = 31, .ex_mask = 1, .detail = 0x4000, .warp_esr = 0x80 };
-    bad |= !merge(&mmu, 31, 2, 0x8000, 0x10100);
-    bad |= check("xid31 keeps the first fault", mmu, 1, 0x4000, 0x80);
-    /* One from after another start is a fault of its own. */
-    bad |= nv_rs_pgraph_rc_merge_slot(&mmu, 0, 0, 31, 2, 0x8000, 0x10100, 1) || mmu.restarts;
+    /* Channel Xid 31: matching VA coalesces and keeps the first fault whole; distinct VAs and
+     * later channel starts stay separate. */
+    struct nv_rs_pgraph_rc_req mmu = { .inst_ptr = 0x1000, .xid_code = 31, .ex_mask = 1, .detail = 0x4000, .warp_esr = 0x80 };
+    bad |= !merge(&mmu, 31, 1, 0x4000, 0x10100);
+    bad |= check("xid31 matching VA keeps the first fault", mmu, 1, 0x4000, 0x80);
+    bad |= merge(&mmu, 31, 2, 0x8000, 0x10100);
+    bad |= merge(&mmu, 31, 1, 0x8000, 0x10100);
+    bad |= merge(&mmu, 31, 2, 0x4000, 0x10100);
+    bad |= check("xid31 distinct VA does not merge", mmu, 1, 0x4000, 0x80);
+    /* One from after another start is a fault of its own even at the same VA. */
+    bad |= nv_rs_pgraph_rc_merge_slot(&mmu, 0, 0x1000, 31, 1, 0x4000, 0x10100, 1) || mmu.restarts;
     bad |= check("xid31 of another run", mmu, 1, 0x4000, 0x80);
+    /* Diagnostic-only Xid 31 (`inst_ptr == 0`): exact duplicate VA coalesces regardless of
+     * restarts, while distinct VAs stay separate. */
+    struct nv_rs_pgraph_rc_req diag_mmu = { .inst_ptr = 0, .xid_code = 31, .ex_mask = 1, .detail = 0x4000, .warp_esr = 0x80 };
+    bad |= !nv_rs_pgraph_rc_merge_slot(&diag_mmu, 0, 0, 31, 1, 0x4000, 0x10100, 1);
+    bad |= check("diag xid31 matching VA coalesces", diag_mmu, 1, 0x4000, 0x80);
+    bad |= merge(&diag_mmu, 31, 2, 0x8000, 0x10100);
+    bad |= merge(&diag_mmu, 31, 1, 0x8000, 0x10100);
+    bad |= merge(&diag_mmu, 31, 2, 0x4000, 0x10100);
+    bad |= check("diag xid31 distinct VA does not merge", diag_mmu, 1, 0x4000, 0x80);
     struct nv_rs_pgraph_rc_req gr = { .xid_code = 13, .ex_mask = 1, .detail = 0, .warp_esr = 0 };
     bad |= !merge(&gr, 13, 2, 0x55, 0x66);
     bad |= check("xid13 ORs the mask, fills empty words", gr, 3, 0x55, 0x66);
@@ -80,13 +96,16 @@ int main(void)
     struct nv_rs_pgraph_rc_req pbdma = { .xid_code = 32, .ex_mask = 1, .detail = 1, .warp_esr = 0x20 };
     bad |= !merge(&pbdma, 32, 2, 2, 2);
     bad |= check("xid32 ORs every word", pbdma, 3, 3, 0x22);
+    struct nv_rs_pgraph_rc_req pbcrc = { .xid_code = 80, .ex_mask = 1, .detail = 1, .warp_esr = 0x20 };
+    bad |= !merge(&pbcrc, 80, 2, 2, 2);
+    bad |= check("xid80 ORs every word", pbcrc, 3, 3, 0x22);
     /* Another instance, runtime or Xid is another request. */
-    static const u32 xids[] = { 8, 13, 31, 32, 48 };
-    for (u32 i = 0; i < 5; i++) {
+    static const u32 xids[] = { 8, 13, 31, 32, 48, 80 };
+    for (u32 i = 0; i < 6; i++) {
         struct nv_rs_pgraph_rc_req one = { .runtime_gen = 1, .inst_ptr = 1, .xid_code = xids[i] };
         bad |= nv_rs_pgraph_rc_merge_slot(&one, 2, 1, xids[i], 1, 1, 1, 0);
         bad |= nv_rs_pgraph_rc_merge_slot(&one, 1, 2, xids[i], 1, 1, 1, 0);
-        for (u32 j = 0; j < 5; j++)
+        for (u32 j = 0; j < 6; j++)
             if (i != j)
                 bad |= merge(&one, xids[j], 1, 1, 1);
         bad |= one.xid_code != xids[i];

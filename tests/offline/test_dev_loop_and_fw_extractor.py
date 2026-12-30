@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import errno
 import fcntl
 import hashlib
 import importlib.util
@@ -22,6 +23,13 @@ import zlib
 REPO = Path(__file__).resolve().parents[2]
 HANG_TIMEOUT = 60  # seconds; only ends a hung script: validate_all.sh runs these tests next to compilers
 BIND_HOST_PATHS = re.compile(r"/run/\.containerenv|/\.dockerenv|/(?:dev|sys|proc)/")
+RELOAD_HOST_PATHS = re.compile(r"/(?:dev|sys|proc|run)/")
+CAPTURE_HOST_PATHS = re.compile(r"/(?:dev|sys|proc)/")
+
+
+def sandboxed_paths(source: str, root: Path, paths: re.Pattern[str]) -> str:
+    """Prefix only original host paths, even when TMPDIR itself contains /dev/ or /run/."""
+    return paths.sub(lambda m: f"{root}{m.group(0)}", source)
 
 
 def sandboxed_bind_script(root: Path) -> str:
@@ -32,7 +40,7 @@ def sandboxed_bind_script(root: Path) -> str:
     One pass, so a fixture root whose own path holds one of these tokens is not rewritten again.
     """
     source = (REPO / "tools/bind_dev_nodes.sh").read_text()
-    return BIND_HOST_PATHS.sub(lambda m: f"{root}{m.group(0)}", source)
+    return sandboxed_paths(source, root, BIND_HOST_PATHS)
 
 
 STOCK_OBJ = Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary")
@@ -152,9 +160,19 @@ def build_minimal_ko(
 
 
 class TestDevLoopScripts(unittest.TestCase):
+    def test_sandbox_paths_do_not_rewrite_the_fixture_root(self):
+        source = "/sys/module /proc/modules /dev/nvidia0 /run/lock"
+        for root in (Path("/dev/shm/fixture"), Path("/run/user/1000/fixture")):
+            with self.subTest(root=root):
+                common = f"{root}/sys/module {root}/proc/modules {root}/dev/nvidia0"
+                self.assertEqual(sandboxed_paths(source, root, RELOAD_HOST_PATHS),
+                                 f"{common} {root}/run/lock")
+                self.assertEqual(sandboxed_paths(source, root, CAPTURE_HOST_PATHS),
+                                 f"{common} /run/lock")
+
     def test_shell_syntax_valid(self):
         for rel in ("tools/dev_mode.sh", "tools/dev_health.sh", "tools/dev_reload.sh"):
-            proc = subprocess.run(["sh", "-n", str(REPO / rel)], capture_output=True, text=True)
+            proc = subprocess.run(["sh", "-n", str(REPO / rel)], check=False, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, f"{rel} syntax error: {proc.stderr}")
 
     def test_dev_mode_and_health_reject_bad_args(self):
@@ -164,7 +182,7 @@ class TestDevLoopScripts(unittest.TestCase):
             ["sh", str(REPO / "tools/dev_health.sh"), "bogus"],
             ["sh", str(REPO / "tools/dev_health.sh"), "pre", "extra"],
         ):
-            proc = subprocess.run(cmd, capture_output=True, text=True)
+            proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 2, f"expected exit 2 for {cmd}, got {proc.returncode}")
 
     def test_dev_reload_rejects_malformed_and_missing_bdf(self):
@@ -173,7 +191,7 @@ class TestDevLoopScripts(unittest.TestCase):
             env["NV_RS_DEV_RELOAD_BDF"] = bad_bdf
             proc = subprocess.run(
                 ["sh", str(REPO / "tools/dev_reload.sh")],
-                env=env,
+                check=False, env=env,
                 capture_output=True,
                 text=True,
             )
@@ -293,8 +311,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 'fi\n'
                 '[ "$1" != post ] || exit "$TEST_HEALTH_STATUS"\n')
             source = (REPO / "tools/dev_reload.sh").read_text()
-            for name in ("sys", "proc", "dev", "run"):
-                source = source.replace(f"/{name}/", f"{root}/{name}/")
+            source = sandboxed_paths(source, root, RELOAD_HOST_PATHS)
             if mutate_between_stage:
                 # Simulate a concurrent build overwriting driver.ko right after driver.ko is
                 # copied and before dependent modules are copied.
@@ -409,17 +426,6 @@ class TestDevLoopScripts(unittest.TestCase):
                 if lock_symlink == "EXISTING_FILE":
                     self.assertTrue(target.exists(), "existing-file symlink target must exist")
                 lock_path.symlink_to(target)
-            elif lock_readonly_dir:
-                lock_path.touch()
-                lock_path.chmod(0o644)
-                if hold_lock:
-                    lock_fd = os.open(lock_path, os.O_RDONLY)
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                (root / "run").chmod(0o555)
-            elif hold_lock:
-                lock_path.touch()
-                lock_fd = os.open(lock_path, os.O_RDONLY)
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if hide_tools:
                 sysbin = root / "sysbin"
                 sysbin.mkdir()
@@ -459,15 +465,26 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_LATE_AT=late_gpu[0] if late_gpu else "never",
                        TEST_LATE_GPU=late_gpu[1] if late_gpu else "")
             try:
+                if lock_symlink is None and (hold_lock or lock_readonly_dir):
+                    lock_path.touch()
+                    if lock_readonly_dir:
+                        lock_path.chmod(0o644)
+                    if hold_lock:
+                        lock_fd = os.open(lock_path, os.O_RDONLY)
+                        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if lock_readonly_dir:
+                        (root / "run").chmod(0o555)
                 proc = subprocess.run(
                     ["sh", str(script), "driver.ko", *extra_args],
-                    env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
+                    check=False, env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
                 )
             finally:
-                if lock_readonly_dir:
-                    (root / "run").chmod(0o755)
-                if lock_fd is not None:
-                    os.close(lock_fd)
+                try:
+                    if lock_readonly_dir:
+                        (root / "run").chmod(0o755)
+                finally:
+                    if lock_fd is not None:
+                        os.close(lock_fd)
             if check_lock_mode:
                 self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o600,
                                  f"reload lock must be mode 0600, got {oct(lock_path.stat().st_mode)}")
@@ -1115,7 +1132,7 @@ class TestDevLoopScripts(unittest.TestCase):
                         ["sh", str(tools / "capture_stock.sh"), "run", "library-path", "--",
                          "sh", "-c", 'printf "%s\\n%s\\n" "${LD_LIBRARY_PATH:-}" "$1"; exit "$2"',
                          "_", "argument with spaces", str(status)],
-                        env=run_env, capture_output=True, text=True, timeout=20,
+                        check=False, env=run_env, capture_output=True, text=True, timeout=20,
                     )
                     self.assertEqual(proc.returncode, status, proc.stdout + proc.stderr)
                     self.assertEqual((root / "captures/library-path.stdout").read_text(),
@@ -1142,7 +1159,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 with self.subTest(args=args):
                     proc = subprocess.run(
                         ["sh", str(tools / "capture_stock.sh"), "run", "equals", "--",
-                         str(workload), *args], env=env, capture_output=True, text=True,
+                         str(workload), *args], check=False, env=env, capture_output=True, text=True,
                         timeout=20,
                     )
                     self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -1169,8 +1186,7 @@ class TestDevLoopScripts(unittest.TestCase):
                         module.mkdir(parents=True)
                         (module / "initstate").write_text(state + "\n")
                     source = (REPO / "tools/ioctl_capture/capture_stock.sh").read_text()
-                    for name in ("sys", "proc", "dev"):
-                        source = source.replace(f"/{name}/", f"{root}/{name}/")
+                    source = sandboxed_paths(source, root, CAPTURE_HOST_PATHS)
                     script = root / "tools/ioctl_capture/capture_stock.sh"
                     script.write_text(source)
                     (root / "tools/dev_reload.sh").write_text(f"exit {reload_rc}\n")
@@ -1190,7 +1206,7 @@ class TestDevLoopScripts(unittest.TestCase):
                     env = dict(os.environ, PATH=f"{root / 'bin'}:{os.defpath}",
                                NV_RS_CAPTURE_BDF="0000:01:00.0",
                                TRIGGER_STATUS=str(trigger_rc))
-                    proc = subprocess.run(["sh", str(script), "restore"], env=env,
+                    proc = subprocess.run(["sh", str(script), "restore"], check=False, env=env,
                                           capture_output=True, text=True, timeout=HANG_TIMEOUT)
                     self.assertEqual(proc.returncode, reload_rc or trigger_rc, proc.stderr)
                     self.assertIn("prepare-memory", proc.stdout)
@@ -1286,6 +1302,22 @@ class TestDevLoopScripts(unittest.TestCase):
                 self.assertEqual([line.split() for line in calls], expected)
 
 
+class TestReloadFixtureCleanup(unittest.TestCase):
+    # Keep the process-wide flock mock out of the concurrent TestDevLoopScripts suite.
+    def test_failed_flock_closes_the_fixture_descriptor(self):
+        for readonly in (False, True):
+            failure = OSError("fixture lock failed")
+            with self.subTest(readonly=readonly), mock.patch.object(fcntl, "flock", side_effect=failure) as acquire:
+                with self.assertRaises(OSError) as raised:
+                    TestDevLoopScripts().exercise_reload(hold_lock=True, lock_readonly_dir=readonly)
+                self.assertIs(raised.exception, failure)
+                fd, flags = acquire.call_args.args
+                self.assertEqual(flags, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(OSError) as closed:
+                    os.fstat(fd)
+                self.assertEqual(closed.exception.errno, errno.EBADF)
+
+
 class TestBindDevNodesArguments(unittest.TestCase):
     def run_script(self, args, uvm_entry=None, node_names=(), unbind_success=False,
                    foreign_mount_ns=False, extra_env=None, container_marker=False):
@@ -1333,7 +1365,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
             env.update(extra_env or {})
             proc = subprocess.run(
                 [bash, str(script), *args],
-                env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
+                check=False, env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
             )
             return proc, log.read_text() if log.exists() else ""
 
@@ -1441,7 +1473,7 @@ class TestBindDevNodesArguments(unittest.TestCase):
             env.update(PATH=str(root / "bin"), NODE_COMMAND_LOG=str(log))
             proc = subprocess.run(
                 [bash, str(script), "--bind"],
-                env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
+                check=False, env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             lines = log.read_text().splitlines()
@@ -1529,7 +1561,7 @@ class TestSelectedDeviceAliases(unittest.TestCase):
             env = dict(os.environ, PATH=f"{root}/bin:{os.defpath}", TEST_ROOT=td,
                        TEST_MOUNTS=" ".join(mounted), TEST_MOUNT_ERROR=str(mount_error),
                        TEST_UNMOUNT_ERROR=str(int(unmount_error)), TEST_VANISH=str(int(vanish_after_ctl)))
-            proc = subprocess.run(["bash", str(script), *args], env=env,
+            proc = subprocess.run(["bash", str(script), *args], check=False, env=env,
                                   capture_output=True, text=True, timeout=HANG_TIMEOUT)
             log = root / "calls"
             return proc, log.read_text().splitlines() if log.exists() else []
@@ -1732,7 +1764,7 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                 (root / "bin/umount").chmod(0o755)
                 env = dict(os.environ, PATH=f"{root}/bin:{os.defpath}",
                            TEST_MOUNT_STATE=str(mount_state), TEST_MP_ERR=str(mp_err))
-                proc = subprocess.run(["bash", str(script), *args], env=env,
+                proc = subprocess.run(["bash", str(script), *args], check=False, env=env,
                                       capture_output=True, text=True, timeout=HANG_TIMEOUT)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 expected_remaining = (
@@ -1789,7 +1821,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
                         [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
                          "--family", "all", "--out", str(pack), "--manifest", str(root / manifest),
                          "--rm-object", str(root / "missing-object")],
-                        capture_output=True, text=True,
+                        check=False, capture_output=True, text=True,
                     )
                     self.assertNotEqual(proc.returncode, 0)
                     self.assertIn("output path conflict", proc.stderr)
@@ -1819,7 +1851,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
                     [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
                      "--family", "all", "--out", str(root / "gv100.fw"),
                      "--manifest", str(root / "manifest.json"), "--rm-object", str(source)],
-                    capture_output=True, text=True,
+                    check=False, capture_output=True, text=True,
                 )
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("output path conflict", proc.stderr)
@@ -1852,7 +1884,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
         proc = subprocess.run(
             [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
              "--rm-object", "/nonexistent/nv-kernel.o_binary"],
-            capture_output=True,
+            check=False, capture_output=True,
             text=True,
         )
         self.assertNotEqual(proc.returncode, 0)
@@ -1894,8 +1926,8 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 struct.pack_into("<I", data, bundle - base + 8 + 16 * index, tag)
                 pointers[bundle + 16 + 16 * index] = descriptor(address)
         for address in (*mod.DIRECT, *mod.LATER_DIRECT, *mod.UNLOAD_DIRECT, *mod.MSENC_DIRECT,
-                        *mod.GP104_WPR_DESCRIPTORS, *mod.GP100_WPR_DESCRIPTORS,
-                        *mod.GM107_GR_DESCRIPTORS):
+                        *mod.GP104_WPR_DESCRIPTORS, *mod.GP104_NVENC_DESCRIPTORS,
+                        *mod.GP100_WPR_DESCRIPTORS, *mod.GM107_GR_DESCRIPTORS):
             descriptor(address)
 
         def table(path):
@@ -1942,7 +1974,8 @@ class TestExtractGv100Firmware(unittest.TestCase):
         self.assertEqual(len(mod.GP100_WPR_DESCRIPTORS), 16)
         self.assertEqual(len({address for address, _ in gp100}), len(gp100))
         self.assertEqual([address for address, bundle in gp104 if not bundle],
-                         list(mod.GP104_WPR_DESCRIPTORS))
+                         list(mod.GP104_WPR_DESCRIPTORS + mod.GP104_NVENC_DESCRIPTORS))
+        self.assertEqual(mod.GP104_NVENC_DESCRIPTORS, (0x114aca0, 0x114add8))
         self.assertTrue(all(bundle for _, bundle in gp10x))
 
     def test_legacy_family_check_mode_does_not_write_and_detects_staleness(self):
@@ -1958,7 +1991,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
                  "--rm-object", str(STOCK_OBJ), "--family", "gm20x",
                  "--out", str(out_gv), "--manifest", str(manifest), "--check"],
-                capture_output=True,
+                check=False, capture_output=True,
                 text=True,
             )
             self.assertNotEqual(proc.returncode, 0)
@@ -1969,7 +2002,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
                  "--rm-object", str(STOCK_OBJ), "--family", "gm20x",
                  "--out", str(out_gv), "--manifest", str(manifest)],
-                capture_output=True,
+                check=False, capture_output=True,
                 text=True,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1979,7 +2012,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
                  "--rm-object", str(STOCK_OBJ), "--family", "gm20x",
                  "--out", str(out_gv), "--manifest", str(manifest), "--check"],
-                capture_output=True,
+                check=False, capture_output=True,
                 text=True,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1992,7 +2025,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 [sys.executable, str(REPO / "tools/extract_gv100_firmware.py"),
                  "--rm-object", str(STOCK_OBJ), "--family", "gm20x",
                  "--out", str(out_gv), "--manifest", str(manifest), "--check"],
-                capture_output=True,
+                check=False, capture_output=True,
                 text=True,
             )
             self.assertNotEqual(proc.returncode, 0)
@@ -2039,7 +2072,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
         def run_verify(target_pack, family, *extra):
             return subprocess.run(
                 [sys.executable, script, "--verify-pack", str(target_pack), "--family", family, *extra],
-                capture_output=True,
+                check=False, capture_output=True,
                 text=True,
             )
 

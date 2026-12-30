@@ -1,5 +1,6 @@
-"""The reason of the UVM fault worker for cancelled faults that stock's nvidia-uvm.ko left to nvidia_rs
-(kernel-open/nvidia/uvm_node.c): the worker delivers them and then drops the reason itself."""
+"""The reasons of the UVM fault worker for cancelled faults that stock's nvidia-uvm.ko left to nvidia_rs, and for
+managed pages that its take left out (kernel-open/nvidia/uvm_node.c): the worker delivers the faults, maps the pages and
+then drops the reason itself."""
 
 from pathlib import Path
 import re
@@ -25,11 +26,39 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 struct work_struct { int unused; };
 typedef int atomic_t;
-#define atomic_read(a) (*(a))
+static int interleave_clear_mask;
+static inline int mock_atomic_read(atomic_t *a)
+{
+    int v = *a;
+    if (interleave_clear_mask) {
+        *a &= ~interleave_clear_mask;
+        interleave_clear_mask = 0;
+    }
+    return v;
+}
+static inline void mock_atomic_or(int v, atomic_t *a)
+{
+    if (interleave_clear_mask) {
+        *a &= ~interleave_clear_mask;
+        interleave_clear_mask = 0;
+    }
+    *a |= v;
+}
+static inline void mock_atomic_andnot(int v, atomic_t *a)
+{
+    if (interleave_clear_mask) {
+        *a &= ~interleave_clear_mask;
+        interleave_clear_mask = 0;
+    }
+    *a &= ~v;
+}
+#define atomic_read(a) mock_atomic_read(a)
 #define atomic_set(a, v) (*(a) = (v))
-#define atomic_andnot(v, a) (assert(node_locked), *(a) &= ~(v))
+#define atomic_or(v, a) mock_atomic_or((v), (a))
+#define atomic_andnot(v, a) (assert(!in_worker || node_locked), mock_atomic_andnot((v), (a)))
 #define ATOMIC_INIT(v) (v)
 static int nv_rs_uvm_fault_work, nv_rs_uvm_fault_legacy_mutex, nv_rs_uvm_fault_poll_mutex, nv_rs_uvm_lock;
+static u32 nv_rs_uvm_fault_poll_r620_count;
 static bool nv_rs_uvm_fault_poll_closed, node_locked, queued;
 /* The worker never takes the mutex of a stopper, which waits for it. */
 static bool in_worker;
@@ -46,11 +75,15 @@ static bool nv_rs_rmapi_node_trylock(void) { return node_locked = true; }
 static void nv_rs_rmapi_node_unlock(void) { node_locked = false; }
 /* Cancelled faults of stock's rings, and whether their recovery asks to come again. */
 static u32 cancels, delivered;
+/* Passes until the pages that a take left out are mapped. */
+static u32 owed_passes;
 static bool busy, second;
 static u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *mapped, u32 *replays, u32 *gpu,
                                                u64 *inst, u64 *va)
 {
     (void)mapped; (void)replays;
+    if (legacy && owed_passes)
+        owed_passes--;
     if (legacy && cancels) {
         cancels--;
         *gpu = 7;
@@ -74,6 +107,7 @@ static void nv_rs_rmapi_requeue_replayable_cancelled(u32 gpu, u64 inst, u64 va)
     cancels++;
 }
 static bool nv_rs_rmapi_has_ready_cancelled(void) { assert(node_locked); return cancels != 0; }
+static bool nv_rs_rmapi_owes_take_backfill(void) { assert(node_locked); return owed_passes != 0; }
 static u32 nv_rs_uvm_service_r620(bool held) { (void)held; return 0; }
 static void nv_rs_uvm_hmm_pass(void) {}
 /* CODE */
@@ -118,6 +152,47 @@ int main(void)
     tick();
     assert(delivered == 4 && !xid[0] && strstr(note, "FaultVA 0x7000 (inst=0x1000)"));
     nv_rs_uvm_fault_poll_stop();
+    /* Pages that a take left out keep the worker, with no ring to service, until a pass has mapped them. */
+    owed_passes = 2;
+    nv_rs_uvm_fault_poll_backfill();
+    nv_rs_uvm_fault_poll_stop();
+    tick();
+    assert(queued && nv_rs_uvm_fault_poll_active == NV_RS_UVM_FAULT_POLL_BACKFILL);
+    tick();
+    assert(!queued && !nv_rs_uvm_fault_poll_active);
+    /* Concurrent worker CANCEL/BACKFILL clears must not be resurrected by LEGACY/R620 updates. */
+    nv_rs_uvm_fault_poll_cancels();
+    interleave_clear_mask = NV_RS_UVM_FAULT_POLL_CANCEL;
+    nv_rs_uvm_fault_poll_start();
+    assert(interleave_clear_mask == 0);
+    assert(nv_rs_uvm_fault_poll_active == NV_RS_UVM_FAULT_POLL_LEGACY);
+
+    nv_rs_uvm_fault_poll_backfill();
+    interleave_clear_mask = NV_RS_UVM_FAULT_POLL_BACKFILL;
+    nv_rs_uvm_fault_poll_r620(true);
+    assert(interleave_clear_mask == 0);
+    assert(nv_rs_uvm_fault_poll_active == (NV_RS_UVM_FAULT_POLL_LEGACY | NV_RS_UVM_FAULT_POLL_R620));
+
+    nv_rs_uvm_fault_poll_cancels();
+    interleave_clear_mask = NV_RS_UVM_FAULT_POLL_CANCEL;
+    nv_rs_uvm_fault_poll_stop();
+    assert(interleave_clear_mask == 0);
+    assert(nv_rs_uvm_fault_poll_active == NV_RS_UVM_FAULT_POLL_R620);
+
+    nv_rs_uvm_fault_poll_backfill();
+    interleave_clear_mask = NV_RS_UVM_FAULT_POLL_BACKFILL;
+    nv_rs_uvm_fault_poll_r620(false);
+    assert(interleave_clear_mask == 0);
+    assert(nv_rs_uvm_fault_poll_active == 0 && !queued);
+
+    nv_rs_uvm_fault_poll_r620(true);
+    assert(queued);
+    nv_rs_uvm_fault_poll_cancels();
+    interleave_clear_mask = NV_RS_UVM_FAULT_POLL_CANCEL;
+    nv_rs_uvm_fault_poll_r620_abandon();
+    assert(interleave_clear_mask == 0);
+    assert(nv_rs_uvm_fault_poll_active == 0 && queued);
+    queued = false;
     return 0;
 }
 """
@@ -142,7 +217,11 @@ class UvmFaultWorker(unittest.TestCase):
                 function("static void nv_rs_uvm_fault_poll_want("),
                 function("void nv_rs_uvm_fault_poll_start(void)"),
                 function("void nv_rs_uvm_fault_poll_cancels(void)"),
-                function("void nv_rs_uvm_fault_poll_stop(void)")]
+                function("void nv_rs_uvm_fault_poll_backfill(void)"),
+                function("void nv_rs_uvm_fault_poll_stop(void)"),
+                function("static void nv_rs_uvm_fault_poll_r620_update_locked(void)"),
+                function("void nv_rs_uvm_fault_poll_r620(bool on)"),
+                function("void nv_rs_uvm_fault_poll_r620_abandon(void)")]
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "uvm_fault_worker"
             subprocess.run(
