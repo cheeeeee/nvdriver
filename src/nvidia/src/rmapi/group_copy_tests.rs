@@ -1098,3 +1098,37 @@ fn a_subcontext_has_the_native_directory_of_the_share_of_another_handle() {
         assert_ne!(word(0x200), word(0x2b0), "{own:x}");
     }
 }
+
+/// Failed `ChannelGroup` duplication leaves a policy-only destination device unpromoted.
+#[test]
+fn a_failed_copy_leaves_a_policy_only_destination_unpromoted() {
+    use crate::rmapi::client;
+    const POLICY_DEV: u32 = 0x5c00_0055;
+    let mut world = World::new();
+    let client = world.client;
+    let other = world.root(0x1000);
+    world.group(0);
+    let mut dev = world.node.classes.find(client, DEVICE).unwrap();
+    dev.handle = POLICY_DEV;
+    world.node.classes.insert_entry(dev).unwrap();
+    let mut share = [0u8; 24];
+    put(&mut share, 0, client);
+    put(&mut share, 4, POLICY_DEV);
+    put(&mut share, 8, other);
+    put(&mut share, 12, client::ACCESS_DUP_OBJECT);
+    put(&mut share, 16, u32::from(client::SHARE_TYPE_CLIENT));
+    let who = world.who;
+    let (rc, share_out, _) = world.call(&who, escape::RM_SHARE, true, &share, &[], &mut []);
+    assert_eq!((rc, word(&share_out, 20)), (0, 0));
+    assert!(world.node.server.is_policy_mirror(client, POLICY_DEV));
+
+    let before = world.count();
+    super::super::slab::fail::set(Some("Group"));
+    assert_eq!(world.dup(TSG, client, POLICY_DEV, COPY), FULL);
+    super::super::slab::fail::set(None);
+    assert_eq!(world.count(), before);
+    assert!(world.node.server.is_policy_mirror(client, POLICY_DEV));
+
+    assert_eq!(world.dup(TSG, client, POLICY_DEV, COPY), 0);
+    assert!(!world.node.server.is_policy_mirror(client, POLICY_DEV));
+}

@@ -1988,6 +1988,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         handle: u32,
         class: u32,
     ) -> NvStatus {
+        if parent != 0 && parent != client {
+            if let Err(st) = self.validate_firmware_only_mirror_chain(client, parent) {
+                return st;
+            }
+        }
         if !self.classes.has_entry_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
@@ -2295,7 +2300,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         ];
         for (child, class) in children.iter_mut().zip(classes) {
             let server = &mut self.server;
-            if let Err(st) = server.alloc_internal_resource(client, copy.handle, child, class) {
+            if let Err(st) =
+                server.alloc_internal_resource_deferred_promote(client, copy.handle, child, class)
+            {
                 return st;
             }
         }
@@ -12816,6 +12823,57 @@ mod version_negotiation_tests {
             status::OK
         );
         assert!(!node.server.is_policy_mirror(src_client, dev_mf));
+
+        // Stale SHARE-created parent mirror must be rejected before placeholder insertion.
+        let dev_stale_mp = 0x0080_007eu32;
+        let sub_stale_mp = 0x2080_007eu32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            dev_stale_mp,
+            src_client,
+            Kind::Device,
+            gpu_id,
+            0,
+        );
+        assert_eq!(
+            node.share_object(
+                &src_caller,
+                &share_req(
+                    src_client,
+                    dev_stale_mp,
+                    dst_client,
+                    client::ACCESS_DUP_OBJECT,
+                    client::SHARE_TYPE_CLIENT,
+                    0,
+                ),
+            ),
+            status::OK
+        );
+        assert!(node.server.is_policy_mirror(src_client, dev_stale_mp));
+        let _ = node.classes.remove_entry(src_client, dev_stale_mp);
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            dev_stale_mp,
+            src_client,
+            Kind::Device,
+            gpu_id,
+            0,
+        );
+        assert_eq!(
+            node.mirror_gsp_placeholder(
+                &src_caller,
+                src_client,
+                dev_stale_mp,
+                sub_stale_mp,
+                crate::rmapi::gpu::CLASS_SUBDEVICE,
+            ),
+            status::OBJECT_NOT_FOUND
+        );
+        assert!(node.server.is_policy_mirror(src_client, dev_stale_mp));
+        assert!(node.server.object(src_client, sub_stale_mp).is_none());
+        assert!(node.classes.find(src_client, sub_stale_mp).is_none());
 
         // Exhausted (>8 hops) or cyclic class-only ancestry fails closed instead of falling back
         // to a permissive client share list.

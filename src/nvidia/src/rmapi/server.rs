@@ -1907,6 +1907,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         dst_handle: &mut u32,
         class: u32,
     ) -> Result<ObjectRef, NvStatus> {
+        self.alloc_internal_resource_with_promote(dst_client, dst_parent, dst_handle, class, true)
+    }
+
+    /// Like [`Self::alloc_internal_resource`], but defers clearing `policy_only` on ancestors
+    /// until the caller finishes fallible companion insertions and calls [`Self::clear_policy_only`].
+    pub(crate) fn alloc_internal_resource_deferred_promote(
+        &mut self,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_handle: &mut u32,
+        class: u32,
+    ) -> Result<ObjectRef, NvStatus> {
+        self.alloc_internal_resource_with_promote(dst_client, dst_parent, dst_handle, class, false)
+    }
+
+    fn alloc_internal_resource_with_promote(
+        &mut self,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_handle: &mut u32,
+        class: u32,
+        promote_ancestors: bool,
+    ) -> Result<ObjectRef, NvStatus> {
         let Some(dst_client_slot) = self.client_slot(dst_client) else {
             return Err(status::INVALID_CLIENT);
         };
@@ -1944,7 +1967,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             descriptor.internal_class,
             false,
         );
-        self.insert_resource_at(slot, res, true);
+        self.insert_resource_at(slot, res, promote_ancestors);
         Ok(res.object())
     }
 
