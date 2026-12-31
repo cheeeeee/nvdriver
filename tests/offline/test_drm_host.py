@@ -861,6 +861,7 @@ MOCK_HEADERS: dict[str, str] = {
         struct drm_atomic_state {
             struct drm_device *dev;
             struct drm_modeset_acquire_ctx *acquire_ctx;
+            bool allow_modeset;
             bool async_update;
             bool legacy_cursor_update;
             struct drm_plane *planes[8];
@@ -1068,6 +1069,8 @@ MOCK_HEADERS: dict[str, str] = {
             u32 get_edid_len;
             u8 edid_data[256];
             int validate_mode_rc;
+            int validate_mode_calls;
+            u32 last_validate_dpy_id;
             int move_cursor_calls;
             int move_cursor_rc;
             int grant_perm_calls;
@@ -2692,7 +2695,9 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     static int kms_validate_mode(struct nv_rs_kms_device *dev, u32 dpy, u32 type, u32 sor,
                                  const struct nv_rs_kms_mode_timings *tm, u32 fmt) {
-        (void)dev; (void)dpy; (void)type; (void)sor; (void)tm; (void)fmt;
+        (void)dev; (void)type; (void)sor; (void)tm; (void)fmt;
+        M.validate_mode_calls++;
+        M.last_validate_dpy_id = dpy;
         return M.validate_mode_rc;
     }
     static int kms_enable_vblank(struct nv_rs_kms_device *dev, u32 head) {
@@ -3668,18 +3673,47 @@ TEST_HARNESS_C = textwrap.dedent(
 
         /* Hotplug passive DP++ adapter on TMDS sibling 0x200:
          * - get_modes() sees 0x200
-         * - ordinary page flip keeps programmed route 0x100
-         * - atomic modeset promotes and commits 0x200 */
+         * - format-only flip (allow_modeset=false) validates AND commits programmed route 0x100
+         * - identical-mode modeset (allow_modeset=true) marks mode_changed, validates 0x200,
+         *   and promotes/commits 0x200 */
+        struct drm_format_info fmt_old = { .format = DRM_FORMAT_XRGB8888, .num_planes = 1 };
+        struct drm_format_info fmt_new = { .format = 0x34325241u, .num_planes = 1 };
+        struct drm_framebuffer fb_old = { .format = &fmt_old };
+        struct drm_framebuffer fb_new = { .format = &fmt_new };
+        struct drm_plane_state old_ps = { .fb = &fb_old };
+        struct drm_plane_state new_ps = { .fb = &fb_new };
+        struct drm_plane primary = { .state = &old_ps };
+        struct drm_plane *saved_primary = crtc->primary;
+        crtc->primary = &primary;
+        st.num_planes = 1;
+        st.planes[0] = &primary;
+        st.old_plane_states[0] = &old_ps;
+        st.new_plane_states[0] = &new_ps;
+
         M.conn_connected[0] = 1u;
         assert(c0->funcs->detect(c0, true) == connector_status_connected);
         M.last_get_edid_dpy_id = 0u;
         assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x200u);
+
+        st.allow_modeset = false;
+        cs.mode_changed = false;
+        M.validate_mode_calls = 0;
+        M.last_validate_dpy_id = 0u;
+        assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && !cs.mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
+        assert(M.validate_mode_calls == 1 && M.last_validate_dpy_id == 0x100u);
         M.commit_head_calls = 0;
         M.last_commit_dpy_id = 0u;
-        cs.mode_changed = false;
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 1 && M.last_commit_dpy_id == 0x100u);
-        cs.mode_changed = true;
+
+        st.allow_modeset = true;
+        cs.mode_changed = false;
+        M.validate_mode_calls = 0;
+        M.last_validate_dpy_id = 0u;
+        assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && cs.mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
+        assert(M.validate_mode_calls == 1 && M.last_validate_dpy_id == 0x200u);
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 2 && M.last_commit_dpy_id == 0x200u);
         /* Both sibling IDs still resolve to c0 after promotion */
@@ -3692,12 +3726,31 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(c0->funcs->detect(c0, true) == connector_status_connected);
         M.last_get_edid_dpy_id = 0u;
         assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x100u);
+        st.allow_modeset = false;
         cs.mode_changed = false;
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 3 && M.last_commit_dpy_id == 0x200u);
-        cs.mode_changed = true;
+        st.allow_modeset = true;
+        cs.mode_changed = false;
+        assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && cs.mode_changed);
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 4 && M.last_commit_dpy_id == 0x100u);
+
+        /* Forced detect returning to programmed sibling 0x100 before nonblocking flush
+         * clears pending route so stale pending_info (0x200) is not promoted. */
+        M.conn_connected[1] = 0u;
+        M.conn_connected[0] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        st.allow_modeset = true;
+        cs.mode_changed = false;
+        assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && cs.mode_changed);
+        M.conn_connected[0] = 0u;
+        M.conn_connected[1] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.commit_head_calls == 5 && M.last_commit_dpy_id == 0x100u);
+
+        crtc->primary = saved_primary;
 
         /* Unplug both -> disconnected, back on primary DP dpy_id */
         M.conn_connected[1] = 0u;

@@ -104,9 +104,13 @@ struct nv_rs_kms_head_commit {
     u8  audio_max_freq;
 };
 struct drm_connector { u8 eld[NV_RS_KMS_ELD_MAX_BYTES]; };
+struct nv_rs_kms_connector_info {
+    u32 type;
+    bool internal;
+};
 struct nv_rs_drm_connector {
     struct drm_connector base;
-    struct { u32 type; bool internal; } info;
+    struct nv_rs_kms_connector_info info;
     bool edid_has_audio;
 };
 
@@ -188,7 +192,7 @@ static struct nv_rs_kms_head_commit audio_commit(u32 type, u32 dpy_id, const u8 
     struct nv_rs_kms_head_commit commit = { .dpy_id = dpy_id, .connector_type = type };
 
     memcpy(conn.base.eld, eld, sizeof(conn.base.eld));
-    nv_rs_fill_commit_audio_eld(&conn, &commit);
+    nv_rs_fill_commit_audio_eld(&conn, &conn.info, &commit);
     return commit;
 }
 
