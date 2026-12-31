@@ -718,10 +718,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let Some(obj) = self.server.object(client, cur) else {
                 return Ok(());
             };
+            if reject_retired && self.server.is_mirror_session_retired(client, cur) {
+                return Err(mismatch_status);
+            }
             if self.server.is_firmware_only_mirror(client, cur) {
-                if reject_retired && self.server.is_mirror_session_retired(client, cur) {
-                    return Err(mismatch_status);
-                }
                 let Some((entry, entry_id)) = self.classes.find_with_id(client, cur) else {
                     return Err(mismatch_status);
                 };
@@ -2056,7 +2056,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return entry_st;
         }
         if mark_gsp_owned {
-            self.server.mark_gsp_placeholder(client, handle, gpu_id);
+            let entry_id = self
+                .classes
+                .find_with_id(client, handle)
+                .map_or(0, |(_, id)| id);
+            self.server
+                .mark_gsp_placeholder(client, handle, gpu_id, entry_id);
         }
         self.server.clear_policy_only(client, parent);
         self.record_client_object_gpus(client, handle);
@@ -2250,7 +2255,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 break;
             }
             if self.server.resource_meta(client, cur).is_some() {
-                if let Err(st) = self.validate_firmware_only_mirror_chain(client, cur) {
+                let res = if chain_len == 0 {
+                    self.validate_firmware_only_mirror_chain(client, cur)
+                } else {
+                    self.validate_active_firmware_only_mirror_chain(client, cur)
+                };
+                if let Err(st) = res {
                     return Err(if chain_len == 0 {
                         st
                     } else {
@@ -15573,6 +15583,58 @@ mod version_negotiation_tests {
             node.reserve_cpu_object(&src_caller, src_client, dev_cb, vblank_cb, 0x9010),
             status::OK
         );
+        // Fourth device mirror holding a non-leaf GSP placeholder with a surviving native
+        // child: teardown must retain the placeholder in both `Server` and `GpuClasses`,
+        // mark it retired, revoke its share grant, and reject new children beneath it.
+        let dev_nl = 0x0080_0693u32;
+        let tsg_nl = 0x6c04_0690u32;
+        let mut native_under_tsg = 0x0002_0694u32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            dev_nl,
+            src_client,
+            Kind::Device,
+            gpu_id,
+            0,
+        );
+        assert_eq!(
+            node.ensure_server_device_mode(&src_caller, src_client, dev_nl, false),
+            Ok(true)
+        );
+        assert_eq!(
+            node.mirror_gsp_placeholder(&src_caller, src_client, dev_nl, tsg_nl, 0xa06c),
+            status::OK
+        );
+        node.server
+            .import_resource(
+                &src_caller,
+                src_client,
+                tsg_nl,
+                &mut native_under_tsg,
+                0x2,
+                0x2,
+                false,
+            )
+            .unwrap();
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            native_under_tsg,
+            tsg_nl,
+            Kind::BinaryApi,
+            gpu_id,
+            0x2,
+        );
+        let tsg_grant = share_req(
+            src_client,
+            tsg_nl,
+            dst_client,
+            client::ACCESS_DUP_OBJECT,
+            client::SHARE_TYPE_CLIENT,
+            0,
+        );
+        assert_eq!(node.share_object(&src_caller, &tsg_grant), status::OK);
         let mut native_child = 0x0002_0690u32;
         node.server
             .import_resource(
@@ -15644,6 +15706,20 @@ mod version_negotiation_tests {
         assert!(node.classes.find(src_client, vblank_cb).is_some());
         assert!(node.server.object(src_client, vblank_cb).is_some());
         assert!(node.server.is_mirror_session_retired(src_client, dev_cb));
+        assert!(node.classes.find(src_client, tsg_nl).is_some());
+        assert!(node.server.object(src_client, tsg_nl).is_some());
+        assert!(node.server.is_mirror_session_retired(src_client, tsg_nl));
+        assert!(!node.may_dup_source_device(
+            &dst_caller,
+            Some(dst_client),
+            src_client,
+            tsg_nl,
+            false
+        ));
+        assert_eq!(
+            node.mirror_gsp_placeholder(&src_caller, src_client, tsg_nl, 0x6f04_0690, 0xc76f),
+            status::OBJECT_NOT_FOUND
+        );
         assert!(node.classes.find(src_client, native_child).is_some());
         assert!(node.server.is_mirror_session_retired(src_client, dev));
 
@@ -15697,7 +15773,32 @@ mod version_negotiation_tests {
             status::OBJECT_NOT_FOUND
         );
 
-        // Cleanup/free of existing descendants under the retired mirror still succeeds.
+        // SHARE on a new class-only child under the retired device mirror must be rejected.
+        let cls_child = 0x0002_0693u32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            cls_child,
+            dev,
+            Kind::BinaryApi,
+            gpu_id,
+            0x2,
+        );
+        let cls_share = share_req(
+            src_client,
+            cls_child,
+            dst_client,
+            client::ACCESS_DUP_OBJECT,
+            client::SHARE_TYPE_CLIENT,
+            0,
+        );
+        assert_eq!(
+            node.share_object(&src_caller, &cls_share),
+            status::INVALID_OBJECT_PARENT
+        );
+        assert!(node.server.resource_meta(src_client, cls_child).is_none());
+
+        // Cleanup/free of existing descendants under retired mirrors still succeeds.
         let mut bound = Bound {
             classes: &mut node.classes,
             gpus: &mut node.gpus,
@@ -15709,6 +15810,12 @@ mod version_negotiation_tests {
         assert_eq!(
             node.server
                 .free(&src_caller, src_client, native_child, &mut bound)
+                .status,
+            status::OK
+        );
+        assert_eq!(
+            node.server
+                .free(&src_caller, src_client, native_under_tsg, &mut bound)
                 .status,
             status::OK
         );

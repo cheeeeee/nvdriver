@@ -467,9 +467,10 @@ impl Resource {
     const fn key(&self) -> (u32, u32) {
         (self.internal_class, self.handle)
     }
-    /// Whether this resource is a firmware-only mirror bound to `(gpu_id, entry_id)`.
+    /// Whether this resource is a firmware-only mirror or GSP placeholder bound to
+    /// `(gpu_id, entry_id)`.
     const fn is_firmware_only_mirror_for(&self, gpu_id: u32, entry_id: u64) -> bool {
-        self.firmware_only_mirror
+        (self.firmware_only_mirror || self.gsp_placeholder)
             && self.mirror_gpu_id == gpu_id
             && entry_id != 0
             && self.class_entry_id == entry_id
@@ -3282,11 +3283,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         status::OK
     }
 
-    /// Tags a placeholder inserted by `insert_gsp_mirror()` as a GSP-RM-owned object on `gpu_id`
-    /// so GPU retirement sweeps it from both `Server` and `GpuClasses`. CPU-only reservations
-    /// (`reserve_cpu_object()`, e.g. `NV9010_VBLANK_CALLBACK`) intentionally skip this so their
-    /// reservation stays consistent with modeset's active callback table.
-    pub(crate) fn mark_gsp_placeholder(&mut self, client: u32, handle: u32, gpu_id: u32) {
+    /// Tags a placeholder inserted by `insert_gsp_mirror()` as a GSP-RM-owned object on
+    /// `(gpu_id, entry_id)` so GPU retirement sweeps leaf placeholders and retires authority
+    /// on retained non-leaf placeholders. CPU-only reservations (`reserve_cpu_object()`, e.g.
+    /// `NV9010_VBLANK_CALLBACK`) intentionally skip this so their reservation stays consistent
+    /// with modeset's active callback table.
+    pub(crate) fn mark_gsp_placeholder(
+        &mut self,
+        client: u32,
+        handle: u32,
+        gpu_id: u32,
+        entry_id: u64,
+    ) {
         if let Some(slot) = self.live_resource_slot(client, handle) {
             if let Some(res) = self.resources[slot]
                 .as_mut()
@@ -3294,6 +3302,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             {
                 res.gsp_placeholder = true;
                 res.mirror_gpu_id = gpu_id;
+                res.class_entry_id = entry_id;
             }
         }
     }
