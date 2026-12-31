@@ -1620,6 +1620,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if object == app || self.object(app, object).is_none() {
             return status::INVALID_OBJECT_PARENT;
         }
+        if self
+            .resource_slot(app, object)
+            .and_then(|s| self.resources[s])
+            .is_some_and(|res| {
+                res.firmware_only_mirror || (res.gsp_placeholder && res.mirror_session_retired)
+            })
+        {
+            return status::INVALID_OBJECT_PARENT;
+        }
         // RS_ACCESS_DEBUG on the object, not the right to duplicate it (kernel_sm_debugger_session.c:284-301)
         let slot = self.live_resource_slot(app, object);
         if !self.may_share_from(caller, app, Some(root), slot, client::ACCESS_DEBUG, false) {

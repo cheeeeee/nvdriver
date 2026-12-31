@@ -631,6 +631,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 top.len() >= 20 && {
                     let (dst, parent) = (word(top, 0), word(top, 4));
                     let (src, object) = (word(top, 12), word(top, 16));
+                    if parent != 0 && parent != dst {
+                        let mut cur = parent;
+                        let mut seen = [0u32; 8];
+                        for depth in 0..seen.len() {
+                            if cur == 0 || cur == dst || seen[..depth].contains(&cur) {
+                                break;
+                            }
+                            seen[depth] = cur;
+                            if self.server.resource_meta(dst, cur).is_some() {
+                                if self
+                                    .validate_active_firmware_only_mirror_chain(dst, cur)
+                                    .is_err()
+                                {
+                                    return false;
+                                }
+                                break;
+                            }
+                            let Some(entry) = self.classes.find(dst, cur) else {
+                                break;
+                            };
+                            cur = entry.parent;
+                        }
+                    }
                     let same_device = self.dup_same_device(dst, parent, src, object);
                     self.may_dup_source_device(caller, Some(dst), src, object, same_device)
                 }
@@ -15963,6 +15986,70 @@ mod version_negotiation_tests {
             cls_child,
             false
         ));
+        // Forwarded 0x34 DUP_OBJECT must also reject stale/retired destination parents (and
+        // class-only children beneath them), while allowing an active mirror destination parent.
+        let mut fwd_dup = [0u8; 20];
+        fwd_dup[0..4].copy_from_slice(&src_client.to_le_bytes());
+        fwd_dup[8..12].copy_from_slice(&0x0002_0694u32.to_le_bytes());
+        fwd_dup[12..16].copy_from_slice(&dst_client.to_le_bytes());
+        fwd_dup[16..20].copy_from_slice(&dup_src.to_le_bytes());
+        fwd_dup[4..8].copy_from_slice(&dev.to_le_bytes());
+        assert!(!node.gsp_forward_allowed(&src_caller, 0x34, &fwd_dup));
+        fwd_dup[4..8].copy_from_slice(&cls_child.to_le_bytes());
+        assert!(!node.gsp_forward_allowed(&src_caller, 0x34, &fwd_dup));
+        fwd_dup[4..8].copy_from_slice(&dev_ph.to_le_bytes());
+        assert!(node.gsp_forward_allowed(&src_caller, 0x34, &fwd_dup));
+
+        // GT200_DEBUGGER (0x83de) must reject firmware-only mirrors and retired GSP placeholders
+        // even for the owning caller.
+        let mut dbg_bound = Bound {
+            classes: &mut node.classes,
+            gpus: &mut node.gpus,
+            nice: &mut node.gpu_nice,
+            os: &mut os,
+            engine: &mut engine,
+            nested: &mut [],
+        };
+        for (dbg_h, target_h) in [(0x83de_0690u32, dev_ph), (0x83de_0691u32, tsg_nl)] {
+            let mut dbg_req = server::Alloc {
+                root: src_client,
+                parent: dev_ph,
+                new: dbg_h,
+                class: 0x83de,
+                flags: 0,
+            };
+            let mut dbg_params = [0u8; 12];
+            dbg_params[8..12].copy_from_slice(&target_h.to_le_bytes());
+            assert_eq!(
+                node.server.alloc(
+                    &src_caller,
+                    &mut dbg_req,
+                    true,
+                    &mut dbg_params,
+                    &mut dbg_bound
+                ),
+                status::INVALID_OBJECT_PARENT
+            );
+        }
+        let mut dbg_ok_req = server::Alloc {
+            root: src_client,
+            parent: dev_ph,
+            new: 0x83de_0692u32,
+            class: 0x83de,
+            flags: 0,
+        };
+        let mut dbg_ok_params = [0u8; 12];
+        dbg_ok_params[8..12].copy_from_slice(&native_under_tsg.to_le_bytes());
+        assert_ne!(
+            node.server.alloc(
+                &src_caller,
+                &mut dbg_ok_req,
+                true,
+                &mut dbg_ok_params,
+                &mut dbg_bound
+            ),
+            status::INVALID_OBJECT_PARENT
+        );
 
         // Replacing an active GSP placeholder's GpuClasses entry at the same handle must
         // invalidate its old grant via validate_firmware_only_mirror_chain_mode.
