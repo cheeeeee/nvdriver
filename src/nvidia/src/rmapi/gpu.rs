@@ -13811,6 +13811,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         None
     }
+    /// Removes `(client, handle)` from `cap_sessions` and releases its nonzero descriptor token.
+    pub fn release_cap_session(&mut self, client: u32, handle: u32, os: &mut dyn OsMemory) {
+        if let Some(token) = self.remove_cap_session(client, handle) {
+            if token != 0 {
+                os.release_cap(token);
+            }
+        }
+    }
     /// Looks up the registered `(gpu_id, polled_data_mask)` for a `CLASS_USER_SHARED_DATA` handle.
     pub fn find_user_shared_data_poll(&self, client: u32, handle: u32) -> Option<(u32, u64)> {
         if self.user_shared_data_polls_live == 0 {
@@ -18387,12 +18395,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         });
         let st = self.child(object, Kind::SmcSession);
         if st != status::OK {
-            let _ = self
-                .classes
-                .remove_cap_session(object.client, object.handle);
-            if token != 0 {
-                self.os.release_cap(token);
-            }
+            self.classes
+                .release_cap_session(object.client, object.handle, self.os);
             return st;
         }
         status::OK
@@ -19329,14 +19333,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             Some(Kind::ChannelGroup) => self.end_group(object),
             Some(Kind::Subdevice) => self.nice.clear_subdevice(object.client, object.handle),
             Some(Kind::SmcSession) => {
-                if let Some(token) = self
-                    .classes
-                    .remove_cap_session(object.client, object.handle)
-                {
-                    if token != 0 {
-                        self.os.release_cap(token);
-                    }
-                }
+                self.classes
+                    .release_cap_session(object.client, object.handle, self.os);
             }
             Some(Kind::P2p) => {
                 if let Some(link) = self

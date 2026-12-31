@@ -3972,6 +3972,72 @@ pub(crate) unsafe fn prepare_legacy_video(gpu: u32, client: u32, parent: u32, re
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+fn insert_gsp_legacy_entry(
+    node: &mut Node,
+    gpu_id: u32,
+    client: u32,
+    parent: u32,
+    object: u32,
+    class: u32,
+    h_client_share: u32,
+) -> Result<bool, nv_rs_abi::NvStatus> {
+    use nv_rs_core::rmapi::status;
+    let classes = &mut node.classes;
+    let kind = match class {
+        0x0080 => nv_rs_core::rmapi::gpu::Kind::Device,
+        0x2080 => nv_rs_core::rmapi::gpu::Kind::Subdevice,
+        _ => nv_rs_core::rmapi::gpu::Kind::BinaryApi,
+    };
+    if let Some(entry) = classes.find(client, object) {
+        if class == 0x0080 && (entry.kind != kind || entry.gpu_id != gpu_id) {
+            return Err(status::INVALID_OBJECT_HANDLE);
+        }
+        return Ok(false);
+    }
+    let instance = if class == 0x0080 || class == 0x2080 {
+        0
+    } else {
+        class
+    };
+    let (default_space_id, default_pdb) = if class == 0x0080 {
+        if h_client_share != 0 && h_client_share != client {
+            classes
+                .shared_device_default_space(h_client_share, gpu_id)
+                .unwrap_or_else(|| (classes.alloc_space_id(), None))
+        } else {
+            (classes.alloc_space_id(), None)
+        }
+    } else {
+        (0, None)
+    };
+    classes.insert_entry(nv_rs_core::rmapi::gpu::Entry {
+        client,
+        handle: object,
+        parent,
+        kind,
+        gpu_id,
+        instance,
+        cache_instance: None,
+        watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
+        resource_locks: [0; 3],
+        va_mode: 0,
+        va_plain: false,
+        default_va_geometry: false,
+        dma_offset: 0,
+        dma_limit: 0,
+        default_pdb,
+        default_space_id,
+        vidmem_physicality: 0,
+        ctxdma_flags: 0,
+        ctxdma_offset: 0,
+        ctxdma_limit: 0,
+        ctxdma_memory_id: 0,
+        is_notifier: false,
+    })?;
+    Ok(true)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn on_gsp_legacy_object_alloc(
     gpu_id: u32,
@@ -3987,71 +4053,33 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
     }
     unsafe {
         let node = RMAPI_NODE_PTR.as_mut().ok_or(status::INVALID_STATE)?;
-        let classes = &mut node.classes;
-        let kind = match class {
-            0x0080 => nv_rs_core::rmapi::gpu::Kind::Device,
-            0x2080 => nv_rs_core::rmapi::gpu::Kind::Subdevice,
-            _ => nv_rs_core::rmapi::gpu::Kind::BinaryApi,
-        };
-        if let Some(entry) = classes.find(client, object) {
-            if class == 0x0080 && (entry.kind != kind || entry.gpu_id != gpu_id) {
-                return Err(status::INVALID_OBJECT_HANDLE);
-            }
-            return Ok(false);
-        }
-        let instance = if class == 0x0080 || class == 0x2080 {
-            0
-        } else {
-            class
-        };
-        let (default_space_id, default_pdb) = if class == 0x0080 {
-            if h_client_share != 0 && h_client_share != client {
-                classes
-                    .shared_device_default_space(h_client_share, gpu_id)
-                    .unwrap_or_else(|| (classes.alloc_space_id(), None))
-            } else {
-                (classes.alloc_space_id(), None)
-            }
-        } else {
-            (0, None)
-        };
-        let inserted = classes.insert_entry(nv_rs_core::rmapi::gpu::Entry {
-            client,
-            handle: object,
-            parent,
-            kind,
+        let inserted = match insert_gsp_legacy_entry(
+            node,
             gpu_id,
-            instance,
-            cache_instance: None,
-            watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
-            resource_locks: [0; 3],
-            va_mode: 0,
-            va_plain: false,
-            default_va_geometry: false,
-            dma_offset: 0,
-            dma_limit: 0,
-            default_pdb,
-            default_space_id,
-            vidmem_physicality: 0,
-            ctxdma_flags: 0,
-            ctxdma_offset: 0,
-            ctxdma_limit: 0,
-            ctxdma_memory_id: 0,
-            is_notifier: false,
-        });
-        if let Err(err) = inserted {
-            if node.server.is_share_chain_suspended_with(
-                client,
-                parent,
-                |c, h| node.classes.find(c, h).map(|e| e.parent),
-            ) {
-                node.server.suspend_share_policy_subtree_with(
+            client,
+            parent,
+            object,
+            class,
+            h_client_share,
+        ) {
+            Ok(inserted) => inserted,
+            Err(err) => {
+                if node.server.is_share_chain_suspended_with(
                     client,
-                    object,
+                    parent,
                     |c, h| node.classes.find(c, h).map(|e| e.parent),
-                );
+                ) {
+                    node.server.suspend_share_policy_subtree_with(
+                        client,
+                        object,
+                        |c, h| node.classes.find(c, h).map(|e| e.parent),
+                    );
+                }
+                return Err(err);
             }
-            return Err(err);
+        };
+        if !inserted {
+            return Ok(false);
         }
         // Now that the non-device class entry exists, retry any deferred policy resets or grant
         // strips that failed closed while parent lookup for `(client, object)` returned `None`.
@@ -4203,6 +4231,24 @@ pub(crate) unsafe fn resolve_gsp_object_class(
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock` and no other `&Node`/`&mut Node` borrow is active.
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_gsp_object_alloc_confirmed_on_gpu(
+    gpu_id: u32,
+    client: u32,
+    parent: u32,
+    object: u32,
+    class: Option<u32>,
+) {
+    // SAFETY: Caller guarantees exclusive `nv_rs_rmapi_lock` ownership and no active `Node` borrow.
+    unsafe { on_gsp_object_confirmed_inner(gpu_id, client, parent, object, class, false, &mut KernelOs) }
+}
+
+/// Like [`on_gsp_object_alloc_confirmed_on_gpu`], for callers without a known `gpu_id` (incompatible
+/// placeholder rows are removed and the mirror stays invalidated until a GPU-scoped alloc rebuilds
+/// the row).
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no other `&Node`/`&mut Node` borrow is active.
+#[cfg(all(not(nv_rs_edu_guest), test))]
 pub(crate) unsafe fn on_gsp_object_alloc_confirmed(
     client: u32,
     parent: u32,
@@ -4210,12 +4256,30 @@ pub(crate) unsafe fn on_gsp_object_alloc_confirmed(
     class: Option<u32>,
 ) {
     // SAFETY: Caller guarantees exclusive `nv_rs_rmapi_lock` ownership and no active `Node` borrow.
-    unsafe { on_gsp_object_confirmed_inner(client, parent, object, class, false) }
+    unsafe { on_gsp_object_confirmed_inner(0, client, parent, object, class, false, &mut KernelOs) }
 }
 
-/// Like [`on_gsp_object_alloc_confirmed`], but for `NV_ESC_RM_DUP_OBJECT` reuse: invalidates any
-/// retained `Server` mirror when the source class is unknown or differs from the retained class
-/// (even if no `GpuClasses` entry exists yet, because `DUP_OBJECT` records `class = 0`).
+/// Test helper running [`on_gsp_object_alloc_confirmed_on_gpu`] with a caller-supplied `OsMemory`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no other `&Node`/`&mut Node` borrow is active.
+#[cfg(all(not(nv_rs_edu_guest), test))]
+pub(crate) unsafe fn on_gsp_object_alloc_confirmed_with_os(
+    gpu_id: u32,
+    client: u32,
+    parent: u32,
+    object: u32,
+    class: Option<u32>,
+    os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+) {
+    // SAFETY: Caller guarantees exclusive `nv_rs_rmapi_lock` ownership and no active `Node` borrow.
+    unsafe { on_gsp_object_confirmed_inner(gpu_id, client, parent, object, class, false, os) }
+}
+
+/// Like [`on_gsp_object_alloc_confirmed_on_gpu`], but for `NV_ESC_RM_DUP_OBJECT` reuse: invalidates
+/// any retained `Server` mirror when the source class is unknown, differs from the retained class
+/// (even if no `GpuClasses` entry exists yet, because `DUP_OBJECT` records `class = 0`), or the
+/// existing `GpuClasses` row is incompatible with the source class.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock` and no other `&Node`/`&mut Node` borrow is active.
@@ -4227,33 +4291,93 @@ pub(crate) unsafe fn on_gsp_object_dup_confirmed(
     class: Option<u32>,
 ) {
     // SAFETY: Caller guarantees exclusive `nv_rs_rmapi_lock` ownership and no active `Node` borrow.
-    unsafe { on_gsp_object_confirmed_inner(client, parent, object, class, true) }
+    unsafe { on_gsp_object_confirmed_inner(0, client, parent, object, class, true, &mut KernelOs) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn class_entry_compatible_with_class(
+    entry: &nv_rs_core::rmapi::gpu::Entry,
+    gpu_id: u32,
+    class: u32,
+) -> bool {
+    use nv_rs_core::rmapi::gpu::{CLASS_SEMAPHORE_SURFACE, Kind};
+    if gpu_id != 0 && entry.gpu_id != gpu_id && matches!(class, 0x0080 | 0x2080) {
+        return false;
+    }
+    match class {
+        0x0080 => entry.kind == Kind::Device,
+        0x2080 => entry.kind == Kind::Subdevice,
+        0x0002 => entry.kind == Kind::ContextDma,
+        CLASS_SEMAPHORE_SURFACE => entry.kind == Kind::SemaphoreSurface,
+        0xc639 | 0xc640 => entry.kind == Kind::SmcSession && entry.instance == class,
+        _ => match entry.kind {
+            Kind::BinaryApi => entry.instance == class,
+            Kind::Device
+            | Kind::Subdevice
+            | Kind::ContextDma
+            | Kind::SemaphoreSurface
+            | Kind::SmcSession => false,
+            _ => true,
+        },
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn remove_stale_class_entry(
+    node: &mut Node,
+    client: u32,
+    object: u32,
+    os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+    engine: &mut dyn nv_rs_core::rmapi::channel::Engine,
+) {
+    use nv_rs_core::rmapi::gpu::Kind;
+    if let Some(removed) = node.classes.remove_with_engine(client, object, engine) {
+        match removed.kind {
+            Kind::SemaphoreSurface => {
+                node.classes
+                    .release_semsurf_object(&removed, removed.gpu_id, os, engine);
+            }
+            Kind::VaSpace => {
+                node.classes.memory.drop_orphans(client, object);
+            }
+            Kind::Subdevice => {
+                if let Some(gpu) = node.gpus.facts_mut(removed.gpu_id) {
+                    nv_rs_core::rmapi::gpu::release_subdevice_state(gpu, &removed);
+                }
+            }
+            Kind::SmcSession => {
+                node.classes.release_cap_session(client, object, os);
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn on_gsp_object_confirmed_inner(
+    gpu_id: u32,
     client: u32,
     parent: u32,
     object: u32,
     class: Option<u32>,
     strict_dup: bool,
+    os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
 ) {
     // SAFETY: Caller holds `nv_rs_rmapi_lock` exclusively with no active `Node` references, so
-    // `RMAPI_NODE_PTR` (when non-null) is valid for mutable access.
+    // `RMAPI_NODE_PTR` (when non-null) and `LIVE_ENGINES` are valid for mutable access.
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
             let node = &mut *ptr;
+            let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             // Refuse any class change when a class-table entry already occupies `(client, object)`
             // so `Server` class metadata and `GpuClasses` `Kind` (e.g. `BinaryApi` vs `Subdevice`
             // or `SmcSession`) can never diverge; mark the retained mirror invalidated instead.
             // For `DUP_OBJECT`, an unknown source class or any class change also fails closed
             // because the follow-up `on_gsp_legacy_object_alloc` passes `class = 0`.
-            let (effective_class, class_mismatch) = match (
-                class,
-                node.server.resource_meta(client, object),
-                node.classes.find(client, object),
-            ) {
+            let existing = node.classes.find(client, object);
+            let server_meta = node.server.resource_meta(client, object);
+            let (mut effective_class, mut class_mismatch) = match (class, server_meta, existing) {
                 (Some(new_class), Some((old_class, _, _)), existing)
                     if new_class != old_class && (existing.is_some() || strict_dup) =>
                 {
@@ -4262,31 +4386,42 @@ unsafe fn on_gsp_object_confirmed_inner(
                 (None, Some(_), _) if strict_dup => (None, true),
                 (cls, _, _) => (cls, false),
             };
+            let row_incompatible = match (class, existing) {
+                (Some(new_class), Some(entry)) => {
+                    !class_entry_compatible_with_class(&entry, gpu_id, new_class)
+                }
+                _ => false,
+            };
             if class_mismatch {
                 // Remove any stale `GpuClasses` row rather than reparenting its old `Kind`
                 // under the replacement's parent (where a later free could run the old
                 // `Kind`'s destructor against the new firmware object).
-                if let Some(removed) = node.classes.remove_with_engine(
-                    client,
-                    object,
-                    &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-                ) {
-                    if removed.kind == nv_rs_core::rmapi::gpu::Kind::SemaphoreSurface {
-                        node.classes.release_semsurf_object(
-                            &removed,
-                            removed.gpu_id,
-                            &mut KernelOs,
-                            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-                        );
-                    }
-                    if removed.kind == nv_rs_core::rmapi::gpu::Kind::VaSpace {
-                        node.classes.memory.drop_orphans(client, object);
-                    }
-                    if removed.kind == nv_rs_core::rmapi::gpu::Kind::Subdevice {
-                        if let Some(gpu) = node.gpus.facts_mut(removed.gpu_id) {
-                            nv_rs_core::rmapi::gpu::release_subdevice_state(gpu, &removed);
-                        }
-                    }
+                remove_stale_class_entry(node, client, object, os, engine);
+            } else if row_incompatible {
+                // Clean up and remove an incompatible existing row (e.g. a `BinaryApi(0)`
+                // placeholder left by a prior mismatched `DUP_OBJECT`). Only revalidate the
+                // mirror when the matching class row can be faithfully rebuilt here; otherwise
+                // keep `Server` invalidated (fail-closed).
+                remove_stale_class_entry(node, client, object, os, engine);
+                let can_rebuild = !strict_dup
+                    && gpu_id != 0
+                    && class.is_some_and(|c| {
+                        c != 0
+                            && !matches!(
+                                c,
+                                0x0002
+                                    | nv_rs_core::rmapi::gpu::CLASS_SEMAPHORE_SURFACE
+                                    | 0xc639
+                                    | 0xc640
+                            )
+                    });
+                let rebuilt = can_rebuild
+                    && class.is_some_and(|c| {
+                        insert_gsp_legacy_entry(node, gpu_id, client, parent, object, c, 0).is_ok()
+                    });
+                if !rebuilt && server_meta.is_some() {
+                    effective_class = None;
+                    class_mismatch = true;
                 }
             } else {
                 node.classes.set_entry_parent(client, object, parent);
