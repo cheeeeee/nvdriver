@@ -2545,6 +2545,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             .is_some_and(|res| res.mirror_session_retired)
     }
 
+    fn retire_mirror_slot(&mut self, slot: usize, was_modified: bool) {
+        if was_modified {
+            self.remove_share_policies(slot, |p| p.action & client::SHARE_ACTION_REQUIRE == 0);
+        }
+        // Leave unmodified mirrors unmodified so surviving native children continue to see live
+        // inherited `REQUIRE` updates while `mirror_session_retired` suppresses inherited grants.
+        if let Some(res) = self.resources[slot].as_mut() {
+            res.mirror_session_retired = true;
+        }
+    }
+
     /// Revokes host share authority from a retained non-leaf firmware-only mirror belonging to
     /// `(gpu_id, entry_id)` while leaving its structural parent link intact for live descendants.
     #[inline(never)]
@@ -2565,13 +2576,34 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         else {
             return;
         };
-        if was_modified {
-            self.remove_share_policies(slot, |p| p.action & client::SHARE_ACTION_REQUIRE == 0);
-        }
-        // Leave unmodified mirrors unmodified so surviving native children continue to see live
-        // inherited `REQUIRE` updates while `mirror_session_retired` suppresses inherited grants.
-        if let Some(res) = self.resources[slot].as_mut() {
-            res.mirror_session_retired = true;
+        self.retire_mirror_slot(slot, was_modified);
+    }
+
+    /// Revokes host share authority from all surviving firmware-only and GSP placeholder
+    /// mirrors tagged with `gpu_id` for non-skipped clients, including orphaned mirrors whose
+    /// `GpuClasses` entry was already removed or replaced.
+    #[inline(never)]
+    pub(crate) fn retire_firmware_only_mirrors_on_gpu(
+        &mut self,
+        gpu_id: u32,
+        mut should_skip_client: impl FnMut(u32, Option<u64>) -> bool,
+    ) {
+        for slot in 0..self.resources.len() {
+            let Some((client, was_modified)) = self.resources[slot]
+                .as_ref()
+                .filter(|res| {
+                    res.is_mirror_or_placeholder()
+                        && res.mirror_gpu_id == gpu_id
+                        && !res.mirror_session_retired
+                })
+                .map(|res| (res.client, res.share_modified))
+            else {
+                continue;
+            };
+            if should_skip_client(client, self.client_owner(client)) {
+                continue;
+            }
+            self.retire_mirror_slot(slot, was_modified);
         }
     }
 
@@ -3082,7 +3114,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             if !self.parent_depth_ok(request.root, parent.handle)
                 || self
-                    .validate_mirror_ancestry(request.root, parent.handle, true, None)
+                    .validate_mirror_ancestry(
+                        request.root,
+                        parent.handle,
+                        true,
+                        Some(&|obj, entry_id| objects.matches_firmware_only_mirror(obj, entry_id)),
+                    )
                     .is_err()
             {
                 return status::INVALID_OBJECT_PARENT;
