@@ -4053,6 +4053,13 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
             }
             return Err(err);
         }
+        // Now that the non-device class entry exists, retry any deferred policy resets or grant
+        // strips that failed closed while parent lookup for `(client, object)` returned `None`.
+        if class != 0x0080 {
+            node.server.retry_pending_policy_resets_with(client, &|c, h| {
+                node.classes.find(c, h).map(|e| e.parent)
+            });
+        }
         Ok(true)
     }
 }

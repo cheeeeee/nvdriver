@@ -2628,7 +2628,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         false
     }
 
-    fn retry_pending_policy_resets_with(
+    pub fn retry_pending_policy_resets_with(
         &mut self,
         client: u32,
         parent_of: &impl Fn(u32, u32) -> Option<u32>,

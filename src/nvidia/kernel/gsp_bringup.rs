@@ -6151,6 +6151,104 @@ mod tests {
         }
     }
 
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn on_gsp_legacy_object_alloc_retries_pending_strip_after_missing_entry() {
+        use crate::rmapi_node as rm;
+        use nv_rs_core::rmapi::{client, server::Caller};
+
+        let _lock = rm::lock_test_engine_pool();
+        let _task = crate::gsp_route::CurrentTaskGuard::enter(4243, 0);
+        let (fixture, client, _dev) = legacy_device_with_physicality();
+        let (p_susp, p_ok, h, c) = (0x90f1_0201u32, 0x90f1_0202u32, 0x90f1_0203u32, 0x90f1_0204u32);
+        let class = 0x90f1u32;
+        let stranger = Caller {
+            owner: 9999,
+            pid: 9999,
+            admin: false,
+            gpu_access: 0,
+            pinned: false,
+        };
+        // SAFETY: Test holds `lock_test_engine_pool()` and owns `fixture.node` exclusively;
+        // the `node` borrow ends before calling `rm::on_gsp_*` helpers below.
+        let owner = unsafe {
+            let node = &mut *fixture.node;
+            let owner = node.server.client_owner(client).unwrap();
+            let caller = Caller {
+                owner,
+                pid: 0,
+                admin: false,
+                gpu_access: 0,
+                pinned: false,
+            };
+            for (parent, handle) in [(client, p_susp), (client, p_ok), (p_susp, h), (h, c)] {
+                node.server
+                    .import_resource(&caller, client, parent, &mut { handle }, class, class, false)
+                    .unwrap();
+            }
+            owner
+        };
+        // SAFETY: Test holds `lock_test_engine_pool()` with no active `Node` or `Server` borrow.
+        // Intentionally omit `h`'s class entry to model a retained Server resource missing from `GpuClasses`.
+        unsafe {
+            for (parent, handle) in [(client, p_susp), (client, p_ok), (h, c)] {
+                assert_eq!(
+                    rm::on_gsp_legacy_object_alloc(FORWARD_GPU, client, parent, handle, class, 0),
+                    Ok(true)
+                );
+            }
+            rm::on_gsp_object_free_pending(client, p_susp);
+            rm::on_gsp_object_free_pending(client, h);
+        }
+        // SAFETY: Callbacks returned and the fixture owns `fixture.node` exclusively.
+        unsafe {
+            let node = &mut *fixture.node;
+            let caller = Caller {
+                owner,
+                pid: 0,
+                admin: false,
+                gpu_access: 0,
+                pinned: false,
+            };
+            assert_eq!(
+                node.server.share_resource_with(
+                    &caller,
+                    client,
+                    c,
+                    0,
+                    client::SHARE_TYPE_ALL,
+                    0,
+                    client::ACCESS_DUP_OBJECT,
+                    |cl, obj| node.classes.find(cl, obj).map(|e| e.parent),
+                ),
+                nv_rs_core::rmapi::status::OK
+            );
+            assert!(node.classes.find(client, h).is_none());
+        }
+        // SAFETY: Test holds `lock_test_engine_pool()` with no active `Node` or `Server` borrow.
+        // First confirm reparenting while `h` lacks its class entry, then insert `h`'s entry.
+        unsafe {
+            rm::on_gsp_object_alloc_confirmed(client, p_ok, h, Some(class));
+            assert_eq!(
+                rm::on_gsp_legacy_object_alloc(FORWARD_GPU, client, p_ok, h, class, 0),
+                Ok(true)
+            );
+        }
+        // SAFETY: Callbacks returned and the fixture owns `fixture.node` exclusively.
+        unsafe {
+            let node = &*fixture.node;
+            assert!(node.classes.find(client, h).is_some());
+            assert!(!node.server.may_dup_from_device_with_parent(
+                &stranger,
+                0,
+                client,
+                c,
+                false,
+                |cl, obj| node.classes.find(cl, obj).map(|e| e.parent),
+            ));
+        }
+    }
+
     /// `NVOS46_PARAMETERS` and the RPC's `NVOS46_PARAMETERS_v03_00` differ after `flags`: 0x28 is `kindOverride` in
     /// the escape and `dmaOffset` in the RPC.
     #[test]
