@@ -3859,6 +3859,74 @@ TEST_HARNESS_C = textwrap.dedent(
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 9 && M.last_commit_dpy_id == 0x100u);
 
+        /* Nonblocking modeset swaps state before flush: a plane-only check running
+         * in that gap inherits the modeset's validated 0x200 snapshot via
+         * duplicate_state so both flushes program 0x200. */
+        M.conn_connected[1] = 0u;
+        M.conn_connected[0] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        st.allow_modeset = true;
+        st.legacy_cursor_update = false;
+        st.num_conns = 1;
+        st.conns[0] = c0;
+        st.new_conn_states[0] = &conn_st;
+        cs->mode_changed = false;
+        assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
+        crtc->state = cs;
+        struct drm_crtc_state *flip_cs = crtc->funcs->atomic_duplicate_state(crtc);
+        assert(flip_cs != NULL);
+        flip_cs->mode_changed = false;
+        struct drm_atomic_state flip_st = st;
+        flip_st.allow_modeset = false;
+        flip_st.num_conns = 0;
+        flip_st.new_crtc_states[0] = flip_cs;
+        assert(dev->mode_config.funcs->atomic_check(dev, &flip_st) == 0 && !flip_cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &flip_st) == 0);
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.commit_head_calls == 10 && M.last_commit_dpy_id == 0x200u);
+        crtc->helper_private->atomic_flush(crtc, &flip_st);
+        assert(M.commit_head_calls == 11 && M.last_commit_dpy_id == 0x200u);
+        crtc->funcs->atomic_destroy_state(crtc, flip_cs);
+
+        /* Forced detect returning to 0x200 after modeset #1 (validating 0x100) swaps state
+         * (before flush), followed by modeset #2 check (which snapshots 0x200 with
+         * promote_pending_route=true): modeset #1 flush commits 0x100 and leaves 0x200
+         * pending; modeset #2 flush commits 0x200 and syncs info back to 0x200. */
+        M.conn_connected[0] = 0u;
+        M.conn_connected[1] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        st.allow_modeset = true;
+        st.num_conns = 1;
+        cs->mode_changed = false;
+        assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
+        crtc->state = cs;
+        M.conn_connected[1] = 0u;
+        M.conn_connected[0] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        struct drm_crtc_state *ms2_cs = crtc->funcs->atomic_duplicate_state(crtc);
+        assert(ms2_cs != NULL);
+        ms2_cs->mode_changed = true;
+        struct drm_atomic_state ms2_st = st;
+        ms2_st.new_crtc_states[0] = ms2_cs;
+        assert(crtc->helper_private->atomic_check(crtc, &ms2_st) == 0);
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.commit_head_calls == 12 && M.last_commit_dpy_id == 0x100u);
+        crtc->helper_private->atomic_flush(crtc, &ms2_st);
+        assert(M.commit_head_calls == 13 && M.last_commit_dpy_id == 0x200u);
+        M.last_get_edid_dpy_id = 0u;
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x200u);
+        crtc->funcs->atomic_destroy_state(crtc, ms2_cs);
+        /* Restore 0x100 for the final unplug assertion below. */
+        M.conn_connected[0] = 0u;
+        M.conn_connected[1] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        cs->mode_changed = true;
+        assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.commit_head_calls == 14 && M.last_commit_dpy_id == 0x100u);
+
         crtc->primary = saved_primary;
         fb_new->funcs->destroy(fb_new);
         fb_old->funcs->destroy(fb_old);
