@@ -2022,7 +2022,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             .is_some_and(|entry| entry.share_suspended || entry.share_overflow_suspended)
     }
 
-    pub(crate) fn is_share_suspended(&self, client: u32, handle: u32) -> bool {
+    pub fn is_share_suspended(&self, client: u32, handle: u32) -> bool {
         if self
             .suspended_handles
             .as_slice()

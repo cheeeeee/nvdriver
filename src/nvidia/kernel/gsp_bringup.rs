@@ -1648,6 +1648,10 @@ impl GspRpcEngine {
     }
 
     /// `_nv054866rm`: `rpcRmApiAlloc` (`GSP_RM_ALLOC` `0x67`).
+    ///
+    /// Returns the embedded `RmAllocHeader.status` when the outer RPC result is `OK`, or
+    /// `Err(NvStatus(0x40))` (`NV_ERR_INVALID_STATE`) when an `OK` RPC reply is shorter than
+    /// `RM_ALLOC_HEADER_BYTES` or fails `RmAllocHeader::decode` (matching `rm_dup_object`).
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn rm_alloc<H: SequencerHost>(
@@ -1675,8 +1679,18 @@ impl GspRpcEngine {
             rx_buf,
             total,
         )?;
-        copy_back_rm_alloc(rx_buf, rx_len, params);
-        Ok(st)
+        if st != NvStatus::OK {
+            copy_back_rm_alloc(rx_buf, rx_len, params);
+            return Ok(st);
+        }
+        if rx_len < RM_ALLOC_HEADER_BYTES {
+            return Err(NvStatus(0x40));
+        }
+        let (out_hdr, out_params) =
+            RmAllocHeader::decode(&rx_buf[..rx_len]).map_err(|_| NvStatus(0x40))?;
+        let n = out_params.len().min(params.len());
+        idx::copy(&mut params[..n], &out_params[..n]);
+        Ok(NvStatus(out_hdr.status))
     }
 
     /// `_nv054889rm`: `rpcRmApiFree` (`FREE` `0x0a`), returning `Err((status, published))`
@@ -5791,6 +5805,130 @@ mod tests {
             assert_eq!(params, [0x5a; memory::PARAMS]);
             check_legacy_vidmem_command(&mut ws, client, parent, object, &sent);
         }
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn rm_alloc_embedded_refusal_and_bad_reply_keep_suspension() {
+        use crate::rmapi_node as rm;
+        use nv_rs_core::rmapi::{escape, server::Caller};
+
+        let _lock = rm::lock_test_engine_pool();
+        let _task = crate::gsp_route::CurrentTaskGuard::enter(4243, 0);
+        let (fixture, client, _dev) = legacy_device_with_physicality();
+        let object = 0x90f1_0042u32;
+        let class = 0x90f1u32;
+        let (before_id, suspended) = unsafe {
+            let server = &mut (*fixture.node).server;
+            let owner = server.client_owner(client).unwrap();
+            let caller = Caller {
+                owner,
+                pid: 0,
+                admin: false,
+                gpu_access: 0,
+                pinned: false,
+            };
+            server
+                .import_resource(&caller, client, client, &mut { object }, class, class, false)
+                .unwrap();
+            rm::on_gsp_object_free_pending(client, object);
+            (
+                server.resource_instance_id(client, object),
+                server.is_share_suspended(client, object),
+            )
+        };
+        assert!(before_id.is_some());
+        assert!(suspended);
+
+        let mut refused_hdr = [0u8; RM_ALLOC_HEADER_BYTES];
+        RmAllocHeader {
+            client,
+            parent: client,
+            object,
+            class,
+            status: NvStatus::INVALID_ARGUMENT.0,
+            params_size: 0,
+        }
+        .encode(&[], &mut refused_hdr)
+        .unwrap();
+
+        let mut bad_len_hdr = [0u8; RM_ALLOC_HEADER_BYTES];
+        idx::put_u32(&mut bad_len_hdr, 0, client);
+        idx::put_u32(&mut bad_len_hdr, 4, client);
+        idx::put_u32(&mut bad_len_hdr, 8, object);
+        idx::put_u32(&mut bad_len_hdr, 12, class);
+        idx::put_u32(&mut bad_len_hdr, 16, 0);
+        idx::put_u32(&mut bad_len_hdr, 20, 64);
+
+        for (label, reply, expected_st) in [
+            ("embedded refusal", &refused_hdr[..], NvStatus::INVALID_ARGUMENT),
+            // `ContinuationAssembler` waits for `total` (24) bytes and times out with `0x65`.
+            ("short reply", &[0u8; 4][..], NvStatus(0x65)),
+            ("undecodable reply", &bad_len_hdr[..], NvStatus(0x40)),
+        ] {
+            let mut top = [0u8; 48];
+            for (off, v) in [(0, client), (4, client), (8, object), (12, class), (16, 1)] {
+                idx::put_u32(&mut top, off, v);
+            }
+            let (result, mut ws) =
+                forward_with_reply((func::GSP_RM_ALLOC, 0, reply), escape::RM_ALLOC, &mut top, &mut []);
+            assert_eq!(result, Some(expected_st), "{label}");
+            assert_eq!(idx::u32(&top, 40), expected_st.0, "{label}");
+            let (id_after, susp_after, in_classes) = unsafe {
+                let node = &*fixture.node;
+                (
+                    node.server.resource_instance_id(client, object),
+                    node.server.is_share_suspended(client, object),
+                    node.classes.find(client, object).is_some(),
+                )
+            };
+            assert_eq!(id_after, before_id, "{label}");
+            assert!(susp_after, "{label}");
+            assert!(!in_classes, "{label}");
+            assert!(
+                !ws.as_mut()
+                    .legacy_objects
+                    .entries
+                    .iter()
+                    .any(|e| e.state == LEGACY_OBJECT_LIVE && e.client == client && e.object == object),
+                "{label}"
+            );
+        }
+
+        let mut ok_hdr = [0u8; RM_ALLOC_HEADER_BYTES];
+        RmAllocHeader {
+            client,
+            parent: client,
+            object,
+            class,
+            status: 0,
+            params_size: 0,
+        }
+        .encode(&[], &mut ok_hdr)
+        .unwrap();
+        let mut top = [0u8; 48];
+        for (off, v) in [(0, client), (4, client), (8, object), (12, class), (16, 1)] {
+            idx::put_u32(&mut top, off, v);
+        }
+        let (result, mut ws) =
+            forward_with_reply((func::GSP_RM_ALLOC, 0, &ok_hdr), escape::RM_ALLOC, &mut top, &mut []);
+        assert_eq!(result, Some(NvStatus::OK));
+        assert_eq!(idx::u32(&top, 40), 0);
+        let (id_after, susp_after) = unsafe {
+            let server = &(*fixture.node).server;
+            (
+                server.resource_instance_id(client, object),
+                server.is_share_suspended(client, object),
+            )
+        };
+        assert_ne!(id_after, before_id);
+        assert!(!susp_after);
+        assert!(ws
+            .as_mut()
+            .legacy_objects
+            .entries
+            .iter()
+            .any(|e| e.state == LEGACY_OBJECT_LIVE && e.client == client && e.object == object));
     }
 
     /// `NVOS46_PARAMETERS` and the RPC's `NVOS46_PARAMETERS_v03_00` differ after `flags`: 0x28 is `kindOverride` in
