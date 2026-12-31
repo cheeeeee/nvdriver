@@ -844,6 +844,7 @@ MOCK_HEADERS: dict[str, str] = {
             const struct drm_connector_funcs *funcs;
             const struct drm_connector_helper_funcs *helper_private;
             struct drm_connector_state *state;
+            struct drm_encoder *encoder;
             struct drm_display_info display_info;
             enum drm_connector_status status;
             u8 polled;
@@ -1043,6 +1044,7 @@ MOCK_HEADERS: dict[str, str] = {
             u32 conn_phys_loc[4];
             u32 conn_or_type[4];
             u32 conn_or_proto[4];
+            u32 conn_possible_heads[4];
             u32 conn_ddc_partners[4];
 
             /* KMS call counters & injections */
@@ -2363,7 +2365,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     void drm_connector_cleanup(struct drm_connector *connector) { (void)connector; }
     int drm_connector_attach_encoder(struct drm_connector *connector, struct drm_encoder *encoder) {
-        (void)connector; (void)encoder; return 0;
+        connector->encoder = encoder; return 0;
     }
     struct drm_connector *drm_connector_lookup(struct drm_device *dev, struct drm_file *file_priv, u32 id) {
         (void)file_priv;
@@ -2599,7 +2601,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
             out[i].dpy_id = M.conn_dpy_ids[i];
             out[i].type = M.conn_types[i];
             out[i].connected = M.conn_connected[i];
-            out[i].possible_heads = 0x3u;
+            out[i].possible_heads = M.conn_possible_heads[i] ? M.conn_possible_heads[i] : 0x3u;
             out[i].physical_index = M.conn_phys_idx[i];
             out[i].physical_location = M.conn_phys_loc[i];
             out[i].or_type = M.conn_or_type[i];
@@ -3913,9 +3915,10 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(c0->funcs->detect(c0, true) == connector_status_connected);
         struct drm_crtc_state *ms2_cs = crtc->funcs->atomic_duplicate_state(crtc);
         assert(ms2_cs != NULL);
-        ms2_cs->mode_changed = true;
+        ms2_cs->mode_changed = false;
         struct drm_atomic_state ms2_st = st;
         ms2_st.new_crtc_states[0] = ms2_cs;
+        assert(dev->mode_config.funcs->atomic_check(dev, &ms2_st) == 0 && ms2_cs->mode_changed);
         assert(crtc->helper_private->atomic_check(crtc, &ms2_st) == 0);
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 12 && M.last_commit_dpy_id == 0x100u);
@@ -4006,6 +4009,53 @@ TEST_HARNESS_C = textwrap.dedent(
             M.conn_phys_idx[i] = U32_MAX;
             M.conn_phys_loc[i] = 1u;
             M.conn_or_type[i] = 0u;
+        }
+        assert(mock_drm_module_init() == 0);
+        assert(count_drm_connectors(M.registered_devs[0]) == 2u);
+        mock_drm_module_exit();
+        mock_drm_assert_clean();
+
+        /* 4. Overlapping possible_heads intersects for the shared encoder;
+         *    disjoint possible_heads prevents pairing. */
+        mock_drm_reset();
+        M.enum_gpu_count = 1;
+        M.enum_gpu_ids[0] = 0x100u;
+        M.conn_count = 2;
+        M.conn_dpy_ids[0] = 0x100u; M.conn_ddc_partners[0] = 0x200u;
+        M.conn_dpy_ids[1] = 0x200u; M.conn_ddc_partners[1] = 0x100u;
+        M.conn_possible_heads[0] = 0x3u;
+        M.conn_possible_heads[1] = 0x1u;
+        for (int i = 0; i < 2; i++) {
+            M.conn_types[i] = NV_RS_KMS_CONN_DP;
+            M.conn_phys_idx[i] = 1u;
+            M.conn_phys_loc[i] = 1u;
+            M.conn_or_type[i] = NV_RS_KMS_OR_TYPE_SOR;
+            M.conn_or_proto[i] = i == 0 ? NV_RS_KMS_SOR_PROTO_DP_A
+                                        : NV_RS_KMS_SOR_PROTO_SINGLE_TMDS_A;
+        }
+        assert(mock_drm_module_init() == 0);
+        assert(count_drm_connectors(M.registered_devs[0]) == 1u);
+        c0 = list_first_entry(&M.registered_devs[0]->mode_config.connector_list,
+                              struct drm_connector, head);
+        assert(c0->encoder && c0->encoder->possible_crtcs == 0x1u);
+        mock_drm_module_exit();
+        mock_drm_assert_clean();
+
+        mock_drm_reset();
+        M.enum_gpu_count = 1;
+        M.enum_gpu_ids[0] = 0x100u;
+        M.conn_count = 2;
+        M.conn_dpy_ids[0] = 0x100u; M.conn_ddc_partners[0] = 0x200u;
+        M.conn_dpy_ids[1] = 0x200u; M.conn_ddc_partners[1] = 0x100u;
+        M.conn_possible_heads[0] = 0x1u;
+        M.conn_possible_heads[1] = 0x2u;
+        for (int i = 0; i < 2; i++) {
+            M.conn_types[i] = NV_RS_KMS_CONN_DP;
+            M.conn_phys_idx[i] = 1u;
+            M.conn_phys_loc[i] = 1u;
+            M.conn_or_type[i] = NV_RS_KMS_OR_TYPE_SOR;
+            M.conn_or_proto[i] = i == 0 ? NV_RS_KMS_SOR_PROTO_DP_A
+                                        : NV_RS_KMS_SOR_PROTO_SINGLE_TMDS_A;
         }
         assert(mock_drm_module_init() == 0);
         assert(count_drm_connectors(M.registered_devs[0]) == 2u);

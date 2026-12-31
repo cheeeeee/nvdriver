@@ -4795,15 +4795,21 @@ static void nv_rs_conn_get_route_info(struct nv_rs_drm_connector *nv_conn,
 	nv_rs_conn_snapshot_route(nv_conn, prefer_pending, out, NULL);
 }
 
-static bool nv_rs_conn_has_pending_route(struct nv_rs_drm_connector *nv_conn)
+static bool nv_rs_conn_route_needs_modeset(struct nv_rs_drm_connector *nv_conn,
+					   struct drm_crtc_state *crtc_state)
 {
+	struct nv_rs_drm_crtc_state *nv_cs = to_nv_crtc_state(crtc_state);
 	unsigned long flags;
+	u32 desired_dpy;
 	bool pending;
 
 	spin_lock_irqsave(&nv_conn->route_lock, flags);
 	pending = nv_conn->has_pending_route;
+	desired_dpy = pending ? nv_conn->pending_info.dpy_id
+			      : nv_conn->info.dpy_id;
 	spin_unlock_irqrestore(&nv_conn->route_lock, flags);
-	return pending;
+	return pending || (nv_cs->has_route_snapshot &&
+			   nv_cs->route_info.dpy_id != desired_dpy);
 }
 
 static bool nv_rs_conn_matches_dpy(struct nv_rs_drm_connector *nv_conn, u32 dpy_id)
@@ -5626,7 +5632,7 @@ static int nv_rs_drm_atomic_check(struct drm_device *dev,
 						state, &nv_conn->base);
 
 				if (conn_st && conn_st->crtc == crtc &&
-				    nv_rs_conn_has_pending_route(nv_conn)) {
+				    nv_rs_conn_route_needs_modeset(nv_conn, cs)) {
 					cs->mode_changed = true;
 					break;
 				}
@@ -6294,6 +6300,59 @@ static void nv_rs_fill_commit_audio_eld(struct nv_rs_drm_connector *nv_conn,
 	commit->audio_max_freq = nv_rs_eld_max_freq_code(commit->audio_eld, copy_len);
 }
 
+static void nv_rs_conn_apply_route_and_fill_commit(
+	struct nv_rs_drm_connector *nv_conn,
+	const struct nv_rs_kms_connector_info *snapshot,
+	bool promote,
+	struct nv_rs_kms_head_commit *commit)
+{
+	struct nv_rs_kms_connector_info conn_info;
+	unsigned long route_flags;
+
+	if (snapshot) {
+		conn_info = *snapshot;
+		if (promote) {
+			spin_lock_irqsave(&nv_conn->route_lock, route_flags);
+			{
+				struct nv_rs_kms_connector_info prev = nv_conn->info;
+				bool clear_pending = nv_conn->has_pending_route &&
+					nv_conn->pending_info.dpy_id == conn_info.dpy_id;
+				bool keep_prev_pending = !nv_conn->has_pending_route &&
+					prev.dpy_id != conn_info.dpy_id;
+
+				nv_conn->info = conn_info;
+				nv_conn->info.connected = prev.connected;
+				if (clear_pending) {
+					nv_conn->has_pending_route = false;
+				} else if (keep_prev_pending) {
+					/* Forced detect reverted to the prior sibling after
+					 * atomic_check validated conn_info; keep that newer
+					 * sibling pending for the next modeset. */
+					nv_conn->pending_info = prev;
+					nv_conn->has_pending_route = true;
+				}
+			}
+			spin_unlock_irqrestore(&nv_conn->route_lock, route_flags);
+		}
+	} else {
+		spin_lock_irqsave(&nv_conn->route_lock, route_flags);
+		if (promote && nv_conn->has_pending_route) {
+			u8 connected = nv_conn->info.connected;
+
+			nv_conn->info = nv_conn->pending_info;
+			nv_conn->info.connected = connected;
+			nv_conn->has_pending_route = false;
+		}
+		conn_info = nv_conn->info;
+		spin_unlock_irqrestore(&nv_conn->route_lock, route_flags);
+	}
+
+	commit->dpy_id = conn_info.dpy_id;
+	commit->connector_type = conn_info.type;
+	commit->sor_index = conn_info.sor_index;
+	nv_rs_fill_commit_audio_eld(nv_conn, &conn_info, commit);
+}
+
 static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 					nv_rs_drm_atomic_state_t *state,
 					struct nv_rs_kms_device *kms)
@@ -6324,69 +6383,20 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 
 			if (nv_cs->has_route_snapshot &&
 			    nv_cs->route_conn_idx < nv_dev->num_connectors) {
-				struct nv_rs_drm_connector *nv_conn =
-					&nv_dev->connectors[nv_cs->route_conn_idx];
-				struct nv_rs_kms_connector_info conn_info = nv_cs->route_info;
-				unsigned long route_flags;
-
-				if (nv_cs->promote_pending_route) {
-					spin_lock_irqsave(&nv_conn->route_lock, route_flags);
-					{
-						u8 connected = nv_conn->info.connected;
-
-						if (nv_conn->has_pending_route &&
-						    nv_conn->pending_info.dpy_id == conn_info.dpy_id) {
-							nv_conn->info = conn_info;
-							nv_conn->info.connected = connected;
-							nv_conn->has_pending_route = false;
-						} else if (!nv_conn->has_pending_route &&
-							   nv_conn->info.dpy_id != conn_info.dpy_id) {
-							/* Forced detect reverted to the prior sibling
-							 * after atomic_check validated conn_info; keep
-							 * that newer sibling pending for the next modeset. */
-							struct nv_rs_kms_connector_info newer = nv_conn->info;
-
-							nv_conn->info = conn_info;
-							nv_conn->info.connected = connected;
-							nv_conn->pending_info = newer;
-							nv_conn->has_pending_route = true;
-						} else {
-							/* Preserve any newer pending sibling staged after check. */
-							nv_conn->info = conn_info;
-							nv_conn->info.connected = connected;
-						}
-					}
-					spin_unlock_irqrestore(&nv_conn->route_lock, route_flags);
-				}
-
-				commit.dpy_id = conn_info.dpy_id;
-				commit.connector_type = conn_info.type;
-				commit.sor_index = conn_info.sor_index;
-				nv_rs_fill_commit_audio_eld(nv_conn, &conn_info, &commit);
+				nv_rs_conn_apply_route_and_fill_commit(
+					&nv_dev->connectors[nv_cs->route_conn_idx],
+					&nv_cs->route_info,
+					nv_cs->promote_pending_route,
+					&commit);
 			} else {
 				for (ci = 0; ci < nv_dev->num_connectors; ci++) {
 					struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[ci];
 
 					if (nv_conn->base.state && nv_conn->base.state->crtc == crtc) {
-						struct nv_rs_kms_connector_info conn_info;
-						unsigned long route_flags;
-						bool promote = drm_atomic_crtc_needs_modeset(crtc_state);
-
-						spin_lock_irqsave(&nv_conn->route_lock, route_flags);
-						if (promote && nv_conn->has_pending_route) {
-							u8 connected = nv_conn->info.connected;
-
-							nv_conn->info = nv_conn->pending_info;
-							nv_conn->info.connected = connected;
-							nv_conn->has_pending_route = false;
-						}
-						conn_info = nv_conn->info;
-						spin_unlock_irqrestore(&nv_conn->route_lock, route_flags);
-
-						commit.dpy_id = conn_info.dpy_id;
-						commit.connector_type = conn_info.type;
-						commit.sor_index = conn_info.sor_index;
-						nv_rs_fill_commit_audio_eld(nv_conn, &conn_info, &commit);
+						nv_rs_conn_apply_route_and_fill_commit(
+							nv_conn, NULL,
+							drm_atomic_crtc_needs_modeset(crtc_state),
+							&commit);
 						break;
 					}
 				}
@@ -6701,6 +6711,9 @@ static bool nv_rs_dpp_partner_pair(const struct nv_rs_kms_connector_info *a,
 	if (a->physical_index == U32_MAX || a->physical_index != b->physical_index)
 		return false;
 	if (a->physical_location != b->physical_location)
+		return false;
+	if (a->possible_heads && b->possible_heads &&
+	    !(a->possible_heads & b->possible_heads))
 		return false;
 	if (a->or_type != 0U || b->or_type != 0U)
 		return (nv_rs_kms_or_is_dp(a) && nv_rs_kms_or_is_tmds(b)) ||
@@ -7057,12 +7070,21 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 			nv_conn->primary_dpy_id = prim->dpy_id;
 			nv_conn->partner_dpy_id = alt ? alt->dpy_id : 0U;
 			nv_conn->info = *active;
-			nv_conn->encoder.possible_crtcs = 0;
-			for (order = 0; order < nv_dev->num_heads; order++)
-				if (!active->possible_heads ||
-				    (active->possible_heads & BIT(order)))
-					nv_conn->encoder.possible_crtcs |=
-						drm_crtc_mask(&nv_dev->crtcs[order].base);
+			{
+				u32 heads_mask = active->possible_heads;
+
+				if (alt) {
+					if (prim->possible_heads && alt->possible_heads)
+						heads_mask = prim->possible_heads & alt->possible_heads;
+					else
+						heads_mask = prim->possible_heads | alt->possible_heads;
+				}
+				nv_conn->encoder.possible_crtcs = 0;
+				for (order = 0; order < nv_dev->num_heads; order++)
+					if (!heads_mask || (heads_mask & BIT(order)))
+						nv_conn->encoder.possible_crtcs |=
+							drm_crtc_mask(&nv_dev->crtcs[order].base);
+			}
 			ret = drm_encoder_init(dev, &nv_conn->encoder,
 					       &nv_rs_encoder_funcs, enc_type, NULL);
 			if (ret) {
