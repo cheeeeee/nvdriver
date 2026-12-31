@@ -44,6 +44,14 @@ pub struct Token {
     pub size: u16,
 }
 
+/// An identity token from the BIT directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdentityToken {
+    pub version: u8,
+    pub at: u32,
+    pub size: u16,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct TableRule {
     pub sizes: fn(u8) -> Option<(u8, u8)>,
@@ -134,14 +142,38 @@ impl Table {
 pub struct VbiosImage<R> {
     read: R,
     bit: BitDirHeader,
-    image0_end: u32,
-    expansion_delta: u32,
+    chain: ImageChain,
     filter_pri_faults: bool,
     scan_unread: bool,
 }
 
 impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
-    pub fn open(mut read: R, filter_pri_faults: bool) -> Result<Self, VbiosError> {
+    pub(crate) fn from_bit_header(read: R, bit: BitDirHeader, filter_pri_faults: bool) -> Self {
+        Self {
+            read,
+            bit,
+            chain: ImageChain::default(),
+            filter_pri_faults,
+            scan_unread: false,
+        }
+    }
+
+    pub fn open(read: R, filter_pri_faults: bool) -> Result<Self, VbiosError> {
+        Self::open_with_checksum(read, filter_pri_faults, true, true)
+    }
+
+    /// Opens an identity-only view without checksum or expansion-ROM discovery reads. The first
+    /// BIT signature counts: when its sizes are not usable, there is no BIT header.
+    pub fn open_identity(read: R, filter_pri_faults: bool) -> Result<Self, VbiosError> {
+        Self::open_with_checksum(read, filter_pri_faults, false, false)
+    }
+
+    fn open_with_checksum(
+        mut read: R,
+        filter_pri_faults: bool,
+        verify_checksum: bool,
+        scan_chain: bool,
+    ) -> Result<Self, VbiosError> {
         let unread = core::cell::Cell::new(false);
         let strict = core::cell::Cell::new(false);
         let cached_at = core::cell::Cell::new(u32::MAX);
@@ -163,7 +195,7 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
                 unread.set(true);
                 return None;
             };
-            if strict.get() && filter_pri_faults && is_fault_word(word) {
+            if strict.get() && filter_pri_faults && super::bar0_poll::is_pri_error_word(word) {
                 unread.set(true);
                 return None;
             }
@@ -171,11 +203,16 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
         };
         let mut bit = None;
         for at in 0..=0x1000 - 12 {
-            if let Some(header) = BitDirHeader::read_with(&mut byte, at, IMAGE_BYTES as usize)
-                .filter(|h| BIT_TOKENS.contains(&h.token_count))
-                .and_then(|h| h.validate(&mut byte, IMAGE_BYTES as usize))
-            {
-                bit = Some(header);
+            let Some(header) = BitDirHeader::read_with(&mut byte, at, IMAGE_BYTES as usize) else {
+                continue;
+            };
+            let header = Some(header).filter(|h| BIT_TOKENS.contains(&h.token_count));
+            if verify_checksum {
+                bit = header.and_then(|h| h.validate(&mut byte, IMAGE_BYTES as usize));
+            } else {
+                bit = header.filter(|h| h.has_valid_sizes());
+            }
+            if bit.is_some() || !verify_checksum {
                 break;
             }
         }
@@ -190,7 +227,7 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
         cached_at.set(u32::MAX);
         cached_word.set(None);
         strict.set(true);
-        if bit.validate(&mut byte, IMAGE_BYTES as usize).is_none() {
+        if verify_checksum && bit.validate(&mut byte, IMAGE_BYTES as usize).is_none() {
             drop(byte);
             return Err(if unread.get() {
                 VbiosError::Unread
@@ -199,7 +236,11 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
             });
         }
         let scan_unread = unread.replace(false);
-        let (image0_end, expansion_delta) = image_chain(&mut byte);
+        let chain = if scan_chain {
+            ImageChain::read(&mut byte)
+        } else {
+            ImageChain::default()
+        };
         drop(byte);
         if unread.get() {
             return Err(VbiosError::Unread);
@@ -207,8 +248,7 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
         Ok(Self {
             read,
             bit,
-            image0_end,
-            expansion_delta,
+            chain,
             filter_pri_faults,
             scan_unread,
         })
@@ -222,14 +262,19 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
     }
 
     fn byte(&mut self, at: u32) -> Result<u8, VbiosError> {
+        Ok((self.word(at)? >> ((at & 3) * 8)) as u8)
+    }
+
+    /// The aligned word that holds byte `at`, with one read.
+    pub fn word(&mut self, at: u32) -> Result<u32, VbiosError> {
         if at >= IMAGE_BYTES {
             return Err(VbiosError::Bounds);
         }
         let word = (self.read)(at & !3).ok_or(VbiosError::Unread)?;
-        if self.filter_pri_faults && is_fault_word(word) {
+        if self.filter_pri_faults && super::bar0_poll::is_pri_error_word(word) {
             return Err(VbiosError::Unread);
         }
-        Ok((word >> ((at & 3) * 8)) as u8)
+        Ok(word)
     }
 
     pub fn u8(&mut self, at: u32) -> Result<u8, VbiosError> {
@@ -287,25 +332,49 @@ impl<R: FnMut(u32) -> Option<u32>> VbiosImage<R> {
         })
     }
 
+    /// Visits the tokens with this ID, one of these versions and at least `min_size` bytes in
+    /// directory order, until `visit` gives false. The pointer of other tokens is not read.
+    pub fn each_token(
+        &mut self,
+        id: u8,
+        versions: RangeInclusive<u8>,
+        min_size: u16,
+        mut visit: impl FnMut(&mut Self, IdentityToken) -> Result<bool, VbiosError>,
+    ) -> Result<(), VbiosError> {
+        let bit = self.bit;
+        let dir = bit.offset as u32 + bit.header_size as u32;
+        for index in 0..bit.token_count as u32 {
+            let entry = dir + index * bit.token_size as u32;
+            if self.u8(entry)? != id {
+                continue;
+            }
+            let version = self.u8(entry + 1)?;
+            if !versions.contains(&version) {
+                continue;
+            }
+            let size = self.u16(entry + 2)?;
+            if size < min_size {
+                continue;
+            }
+            let low = u32::from(self.u16(entry + 4)?);
+            let at = if bit.token_size >= 8 {
+                low | (u32::from(self.u16(entry + 6)?) << 16)
+            } else {
+                low
+            };
+            if !visit(self, IdentityToken { version, at, size })? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn bit_header(&self) -> BitDirHeader {
         self.bit
     }
 
     pub fn relocate(&self, raw: u32) -> Result<u32, VbiosError> {
-        if raw == 0 {
-            return Err(VbiosError::Absent);
-        }
-        let at = if self.image0_end != 0 && raw >= self.image0_end {
-            raw.checked_add(self.expansion_delta)
-                .ok_or(VbiosError::Bounds)?
-        } else {
-            raw
-        };
-        if at >= IMAGE_BYTES {
-            Err(VbiosError::Bounds)
-        } else {
-            Ok(at)
-        }
+        self.chain.relocate(raw)
     }
 
     pub fn pointer(&mut self, token: &Token, slot: u32) -> Result<u32, VbiosError> {
@@ -405,54 +474,80 @@ fn u16_of(low: u8, high: u8) -> u16 {
     u16::from(low) | u16::from(high) << 8
 }
 
-fn is_fault_word(word: u32) -> bool {
-    word & 0xfff0_0000 == 0xbad0_0000
+/// The chain of PCI images: a VBIOS pointer past the first image counts without the expansion images
+/// between them (`_nv060069rm`).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ImageChain {
+    first_end: u32,
+    expansion: u32,
 }
 
-fn image_chain(read: &mut impl FnMut(usize) -> Option<u8>) -> (u32, u32) {
-    let (mut off, mut first, mut delta) = (0u32, 0u32, 0u32);
-    for idx in 0..4 {
-        if off.checked_add(0x1c).is_none_or(|end| end > IMAGE_BYTES)
-            || read(off as usize) != Some(0x55)
-            || read((off + 1) as usize) != Some(0xaa)
-        {
-            break;
+impl ImageChain {
+    pub(crate) fn read(read: &mut impl FnMut(usize) -> Option<u8>) -> Self {
+        let (mut off, mut first, mut delta) = (0u32, 0u32, 0u32);
+        for idx in 0..4 {
+            if off.checked_add(0x1c).is_none_or(|end| end > IMAGE_BYTES)
+                || read(off as usize) != Some(0x55)
+                || read((off + 1) as usize) != Some(0xaa)
+            {
+                break;
+            }
+            let pcir = match read((off + 0x18) as usize).zip(read((off + 0x19) as usize)) {
+                Some((a, b)) => off.saturating_add(u32::from(u16_of(a, b))),
+                None => break,
+            };
+            if pcir.checked_add(0x18).is_none_or(|end| end > IMAGE_BYTES)
+                || b"PCIR"
+                    .iter()
+                    .enumerate()
+                    .any(|(i, b)| read((pcir + i as u32) as usize) != Some(*b))
+            {
+                break;
+            }
+            let len = match read((pcir + 0x10) as usize).zip(read((pcir + 0x11) as usize)) {
+                Some((a, b)) => u32::from(u16_of(a, b)).saturating_mul(512),
+                None => break,
+            };
+            if len == 0 {
+                break;
+            }
+            let code = read((pcir + 0x14) as usize).unwrap_or(0);
+            let end = match off.checked_add(len) {
+                Some(v) => v,
+                None => break,
+            };
+            if idx == 0 {
+                first = len;
+            } else if code == 3 {
+                delta = delta.saturating_add(len);
+            }
+            if read((pcir + 0x15) as usize).is_some_and(|v| v & 0x80 != 0) {
+                break;
+            }
+            off = end;
         }
-        let pcir = match read((off + 0x18) as usize).zip(read((off + 0x19) as usize)) {
-            Some((a, b)) => off.saturating_add(u32::from(u16_of(a, b))),
-            None => break,
-        };
-        if pcir.checked_add(0x18).is_none_or(|end| end > IMAGE_BYTES)
-            || b"PCIR"
-                .iter()
-                .enumerate()
-                .any(|(i, b)| read((pcir + i as u32) as usize) != Some(*b))
-        {
-            break;
+        Self {
+            first_end: first,
+            expansion: delta,
         }
-        let len = match read((pcir + 0x10) as usize).zip(read((pcir + 0x11) as usize)) {
-            Some((a, b)) => u32::from(u16_of(a, b)).saturating_mul(512),
-            None => break,
-        };
-        if len == 0 {
-            break;
-        }
-        let code = read((pcir + 0x14) as usize).unwrap_or(0);
-        let end = match off.checked_add(len) {
-            Some(v) => v,
-            None => break,
-        };
-        if idx == 0 {
-            first = len;
-        } else if code == 3 {
-            delta = delta.saturating_add(len);
-        }
-        if read((pcir + 0x15) as usize).is_some_and(|v| v & 0x80 != 0) {
-            break;
-        }
-        off = end;
     }
-    (first, delta)
+
+    /// The place in the ROM of a VBIOS pointer. 0 is no pointer.
+    pub(crate) fn relocate(self, raw: u32) -> Result<u32, VbiosError> {
+        if raw == 0 {
+            return Err(VbiosError::Absent);
+        }
+        let at = if self.first_end != 0 && raw >= self.first_end {
+            raw.checked_add(self.expansion).ok_or(VbiosError::Bounds)?
+        } else {
+            raw
+        };
+        if at >= IMAGE_BYTES {
+            Err(VbiosError::Bounds)
+        } else {
+            Ok(at)
+        }
+    }
 }
 
 #[cfg(test)]

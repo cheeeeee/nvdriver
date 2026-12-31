@@ -47,9 +47,10 @@ def run_reload(published_arguments, bridge=b"", core=b"", tools=(), hooks=HOOKS 
     """Runs the reload with NV_RS_ALLOW_UNSIGNED=1; /boot/grub/grub.cfg offers a Stage 1 entry with
     PUBLISHED_ARGUMENTS on its command line. BRIDGE and CORE are the repository build's modules, TOOLS more scripts of
     tools/ the reload runs. INSTALLED names the (empty) modules an earlier install left, RUNNING maps each loaded
-    module to its parameters. INSTALLED can also give the content of each module. HELPER is the repository build's
-    nvidia_rs_dma_retention.ko, SYSFS more files of /sys/module with their text. BINDS(work) are more bwrap arguments,
-    AFTER(work) is called before the directory goes. Returns the result and the recorded steps."""
+    module to its parameters. INSTALLED can also give the content of each module, or a Path to make it a link
+    there. HELPER is the repository build's nvidia_rs_dma_retention.ko, SYSFS more files of /sys/module with their text.
+    BINDS(work) are more bwrap arguments, AFTER(work) is called before the directory goes. Returns the result and the
+    recorded steps."""
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         module_binds = []
@@ -57,7 +58,11 @@ def run_reload(published_arguments, bridge=b"", core=b"", tools=(), hooks=HOOKS 
             installed_dir = work / "modules" / os.uname().release / "updates/nvidia-rs"
             installed_dir.mkdir(parents=True)
             for name in installed:
-                (installed_dir / name).write_bytes(installed[name] if isinstance(installed, dict) else b"")
+                content = installed[name] if isinstance(installed, dict) else b""
+                if isinstance(content, Path):
+                    (installed_dir / name).symlink_to(content)
+                else:
+                    (installed_dir / name).write_bytes(content)
             module_binds += ["--ro-bind", str(work / "modules"), "/usr/lib/modules"]
         if running or sysfs:
             for path, text in (sysfs or {}).items():

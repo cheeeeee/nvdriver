@@ -5579,6 +5579,26 @@ fn gv11b_dma_bits_and_volta_properties() {
     assert!(props.replayable_faults_supported);
 }
 
+#[test]
+fn mmu_v1_kepler_and_maxwell_dma_bits_capped_at_40() {
+    for arch in [0x0e0, 0x0f0, 0x100, 0x110, 0x120] {
+        assert_eq!(GpuProperties::dma_bits_for_arch(arch), 40);
+    }
+    assert_eq!(GpuProperties::dma_bits_for_arch(0x130), 47);
+    for boot0 in [
+        0x0e43_40a2u32, // GK104 (Quadro K4200)
+        0x0f00_00a1u32, // GK110
+        0x1080_00a1u32, // GK208
+        0x1170_00a2u32, // GM107
+        0x1240_00a1u32, // GM204
+    ] {
+        let arch = (boot0 >> 20) & 0x1f0;
+        assert_eq!(GpuProperties::dma_bits_for_arch(arch), 40);
+    }
+    let pascal_arch = (0x1340_00a1u32 >> 20) & 0x1f0;
+    assert_eq!(GpuProperties::dma_bits_for_arch(pascal_arch), 47);
+}
+
 /// GB202 (`NV2080_CTRL_MC_ARCH_INFO` architecture `0x1b0`, implementation 2)
 /// reports `mmu_v3::NUM_VA_BITS` and the Blackwell channel limit
 /// `1 << NUM_VA_BITS`. Ampere stays on the Volta window.

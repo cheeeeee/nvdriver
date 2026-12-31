@@ -18,7 +18,7 @@ pub const MAX_NAFLL_NDIV: u16 = 300;
 
 /// Decode a raw NAFLL request/status word (`+0x58`) into 1x clock kHz.
 pub fn decode_nafll_khz(boot0: u32, raw_reg: u32) -> Option<u32> {
-    if (raw_reg >> 20) == 0xbad || raw_reg == u32::MAX {
+    if super::bar0_poll::is_pri_fault_word(raw_reg) {
         return None;
     }
     let ndiv = (raw_reg >> 4) & 0x1ff;

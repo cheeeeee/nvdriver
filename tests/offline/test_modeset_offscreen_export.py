@@ -28,6 +28,9 @@ MODESET_FUNCS = (
     "static int kms_export_dmabuf_sgt_fd(",
 )
 DRM_FUNCS = (
+    "static inline bool nv_rs_drm_modeset_ready(",
+    "static inline int nv_rs_drm_enter_modeset_err(",
+    "static inline int nv_rs_drm_enter_modeset(",
     "static void nv_rs_drm_nvkms_sgt_release(",
     "static int nv_rs_export_nvkms_sysmem_pages(",
     "static int nv_rs_ioctl_gem_export_nvkms_memory(",
@@ -55,6 +58,8 @@ typedef u64 dma_addr_t;
 #define PAGE_SIZE 4096ULL
 #define PAGE_ALIGN(x) (((x) + PAGE_SIZE - 1ULL) & ~(PAGE_SIZE - 1ULL))
 #define NV_RS_KMS_ALLOC_FORCE_SYSMEM (1U << 31)
+#define NV_RS_KMS_ALLOC_STATIC_BAR1 (1U << 30)
+#define kms_fail(rc, ...) (rc)
 #define NV_RS_KMS_MAX_HEADS 4
 #define NV_KMS_H_DEVICE 0x80001U
 #define NV_KMS_H_SUBDEVICE 0x80002U
@@ -275,6 +280,7 @@ static bool nv_rs_rmapi_sgt_needs_sync(struct pci_dev *p, const struct sg_table 
 static bool try_module_get(struct module *m) { m->refs++; return true; }
 static void module_put(struct module *m) { m->refs--; }
 
+static bool modeset = true;
 static struct nv_rs_gem_object gem;
 static struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *d) { return d->nv; }
 static struct nv_rs_gem_object *to_nv_gem(struct drm_gem_object *o) { return (void *)o; }

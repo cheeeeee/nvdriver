@@ -451,10 +451,12 @@ core_goes_with_modules() { # core_goes_with_modules BRIDGE CORE: the exit status
     fi
 }
 # Whether a failed publication before this run left the installed core apart from the installed bridge, and the kept core
-# (nv_rs_publish_pair) is the one that goes with it. A kept core that cannot be checked counts as that one.
+# (nv_rs_publish_pair) is the one that goes with it. A kept core that cannot be checked counts as that one, and so does a
+# symbolic link that leads nowhere (-e is false for it): the name is taken, so the publication could not keep the
+# installed core there and would fail after the helper went in.
 kept_core_is_needed() {
     local bridge="${MOD_DIR}/nvidia_rs_modeset_bridge.ko" goes=0
-    [ -e "${KEPT_RS_KO}" ] || return 1
+    [ -e "${KEPT_RS_KO}" ] || [ -L "${KEPT_RS_KO}" ] || return 1
     ! core_goes_with_modules "${bridge}" "${MOD_DIR}/nvidia_rs.ko" || return 1
     core_goes_with_modules "${bridge}" "${KEPT_RS_KO}" || goes=$?
     [ "${goes}" -ne 1 ]

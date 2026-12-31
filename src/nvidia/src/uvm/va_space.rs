@@ -258,10 +258,12 @@ impl GpuProperties {
         }
     }
 
-    /// Returns the streaming DMA address limit in bits (`40` for `GV11B`, `47` otherwise).
+    /// Returns the streaming DMA address limit in bits (`40` for 40-bit MMU V1
+    /// Kepler (`0x0e0`/`0x0f0`/`0x100`), Maxwell (`0x110`/`0x120`), and `GV11B`
+    /// (`0x150`); `47` otherwise).
     pub const fn dma_bits_for_arch(arch: u32) -> u8 {
         match arch {
-            0x110 | 0x120 | 0x150 => 40,
+            0x0e0 | 0x0f0 | 0x100 | 0x110 | 0x120 | 0x150 => 40,
             _ => 47,
         }
     }
