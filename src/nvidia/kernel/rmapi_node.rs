@@ -4182,10 +4182,8 @@ pub(crate) unsafe fn on_gsp_object_alloc_confirmed(
             };
             node.classes.set_entry_parent(client, object, parent);
             node.gpu_nice.remove_object(client, object);
-            node.server
-                .clear_share_suspended_with(client, object, |c, h| {
-                    node.classes.find(c, h).map(|e| e.parent)
-                });
+            // Commit updated/diverged parent state before clearing suspension and retrying
+            // pending resets so descendants resolve through the newly confirmed parent.
             let _ = node.server.reset_confirmed_share_policy_with_class_checked(
                 client,
                 parent,
@@ -4194,6 +4192,10 @@ pub(crate) unsafe fn on_gsp_object_alloc_confirmed(
                 class_mismatch,
                 |c, h| node.classes.find(c, h).map(|e| e.parent),
             );
+            node.server
+                .clear_share_suspended_with(client, object, |c, h| {
+                    node.classes.find(c, h).map(|e| e.parent)
+                });
         }
     }
 }

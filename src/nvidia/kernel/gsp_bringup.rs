@@ -5824,7 +5824,9 @@ mod tests {
         let (fixture, client, _dev) = legacy_device_with_physicality();
         let object = 0x90f1_0042u32;
         let class = 0x90f1u32;
-        let (before_id, suspended) = unsafe {
+        // SAFETY: Test holds `lock_test_engine_pool()`, owns `fixture.node` exclusively, and ends
+        // the `server` borrow before calling `on_gsp_object_free_pending`.
+        unsafe {
             let server = &mut (*fixture.node).server;
             let owner = server.client_owner(client).unwrap();
             let caller = Caller {
@@ -5837,7 +5839,14 @@ mod tests {
             server
                 .import_resource(&caller, client, client, &mut { object }, class, class, false)
                 .unwrap();
+        }
+        // SAFETY: Test holds `lock_test_engine_pool()` with no active `Node` or `Server` borrow.
+        unsafe {
             rm::on_gsp_object_free_pending(client, object);
+        }
+        // SAFETY: Callback returned and the fixture owns `fixture.node` exclusively.
+        let (before_id, suspended) = unsafe {
+            let server = &(*fixture.node).server;
             (
                 server.resource_instance_id(client, object),
                 server.is_share_suspended(client, object),
@@ -5880,6 +5889,7 @@ mod tests {
                 forward_with_reply((func::GSP_RM_ALLOC, 0, reply), escape::RM_ALLOC, &mut top, &mut []);
             assert_eq!(result, Some(expected_st), "{label}");
             assert_eq!(idx::u32(&top, 40), expected_st.0, "{label}");
+            // SAFETY: `forward_with_reply` has returned and the fixture owns `fixture.node` exclusively.
             let (id_after, susp_after, in_classes) = unsafe {
                 let node = &*fixture.node;
                 (
@@ -5920,6 +5930,7 @@ mod tests {
             forward_with_reply((func::GSP_RM_ALLOC, 0, &ok_hdr), escape::RM_ALLOC, &mut top, &mut []);
         assert_eq!(result, Some(NvStatus::OK));
         assert_eq!(idx::u32(&top, 40), 0);
+        // SAFETY: `forward_with_reply` has returned and the fixture owns `fixture.node` exclusively.
         let (id_after, susp_after) = unsafe {
             let server = &(*fixture.node).server;
             (
@@ -5948,6 +5959,8 @@ mod tests {
         let (fixture, client, _dev) = legacy_device_with_physicality();
         let object = 0x90f1_0043u32;
         let class = 0x90f1u32;
+        // SAFETY: Test holds `lock_test_engine_pool()`, owns `fixture.node` exclusively, and ends
+        // the `server` borrow before calling `on_gsp_*` helpers.
         unsafe {
             let server = &mut (*fixture.node).server;
             let owner = server.client_owner(client).unwrap();
@@ -5961,13 +5974,17 @@ mod tests {
             server
                 .import_resource(&caller, client, client, &mut { object }, class, class, false)
                 .unwrap();
+        }
+        // SAFETY: Test holds `lock_test_engine_pool()` with no active `Node` or `Server` borrow.
+        unsafe {
             assert_eq!(
                 rm::on_gsp_legacy_object_alloc(FORWARD_GPU, client, client, object, class, 0),
                 Ok(true)
             );
             rm::on_gsp_object_free_pending(client, object);
-            assert!(server.is_share_suspended(client, object));
         }
+        // SAFETY: Callbacks returned and the fixture owns `fixture.node` exclusively.
+        assert!(unsafe { (*fixture.node).server.is_share_suspended(client, object) });
 
         let mut refused = [0u8; FREE_PAYLOAD_BYTES];
         FreePayload {
@@ -5992,6 +6009,7 @@ mod tests {
                 forward_with_reply((func::FREE, 0, reply), escape::RM_FREE, &mut top, &mut []);
             assert_eq!(result, Some(expected_st), "{label}");
             assert_eq!(idx::u32(&top, 12), expected_st.0, "{label}");
+            // SAFETY: `forward_with_reply` has returned and the fixture owns `fixture.node` exclusively.
             let (alive_server, alive_classes, suspended) = unsafe {
                 let node = &*fixture.node;
                 (
@@ -6022,6 +6040,7 @@ mod tests {
             forward_with_reply((func::FREE, 0, &ok_reply), escape::RM_FREE, &mut top, &mut []);
         assert_eq!(result, Some(NvStatus::OK));
         assert_eq!(idx::u32(&top, 12), 0);
+        // SAFETY: `forward_with_reply` has returned and the fixture owns `fixture.node` exclusively.
         let (alive_server, alive_classes) = unsafe {
             let node = &*fixture.node;
             (
@@ -6031,6 +6050,105 @@ mod tests {
         };
         assert!(!alive_server);
         assert!(!alive_classes);
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn on_gsp_object_alloc_confirmed_commits_reparent_before_retry() {
+        use crate::rmapi_node as rm;
+        use nv_rs_core::rmapi::{client, server::Caller};
+
+        let _lock = rm::lock_test_engine_pool();
+        let _task = crate::gsp_route::CurrentTaskGuard::enter(4243, 0);
+        let (fixture, client, _dev) = legacy_device_with_physicality();
+        let (p_susp, p_ok, h, c) = (0x90f1_0101u32, 0x90f1_0102u32, 0x90f1_0103u32, 0x90f1_0104u32);
+        let class = 0x90f1u32;
+        let stranger = Caller {
+            owner: 9999,
+            pid: 9999,
+            admin: false,
+            gpu_access: 0,
+            pinned: false,
+        };
+        // SAFETY: Test holds `lock_test_engine_pool()` and owns `fixture.node` exclusively;
+        // the `node` borrow ends before calling `rm::on_gsp_*` helpers below.
+        let owner = unsafe {
+            let node = &mut *fixture.node;
+            let owner = node.server.client_owner(client).unwrap();
+            let caller = Caller {
+                owner,
+                pid: 0,
+                admin: false,
+                gpu_access: 0,
+                pinned: false,
+            };
+            for (parent, handle) in [(client, p_susp), (client, p_ok), (p_susp, h), (h, c)] {
+                node.server
+                    .import_resource(&caller, client, parent, &mut { handle }, class, class, false)
+                    .unwrap();
+            }
+            owner
+        };
+        // SAFETY: Test holds `lock_test_engine_pool()` with no active `Node` or `Server` borrow.
+        unsafe {
+            for (parent, handle) in [(client, p_susp), (client, p_ok), (p_susp, h), (h, c)] {
+                assert_eq!(
+                    rm::on_gsp_legacy_object_alloc(FORWARD_GPU, client, parent, handle, class, 0),
+                    Ok(true)
+                );
+            }
+            rm::on_gsp_object_free_pending(client, p_susp);
+            rm::on_gsp_object_free_pending(client, h);
+        }
+        // SAFETY: Callbacks returned and the fixture owns `fixture.node` exclusively.
+        unsafe {
+            let node = &mut *fixture.node;
+            let caller = Caller {
+                owner,
+                pid: 0,
+                admin: false,
+                gpu_access: 0,
+                pinned: false,
+            };
+            assert_eq!(
+                node.server.share_resource_with(
+                    &caller,
+                    client,
+                    c,
+                    0,
+                    client::SHARE_TYPE_ALL,
+                    0,
+                    client::ACCESS_DUP_OBJECT,
+                    |cl, obj| node.classes.find(cl, obj).map(|e| e.parent),
+                ),
+                nv_rs_core::rmapi::status::OK
+            );
+        }
+        // SAFETY: Test holds `lock_test_engine_pool()` with no active `Node` or `Server` borrow.
+        unsafe {
+            rm::on_gsp_object_alloc_confirmed(client, p_ok, h, Some(class));
+        }
+        // SAFETY: Callback returned and the fixture owns `fixture.node` exclusively.
+        unsafe {
+            let node = &*fixture.node;
+            assert!(!node.server.is_share_suspended(client, h));
+            assert!(!node.server.may_dup_from_device_with_parent(
+                &stranger,
+                0,
+                client,
+                h,
+                false,
+                |cl, obj| node.classes.find(cl, obj).map(|e| e.parent),
+            ));
+            assert!(!node.server.may_dup_from_device_with_parent(
+                &stranger,
+                0,
+                client,
+                c,
+                false,
+                |cl, obj| node.classes.find(cl, obj).map(|e| e.parent),
+            ));
+        }
     }
 
     /// `NVOS46_PARAMETERS` and the RPC's `NVOS46_PARAMETERS_v03_00` differ after `flags`: 0x28 is `kindOverride` in
