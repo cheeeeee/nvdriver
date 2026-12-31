@@ -842,7 +842,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
                 cur = next;
                 if self.server.resource_meta(src_client, cur).is_some() {
-                    if !self.firmware_only_mirror_chain_matches(src_client, cur) {
+                    if self
+                        .validate_active_firmware_only_mirror_chain(src_client, cur)
+                        .is_err()
+                    {
                         return false;
                     }
                     policy_handle = cur;
@@ -7068,7 +7071,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// but an ambiguous free leaves it usable even for state changes.
     fn ensure_server_host_target(&mut self, caller: &Caller, client: u32, object: u32) -> NvStatus {
         if self.server.resource_meta(client, object).is_some() {
-            if let Err(st) = self.validate_firmware_only_mirror_chain(client, object) {
+            if let Err(st) = self.validate_active_firmware_only_mirror_chain(client, object) {
                 return st;
             }
             if matches!(
@@ -15897,10 +15900,14 @@ mod version_negotiation_tests {
         );
         assert_eq!(node.share_object(&src_caller, &ph_share), status::OK);
 
-        // Retired device mirrors cannot host new mirrors, placeholders, or duplicates.
+        // Retired device mirrors cannot host new mirrors, host controls, placeholders, or duplicates.
         assert_eq!(
             node.ensure_server_device_mode(&src_caller, src_client, dev, false),
             Err(status::OBJECT_NOT_FOUND)
+        );
+        assert_eq!(
+            node.ensure_server_host_target(&src_caller, src_client, dev),
+            status::OBJECT_NOT_FOUND
         );
         assert_eq!(
             node.mirror_gsp_placeholder(&src_caller, src_client, dev, 0x6c02_0690, 0xa06c),
@@ -15941,6 +15948,21 @@ mod version_negotiation_tests {
             status::INVALID_OBJECT_PARENT
         );
         assert!(node.server.resource_meta(src_client, cls_child).is_none());
+        // DUP preflight on an unmirrored class-only child under a retired device mirror must fail.
+        assert!(!node.may_dup_source_device(
+            &src_caller,
+            Some(src_client),
+            src_client,
+            cls_child,
+            false
+        ));
+        assert!(!node.may_dup_source_device(
+            &dst_caller,
+            Some(dst_client),
+            src_client,
+            cls_child,
+            false
+        ));
 
         // Replacing an active GSP placeholder's GpuClasses entry at the same handle must
         // invalidate its old grant via validate_firmware_only_mirror_chain_mode.
