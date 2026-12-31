@@ -18128,6 +18128,17 @@ impl LiveEnginePool {
             .map(|idx| idx as u8)
     }
 
+    fn update_nvlink_peer_route(eng: &mut LiveEngine, peer_id: u8, link_mask: Option<u8>) {
+        use nv_rs_core::gpu::nvlink_gv100 as nvl;
+
+        let config @ [c0, c1, c2] = nvl::hshub_peer_config(eng, peer_id, link_mask);
+        // SAFETY: The active engine holds the live PCI token for the duration of this request.
+        let rc = unsafe { nv_rs_runtime_request_hshub_update(eng.pci, c0, c1, c2, 0) };
+        if rc != 0 {
+            nvl::program_hshub_peer(eng, peer_id, config);
+        }
+    }
+
     /// Allocates peer IDs and programs the bidirectional GV100 hardware PCIe P2P Mailbox
     /// (`_nv039348rm` -> `_nv039581rm` in both directions) between `gpu_a` and `gpu_b`.
     #[inline(never)]
@@ -18189,25 +18200,7 @@ impl LiveEnginePool {
             let apply_hshub =
                 |eng: &mut LiveEngine, peer_id: u8, link_mask: u8| -> (u32, u32, u32) {
                     use nv_rs_core::gpu::nvlink_gv100 as nvl;
-                    let mask = u32::from(link_mask & nvl::GV100_LINK_MASK);
-                    let mut c0 = eng.rd32(u64::from(nvl::HSHUB_CONFIG0));
-                    let mut c1 = eng.rd32(u64::from(nvl::HSHUB_CONFIG1));
-                    let mut c2 = eng.rd32(u64::from(nvl::HSHUB_CONFIG2));
-                    let c6 = eng.rd32(0x001f_bc18);
-                    c0 &= !(1u32 << (16 + u32::from(peer_id)));
-                    if peer_id < 4 {
-                        let shift = u32::from(peer_id) * 8;
-                        c1 = (c1 & !(0xffu32 << shift)) | (mask << shift);
-                    } else {
-                        let shift = u32::from(peer_id - 4) * 8;
-                        c2 = (c2 & !(0xffu32 << shift)) | (mask << shift);
-                    }
-                    let rc = unsafe { nv_rs_runtime_request_hshub_update(eng.pci, c0, c1, c2, c6) };
-                    if rc != 0 {
-                        // Fallback direct write when PMU is not booted/enforcing priv level.
-                        let _ = nvl::program_hshub_peer(eng, peer_id, link_mask);
-                    }
-                    let _ = nvl::set_use_nvlink_peer(eng, peer_id, true);
+                    Self::update_nvlink_peer_route(eng, peer_id, Some(link_mask));
                     (
                         eng.rd32(u64::from(nvl::HSHUB_CONFIG0)),
                         eng.rd32(u64::from(nvl::HSHUB_CONFIG1)),
@@ -18291,35 +18284,15 @@ impl LiveEnginePool {
                 self.engines[idx_b].p2p_peers[peer_b].refcount = new_rc;
             }
             if new_rc == 0 {
-                let clear_hshub = |eng: &mut LiveEngine, peer_id: u8| {
-                    use nv_rs_core::gpu::nvlink_gv100 as nvl;
-                    if peer_id >= 8 {
-                        return;
-                    }
-                    let mut c0 = eng.rd32(u64::from(nvl::HSHUB_CONFIG0));
-                    let mut c1 = eng.rd32(u64::from(nvl::HSHUB_CONFIG1));
-                    let mut c2 = eng.rd32(u64::from(nvl::HSHUB_CONFIG2));
-                    let c6 = eng.rd32(u64::from(nvl::HSHUB_CONFIG6));
-                    c0 |= 1u32 << (16 + u32::from(peer_id));
-                    if peer_id < 4 {
-                        c1 &= !(0xffu32 << (u32::from(peer_id) * 8));
-                    } else {
-                        c2 &= !(0xffu32 << (u32::from(peer_id - 4) * 8));
-                    }
-                    let rc = unsafe { nv_rs_runtime_request_hshub_update(eng.pci, c0, c1, c2, c6) };
-                    if rc != 0 {
-                        nvl::clear_hshub_peer(eng, peer_id);
-                    }
-                };
                 if self.engines[idx_a].p2p_peers[peer_a].is_nvlink {
-                    clear_hshub(&mut self.engines[idx_a], peer_a as u8);
+                    Self::update_nvlink_peer_route(&mut self.engines[idx_a], peer_a as u8, None);
                 } else {
                     self.engines[idx_a].destroy_p2p_mailbox_slot(peer_a as u8);
                 }
                 self.engines[idx_a].p2p_peers[peer_a] = P2pPeerSlot::empty();
                 if peer_b < 8 && self.engines[idx_b].p2p_peers[peer_b].remote_gpu_id == gpu_a {
                     if self.engines[idx_b].p2p_peers[peer_b].is_nvlink {
-                        clear_hshub(&mut self.engines[idx_b], peer_b as u8);
+                        Self::update_nvlink_peer_route(&mut self.engines[idx_b], peer_b as u8, None);
                     } else {
                         self.engines[idx_b].destroy_p2p_mailbox_slot(peer_b as u8);
                     }

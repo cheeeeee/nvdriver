@@ -225,6 +225,7 @@ pub mod msgq_gmc;
 pub mod msix;
 pub mod multi_gpu;
 pub mod nafll_clock;
+pub mod nvdec_gp104;
 pub mod nvdec_hs_inputs;
 pub mod nvdec_hs_run;
 pub mod nvkv;

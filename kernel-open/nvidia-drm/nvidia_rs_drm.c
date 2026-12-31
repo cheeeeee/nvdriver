@@ -3498,6 +3498,31 @@ static void nv_rs_semsurf_wait_cb_fn(struct dma_fence *fence,
  * All 24 DRM_IOCTL_NVIDIA_* Handlers (Exact 580.178.04 ABI), plus 0x1d and 0x1e of 620.73.04
  * ========================================================================= */
 
+/* Stock 580.178.04 only allocates nv_dev->pDevice and sets DRIVER_MODESET when
+ * modeset=1 (nvidia-drm-drv.c:684, 1947). Every modeset-gated ioctl uses this
+ * single predicate inside drm_dev_enter(). */
+static inline bool nv_rs_drm_modeset_ready(const struct nv_rs_drm_device *nv_dev)
+{
+	return modeset && nv_dev && nv_dev->kms_dev != NULL;
+}
+
+static inline int nv_rs_drm_enter_modeset_err(struct drm_device *dev, int *idx,
+					      int disabled_err)
+{
+	if (!drm_dev_enter(dev, idx))
+		return -ENODEV;
+	if (!nv_rs_drm_modeset_ready(to_nv_drm_dev(dev))) {
+		drm_dev_exit(*idx);
+		return disabled_err;
+	}
+	return 0;
+}
+
+static inline int nv_rs_drm_enter_modeset(struct drm_device *dev, int *idx)
+{
+	return nv_rs_drm_enter_modeset_err(dev, idx, -EOPNOTSUPP);
+}
+
 static int nv_rs_ioctl_get_dev_info(struct drm_device *dev, void *data,
 				    struct drm_file *file_priv)
 {
@@ -3517,7 +3542,7 @@ static int nv_rs_ioctl_get_dev_info(struct drm_device *dev, void *data,
 	p->gpu_id = nv_dev->gpu_id;
 	p->mig_device = 0;
 	p->primary_index = (u32)dev->primary->index;
-	if (modeset && nv_dev->kms_dev) {
+	if (nv_rs_drm_modeset_ready(nv_dev)) {
 		p->supports_alloc = 1;
 		p->generic_page_kind = nv_dev->caps.generic_page_kind;
 		p->page_kind_generation = nv_dev->caps.page_kind_generation;
@@ -3570,31 +3595,20 @@ static int nv_rs_ioctl_get_drm_file_unique_id(struct drm_device *dev, void *data
 static int nv_rs_ioctl_dmabuf_supported(struct drm_device *dev, void *data,
 					struct drm_file *file_priv)
 {
-	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 	int idx, ret;
 
 	(void)data;
 	(void)file_priv;
-	if (!drm_dev_enter(dev, &idx))
-		return -ENODEV;
-	ret = (modeset && nv_dev->kms_dev) ? 0 : -EINVAL;
-	drm_dev_exit(idx);
+	ret = nv_rs_drm_enter_modeset_err(dev, &idx, -EINVAL);
+	if (!ret)
+		drm_dev_exit(idx);
 	return ret;
 }
 
 static int nv_rs_ioctl_fence_supported(struct drm_device *dev, void *data,
 				       struct drm_file *file_priv)
 {
-	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
-	int idx, ret;
-
-	(void)data;
-	(void)file_priv;
-	if (!drm_dev_enter(dev, &idx))
-		return -ENODEV;
-	ret = (modeset && nv_dev->kms_dev) ? 0 : -EINVAL;
-	drm_dev_exit(idx);
-	return ret;
+	return nv_rs_ioctl_dmabuf_supported(dev, data, file_priv);
 }
 
 extern int nv_rs_drm_validate_gem_alloc_nvkms(u8 modeset_enabled, u16 pad0, u32 pad1,
@@ -3617,13 +3631,10 @@ static int nv_rs_ioctl_gem_alloc_nvkms_memory(struct drm_device *dev, void *data
 	u64 aligned_size = 0;
 	int idx, ret;
 
-	if (!drm_dev_enter(dev, &idx))
-		return -ENODEV;
-	if (!modeset || !nv_dev->kms_dev) {
-		ret = -EOPNOTSUPP;
-		goto out_exit;
-	}
-	ret = nv_rs_drm_validate_gem_alloc_nvkms(modeset ? 1 : 0, p->__pad0, p->__pad1,
+	ret = nv_rs_drm_enter_modeset(dev, &idx);
+	if (ret)
+		return ret;
+	ret = nv_rs_drm_validate_gem_alloc_nvkms(1, p->__pad0, p->__pad1,
 						 p->memory_size, PAGE_SIZE, &aligned_size);
 	if (ret)
 		goto out_exit;
@@ -3656,9 +3667,10 @@ static int nv_rs_ioctl_gem_import_nvkms_memory(struct drm_device *dev, void *dat
 	bool by_fd = false;
 	int idx, ret;
 
-	if (!drm_dev_enter(dev, &idx))
-		return -ENODEV;
-	if (!modeset || !nv_dev->kms_dev || p->mem_size == 0) {
+	ret = nv_rs_drm_enter_modeset(dev, &idx);
+	if (ret)
+		return ret;
+	if (p->mem_size == 0) {
 		ret = -EINVAL;
 		goto out_exit;
 	}
@@ -3937,8 +3949,9 @@ static int nv_rs_ioctl_gem_export_nvkms_memory(struct drm_device *dev, void *dat
 	u64 export_id = 0;
 	int idx, ret = 0;
 
-	if (!drm_dev_enter(dev, &idx))
-		return -ENODEV;
+	ret = nv_rs_drm_enter_modeset(dev, &idx);
+	if (ret)
+		return ret;
 	obj = drm_gem_object_lookup(file_priv, p->handle);
 	if (!obj) {
 		drm_dev_exit(idx);
@@ -4003,8 +4016,9 @@ static int nv_rs_ioctl_gem_export_dmabuf_memory(struct drm_device *dev,
 	u32 obj_type;
 	int idx, ret = 0;
 
-	if (!drm_dev_enter(dev, &idx))
-		return -ENODEV;
+	ret = nv_rs_drm_enter_modeset_err(dev, &idx, -EINVAL);
+	if (ret)
+		return ret;
 	if (p->__pad != 0) {
 		drm_dev_exit(idx);
 		return -EINVAL;
@@ -4030,7 +4044,7 @@ static int nv_rs_ioctl_gem_export_dmabuf_memory(struct drm_device *dev,
 		break;
 	}
 
-	ret = nv_rs_drm_validate_gem_export_dmabuf(modeset ? 1 : 0, p->__pad, obj_type,
+	ret = nv_rs_drm_validate_gem_export_dmabuf(1, p->__pad, obj_type,
 						   p->nvkms_params_ptr, p->nvkms_params_size);
 	if (ret)
 		goto out;
@@ -4092,11 +4106,16 @@ static int nv_rs_ioctl_gem_identify_object(struct drm_device *dev, void *data,
 	struct drm_nvidia_gem_identify_object_params *p = data;
 	struct drm_gem_object *obj;
 	struct nv_rs_gem_object *nv_gem;
+	int idx, ret;
 
-	(void)dev;
+	ret = nv_rs_drm_enter_modeset(dev, &idx);
+	if (ret)
+		return ret;
 	obj = drm_gem_object_lookup(file_priv, p->handle);
-	if (!obj)
-		return -ENOENT;
+	if (!obj) {
+		ret = -ENOENT;
+		goto out_exit;
+	}
 	nv_gem = to_nv_gem(obj);
 	switch (nv_gem->kind) {
 	case NV_RS_GEM_NVKMS:
@@ -4113,7 +4132,9 @@ static int nv_rs_ioctl_gem_identify_object(struct drm_device *dev, void *data,
 		break;
 	}
 	drm_gem_object_put(obj);
-	return 0;
+out_exit:
+	drm_dev_exit(idx);
+	return ret;
 }
 
 static int nv_rs_dma_resv_attach_fence(struct dma_resv *resv,
@@ -4154,12 +4175,9 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 	u64 byte_end;
 	int idx, ret;
 
-	if (!drm_dev_enter(dev, &idx))
-		return -ENODEV;
-	if (!modeset || !nv_dev->kms_dev) {
-		ret = -EOPNOTSUPP;
-		goto out_exit;
-	}
+	ret = nv_rs_drm_enter_modeset(dev, &idx);
+	if (ret)
+		return ret;
 	if (p->size == 0 || !p->import_mem_nvkms_params_ptr ||
 	    check_mul_overflow((u64)p->index, 16ULL, &byte_end) ||
 	    check_add_overflow(byte_end, 16ULL, &byte_end) ||
@@ -4297,8 +4315,9 @@ static int nv_rs_ioctl_gem_prime_fence_attach(struct drm_device *dev, void *data
 	struct dma_fence *fence;
 	int idx, ret;
 
-	if (!drm_dev_enter(dev, &idx))
-		return -ENODEV;
+	ret = nv_rs_drm_enter_modeset(dev, &idx);
+	if (ret)
+		return ret;
 	buf_obj = drm_gem_object_lookup(file_priv, p->handle);
 	if (!buf_obj) {
 		drm_dev_exit(idx);
@@ -4334,12 +4353,9 @@ static int nv_rs_ioctl_semsurf_fence_ctx_create(struct drm_device *dev,
 	struct nv_rs_gem_object *nv_gem;
 	int idx, ret;
 
-	if (!drm_dev_enter(dev, &idx))
-		return -ENODEV;
-	if (!modeset || !nv_dev->kms_dev) {
-		ret = -EOPNOTSUPP;
-		goto out_exit;
-	}
+	ret = nv_rs_drm_enter_modeset(dev, &idx);
+	if (ret)
+		return ret;
 	if (p->nvkms_params_ptr && p->nvkms_params_size == 16U && nv_kms.semsurf_import) {
 		struct {
 			u32 rm_client;
@@ -4424,10 +4440,11 @@ static int nv_rs_ioctl_semsurf_fence_create(struct drm_device *dev, void *data,
 	struct drm_nvidia_semsurf_fence_create_params *p = data;
 	struct drm_gem_object *ctx_obj;
 	struct dma_fence *fence;
-	int idx, fd, ret = 0;
+	int idx, fd, ret;
 
-	if (!drm_dev_enter(dev, &idx))
-		return -ENODEV;
+	ret = nv_rs_drm_enter_modeset(dev, &idx);
+	if (ret)
+		return ret;
 	ctx_obj = drm_gem_object_lookup(file_priv, p->fence_context_handle);
 	if (!ctx_obj) {
 		drm_dev_exit(idx);
@@ -4466,16 +4483,19 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 	unsigned long flags;
 	u64 ctx_gen;
 	bool closing_early;
-	int idx, ret = 0;
+	int idx, ret;
 
-	/* As stock (620.85.02 nvidia-drm-fence.c:1656-1662): logged, and success without waiting. */
+	ret = nv_rs_drm_enter_modeset(dev, &idx);
+	if (ret)
+		return ret;
+	/* As stock (580.178.04 nvidia-drm-fence.c:1652-1657, 620.85.02:1656-1662):
+	 * checked after the modeset/pDevice gate; logged, and success without waiting. */
 	if (p->pre_wait_value >= p->post_wait_value) {
 		pr_err_ratelimited("nvidia_rs_drm: non-monotonic wait values %llu, %llu\n",
 				   p->pre_wait_value, p->post_wait_value);
+		drm_dev_exit(idx);
 		return 0;
 	}
-	if (!drm_dev_enter(dev, &idx))
-		return -ENODEV;
 	ctx_obj = drm_gem_object_lookup(file_priv, p->fence_context_handle);
 	if (!ctx_obj) {
 		drm_dev_exit(idx);
@@ -4596,8 +4616,9 @@ static int nv_rs_ioctl_semsurf_fence_attach(struct drm_device *dev, void *data,
 	struct dma_fence *fence;
 	int idx, ret;
 
-	if (!drm_dev_enter(dev, &idx))
-		return -ENODEV;
+	ret = nv_rs_drm_enter_modeset(dev, &idx);
+	if (ret)
+		return ret;
 	buf_obj = drm_gem_object_lookup(file_priv, p->handle);
 	if (!buf_obj) {
 		drm_dev_exit(idx);
@@ -4630,24 +4651,32 @@ out:
 static int nv_rs_ioctl_semsurf_export_to_syncobj_point(struct drm_device *dev, void *data,
 						       struct drm_file *file_priv)
 {
-	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 	struct drm_nvidia_semsurf_export_to_syncobj_point_params *p = data;
 	struct drm_gem_object *ctx_obj;
-	struct drm_syncobj *syncobj;
+	struct drm_syncobj *syncobj = NULL;
 	struct dma_fence_chain *chain;
 	struct dma_fence *fence;
+	u32 ctx_type;
 	int idx, ret;
 
-	if (!drm_dev_enter(dev, &idx))
-		return -ENODEV;
+	ret = nv_rs_drm_enter_modeset(dev, &idx);
+	if (ret)
+		return ret;
 
 	ctx_obj = drm_gem_object_lookup(file_priv, p->fence_context_handle);
+	/* enum nv_rs_gem_kind has the values of the Rust GemObjectType.
+	 * Stock 620.73.04 nvidia-drm-fence.c:1846-1881 validates the context
+	 * and its kind before taking a syncobj reference. */
+	ctx_type = ctx_obj ? (u32)to_nv_gem(ctx_obj)->kind : (u32)NV_GEM_OBJECT_UNKNOWN;
+	if (!ctx_obj || to_nv_gem(ctx_obj)->kind != NV_RS_GEM_FENCE_CTX) {
+		ret = nv_rs_drm_validate_semsurf_export_to_syncobj_point(1, ctx_type, 0);
+		if (!ret)
+			ret = -EINVAL;
+		goto out_put;
+	}
+
 	syncobj = drm_syncobj_find(file_priv, p->syncobj_handle);
-	/* enum nv_rs_gem_kind has the values of the Rust GemObjectType. */
-	ret = nv_rs_drm_validate_semsurf_export_to_syncobj_point(
-		modeset && nv_dev->kms_dev,
-		ctx_obj ? (u32)to_nv_gem(ctx_obj)->kind : (u32)NV_GEM_OBJECT_UNKNOWN,
-		syncobj != NULL);
+	ret = nv_rs_drm_validate_semsurf_export_to_syncobj_point(1, ctx_type, syncobj != NULL);
 	if (ret)
 		goto out_put;
 
@@ -4680,17 +4709,17 @@ out_put:
 static int nv_rs_ioctl_syncobj_get_syncfd(struct drm_device *dev, void *data,
 					  struct drm_file *file_priv)
 {
-	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 	struct drm_nvidia_syncobj_get_syncfd_params *p = data;
 	struct drm_syncobj *syncobj;
 	struct dma_fence *fence = NULL;
 	int idx, fd, ret;
 
-	if (!drm_dev_enter(dev, &idx))
-		return -ENODEV;
+	ret = nv_rs_drm_enter_modeset(dev, &idx);
+	if (ret)
+		return ret;
 
 	syncobj = drm_syncobj_find(file_priv, p->syncobj_handle);
-	ret = nv_rs_drm_validate_syncobj_get_syncfd(modeset && nv_dev->kms_dev, syncobj != NULL);
+	ret = nv_rs_drm_validate_syncobj_get_syncfd(1, syncobj != NULL);
 	if (ret)
 		goto out_put;
 
@@ -4724,14 +4753,11 @@ static int nv_rs_ioctl_get_crtc_crc32(struct drm_device *dev, void *data,
 	struct drm_nvidia_get_crtc_crc32_params *p = data;
 	struct drm_crtc *crtc;
 	u32 comp = 0, rg = 0, out = 0;
-	int idx, ret = 0;
+	int idx, ret;
 
-	if (!drm_dev_enter(dev, &idx))
-		return -ENODEV;
-	if (!modeset || !nv_dev->kms_dev) {
-		ret = -EOPNOTSUPP;
-		goto out_exit;
-	}
+	ret = nv_rs_drm_enter_modeset(dev, &idx);
+	if (ret)
+		return ret;
 	crtc = drm_crtc_find(dev, file_priv, p->crtc_id);
 	if (!crtc) {
 		ret = -ENOENT;
@@ -4754,14 +4780,11 @@ static int nv_rs_ioctl_get_crtc_crc32_v2(struct drm_device *dev, void *data,
 	struct drm_nvidia_get_crtc_crc32_v2_params *p = data;
 	struct drm_crtc *crtc;
 	u32 comp = 0, rg = 0, out = 0;
-	int idx, ret = 0, crc_rc;
+	int idx, ret, crc_rc;
 
-	if (!drm_dev_enter(dev, &idx))
-		return -ENODEV;
-	if (!modeset || !nv_dev->kms_dev) {
-		ret = -EOPNOTSUPP;
-		goto out_exit;
-	}
+	ret = nv_rs_drm_enter_modeset(dev, &idx);
+	if (ret)
+		return ret;
 	crtc = drm_crtc_find(dev, file_priv, p->crtc_id);
 	if (!crtc) {
 		ret = -ENOENT;
@@ -4884,14 +4907,11 @@ static int nv_rs_ioctl_get_dpy_for_conn(struct drm_device *dev, void *data,
 {
 	struct drm_nvidia_get_dpy_id_for_connector_id_params *p = data;
 	struct drm_connector *conn;
-	int idx, ret = 0;
+	int idx, ret;
 
-	if (!drm_dev_enter(dev, &idx))
-		return -ENODEV;
-	if (!modeset) {
-		ret = -EOPNOTSUPP;
-		goto out_exit;
-	}
+	ret = nv_rs_drm_enter_modeset(dev, &idx);
+	if (ret)
+		return ret;
 	conn = drm_connector_lookup(dev, file_priv, p->connectorId);
 	if (!conn) {
 		ret = -EINVAL;
@@ -4913,15 +4933,13 @@ static int nv_rs_ioctl_get_conn_for_dpy(struct drm_device *dev, void *data,
 	struct drm_nvidia_get_connector_id_for_dpy_id_params *p = data;
 	struct drm_connector_list_iter iter;
 	struct drm_connector *conn;
-	int idx, ret = -EINVAL;
+	int idx, ret;
 
 	(void)file_priv;
-	if (!drm_dev_enter(dev, &idx))
-		return -ENODEV;
-	if (!modeset) {
-		ret = -EOPNOTSUPP;
-		goto out_exit;
-	}
+	ret = nv_rs_drm_enter_modeset(dev, &idx);
+	if (ret)
+		return ret;
+	ret = -EINVAL;
 	drm_connector_list_iter_begin(dev, &iter);
 	drm_for_each_connector_iter(conn, &iter) {
 		if (nv_rs_conn_matches_dpy(to_nv_conn(conn), p->dpyId)) {
@@ -4931,7 +4949,6 @@ static int nv_rs_ioctl_get_conn_for_dpy(struct drm_device *dev, void *data,
 		}
 	}
 	drm_connector_list_iter_end(&iter);
-out_exit:
 	drm_dev_exit(idx);
 	return ret;
 }
@@ -4954,12 +4971,9 @@ static int nv_rs_ioctl_grant_permissions(struct drm_device *dev, void *data,
 	u64 issuer_id = nv_rs_drm_issuer_id(file_priv);
 	int idx, ret;
 
-	if (!drm_dev_enter(dev, &idx))
-		return -ENODEV;
-	if (!modeset || !nv_dev->kms_dev) {
-		ret = -EOPNOTSUPP;
-		goto out_exit;
-	}
+	ret = nv_rs_drm_enter_modeset(dev, &idx);
+	if (ret)
+		return ret;
 	if (!issuer_id) {
 		ret = -EINVAL;
 		goto out_exit;
@@ -4979,12 +4993,9 @@ static int nv_rs_ioctl_revoke_permissions(struct drm_device *dev, void *data,
 	u64 issuer_id = nv_rs_drm_issuer_id(file_priv);
 	int idx, ret;
 
-	if (!drm_dev_enter(dev, &idx))
-		return -ENODEV;
-	if (!modeset || !nv_dev->kms_dev) {
-		ret = -EOPNOTSUPP;
-		goto out_exit;
-	}
+	ret = nv_rs_drm_enter_modeset(dev, &idx);
+	if (ret)
+		return ret;
 	if (!issuer_id) {
 		ret = -EINVAL;
 		goto out_exit;
