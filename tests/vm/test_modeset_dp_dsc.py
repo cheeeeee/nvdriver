@@ -1953,6 +1953,13 @@ static void nv_rs_conn_snapshot_route(struct nv_rs_drm_connector *nv_conn,
     if (used_pending)
         *used_pending = false;
 }
+static void nv_rs_conn_refresh_eld(struct nv_rs_drm_connector *nv_conn,
+                                   u32 dpy_id,
+                                   struct nv_rs_conn_eld_state *out_eld) {
+    (void)nv_conn;
+    (void)dpy_id;
+    (void)out_eld;
+}
 static void nv_rs_conn_get_route_info(struct nv_rs_drm_connector *nv_conn,
                                       bool prefer_pending,
                                       struct nv_rs_kms_connector_info *out) {

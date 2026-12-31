@@ -4785,6 +4785,28 @@ out_exit:
 	return ret;
 }
 
+static bool nv_rs_conn_snapshot_eld_locked(
+	const struct nv_rs_drm_connector *nv_conn,
+	bool prefer_pending,
+	u32 dpy_id,
+	struct nv_rs_conn_eld_state *out_eld)
+{
+	const struct nv_rs_conn_eld_state *first =
+		prefer_pending ? &nv_conn->pending_eld : &nv_conn->route_eld;
+	const struct nv_rs_conn_eld_state *second =
+		prefer_pending ? &nv_conn->route_eld : &nv_conn->pending_eld;
+
+	if (first->valid && first->dpy_id == dpy_id) {
+		*out_eld = *first;
+		return true;
+	}
+	if (second->valid && second->dpy_id == dpy_id) {
+		*out_eld = *second;
+		return true;
+	}
+	return false;
+}
+
 static void nv_rs_conn_snapshot_route(struct nv_rs_drm_connector *nv_conn,
 				      bool prefer_pending,
 				      struct nv_rs_kms_connector_info *out,
@@ -4797,22 +4819,28 @@ static void nv_rs_conn_snapshot_route(struct nv_rs_drm_connector *nv_conn,
 	spin_lock_irqsave(&nv_conn->route_lock, flags);
 	take_pending = prefer_pending && nv_conn->has_pending_route;
 	*out = take_pending ? nv_conn->pending_info : nv_conn->info;
-	if (out_eld) {
-		const struct nv_rs_conn_eld_state *first =
-			take_pending ? &nv_conn->pending_eld : &nv_conn->route_eld;
-		const struct nv_rs_conn_eld_state *second =
-			take_pending ? &nv_conn->route_eld : &nv_conn->pending_eld;
-
-		if (first->valid && first->dpy_id == out->dpy_id)
-			*out_eld = *first;
-		else if (second->valid && second->dpy_id == out->dpy_id)
-			*out_eld = *second;
-		else
-			memset(out_eld, 0, sizeof(*out_eld));
-	}
+	if (out_eld &&
+	    !nv_rs_conn_snapshot_eld_locked(nv_conn, take_pending,
+					    out->dpy_id, out_eld))
+		memset(out_eld, 0, sizeof(*out_eld));
 	spin_unlock_irqrestore(&nv_conn->route_lock, flags);
 	if (used_pending)
 		*used_pending = take_pending;
+}
+
+static void nv_rs_conn_refresh_eld(struct nv_rs_drm_connector *nv_conn,
+				   u32 dpy_id,
+				   struct nv_rs_conn_eld_state *out_eld)
+{
+	unsigned long flags;
+	bool prefer_pending;
+
+	spin_lock_irqsave(&nv_conn->route_lock, flags);
+	prefer_pending = nv_conn->has_pending_route &&
+		nv_conn->pending_info.dpy_id == dpy_id;
+	(void)nv_rs_conn_snapshot_eld_locked(nv_conn, prefer_pending,
+					     dpy_id, out_eld);
+	spin_unlock_irqrestore(&nv_conn->route_lock, flags);
 }
 
 static void nv_rs_conn_get_route_info(struct nv_rs_drm_connector *nv_conn,
@@ -6107,27 +6135,33 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 		bool will_promote = drm_atomic_crtc_needs_modeset(crtc_state);
 		u32 ci;
 
-		/* Plane-only commits with an inherited snapshot keep it (including
-		 * while a nonblocking modeset is in flight). Without one (no prior
-		 * active check on this CRTC), snapshot the programmed route without
+		/* Plane-only commits with an inherited snapshot keep the validated
+		 * route (including while a nonblocking modeset is in flight), while
+		 * refreshing ELD/audio capability if a newer probe matches the same
+		 * display ID. Without a snapshot, capture the programmed route without
 		 * promoting a staged DP++ sibling. */
-		for (ci = 0; (will_promote || !nv_cs->has_route_snapshot) &&
-			     ci < nv_dev->num_connectors; ci++) {
-			struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[ci];
-			struct drm_connector_state *cs =
-				drm_atomic_get_new_connector_state(state, &nv_conn->base);
+		if (will_promote || !nv_cs->has_route_snapshot) {
+			for (ci = 0; ci < nv_dev->num_connectors; ci++) {
+				struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[ci];
+				struct drm_connector_state *cs =
+					drm_atomic_get_new_connector_state(state, &nv_conn->base);
 
-			if (!cs)
-				cs = nv_conn->base.state;
-			if (cs && cs->crtc == crtc) {
-				nv_rs_conn_snapshot_route(nv_conn, will_promote,
-							  &nv_cs->route_info,
-							  &nv_cs->route_eld, NULL);
-				nv_cs->has_route_snapshot = true;
-				nv_cs->promote_pending_route = will_promote;
-				nv_cs->route_conn_idx = ci;
-				break;
+				if (!cs)
+					cs = nv_conn->base.state;
+				if (cs && cs->crtc == crtc) {
+					nv_rs_conn_snapshot_route(nv_conn, will_promote,
+								  &nv_cs->route_info,
+								  &nv_cs->route_eld, NULL);
+					nv_cs->has_route_snapshot = true;
+					nv_cs->promote_pending_route = will_promote;
+					nv_cs->route_conn_idx = ci;
+					break;
+				}
 			}
+		} else if (nv_cs->route_conn_idx < nv_dev->num_connectors) {
+			nv_rs_conn_refresh_eld(&nv_dev->connectors[nv_cs->route_conn_idx],
+					       nv_cs->route_info.dpy_id,
+					       &nv_cs->route_eld);
 		}
 		if (kms && nv_kms.validate_mode) {
 			u32 fb_format = 0U, old_fb_format = 0U;

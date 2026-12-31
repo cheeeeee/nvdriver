@@ -3998,14 +3998,68 @@ TEST_HARNESS_C = textwrap.dedent(
         M.last_get_edid_dpy_id = 0u;
         assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x200u);
         crtc->funcs->atomic_destroy_state(crtc, ms2_cs);
-        /* Restore 0x100 for the final unplug assertion below. */
+        /* Restore 0x100 with SNKA for same-ID reprobe and final unplug assertions. */
         M.conn_connected[0] = 0u;
         M.conn_connected[1] = 1u;
         assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        memcpy(M.mock_edid_eld, eld_a, sizeof(eld_a));
+        M.mock_edid_has_audio = true;
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x100u);
         cs->mode_changed = true;
         assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 14 && M.last_commit_dpy_id == 0x100u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKA", 4) == 0);
+        crtc->state = cs;
+
+        /* Same-ID reprobe updates ELD on inherited plane-only flips without modeset:
+         * - SNKA -> SNKB reprobe on 0x100 commits SNKB on the next plane-only flip
+         * - no-audio reprobe on 0x100 clears audio_eld_len to 0 on the next flip
+         * - probing pending sibling 0x200 with audio does not leak into 0x100 flips */
+        memcpy(M.mock_edid_eld, eld_b, sizeof(eld_b));
+        M.last_get_edid_dpy_id = 0u;
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x100u);
+        struct drm_crtc_state *eld_cs = crtc->funcs->atomic_duplicate_state(crtc);
+        assert(eld_cs != NULL);
+        eld_cs->mode_changed = false;
+        struct drm_atomic_state eld_st = st;
+        eld_st.allow_modeset = false;
+        eld_st.num_conns = 0;
+        eld_st.new_crtc_states[0] = eld_cs;
+        assert(dev->mode_config.funcs->atomic_check(dev, &eld_st) == 0 && !eld_cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &eld_st) == 0);
+        crtc->helper_private->atomic_flush(crtc, &eld_st);
+        assert(M.commit_head_calls == 15 && M.last_commit_dpy_id == 0x100u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKB", 4) == 0);
+        assert(M.last_commit_audio_eld[8] == 0x00u && M.last_commit_audio_eld[9] == 0x01u);
+
+        M.mock_edid_has_audio = false;
+        M.last_get_edid_dpy_id = 0u;
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x100u);
+        eld_cs->mode_changed = false;
+        assert(dev->mode_config.funcs->atomic_check(dev, &eld_st) == 0 && !eld_cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &eld_st) == 0);
+        crtc->helper_private->atomic_flush(crtc, &eld_st);
+        assert(M.commit_head_calls == 16 && M.last_commit_dpy_id == 0x100u);
+        assert(M.last_commit_audio_eld_len == 0u);
+
+        M.conn_connected[1] = 0u;
+        M.conn_connected[0] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        M.mock_edid_has_audio = true;
+        memcpy(M.mock_edid_eld, eld_a, sizeof(eld_a));
+        M.last_get_edid_dpy_id = 0u;
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x200u);
+        eld_cs->mode_changed = false;
+        assert(dev->mode_config.funcs->atomic_check(dev, &eld_st) == 0 && !eld_cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &eld_st) == 0);
+        crtc->helper_private->atomic_flush(crtc, &eld_st);
+        assert(M.commit_head_calls == 17 && M.last_commit_dpy_id == 0x100u);
+        assert(M.last_commit_audio_eld_len == 0u);
+        crtc->funcs->atomic_destroy_state(crtc, eld_cs);
+        M.conn_connected[0] = 0u;
+        M.conn_connected[1] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
 
         crtc->primary = saved_primary;
         fb_new->funcs->destroy(fb_new);
