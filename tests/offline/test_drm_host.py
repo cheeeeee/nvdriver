@@ -4057,6 +4057,44 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(M.commit_head_calls == 17 && M.last_commit_dpy_id == 0x100u);
         assert(M.last_commit_audio_eld_len == 0u);
         crtc->funcs->atomic_destroy_state(crtc, eld_cs);
+
+        /* Regression: if 0x200 is checked with SNKB, then re-probed no-audio into
+         * pending_eld, then forced detect reverts to 0x100 before flush (invalidating
+         * pending_eld.valid), promotion must NOT restore stale SNKB into route_eld;
+         * the next plane-only flip on 0x200 must keep audio_eld_len == 0. */
+        M.conn_connected[1] = 0u;
+        M.conn_connected[0] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        M.mock_edid_has_audio = true;
+        memcpy(M.mock_edid_eld, eld_b, sizeof(eld_b));
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x200u);
+        st.allow_modeset = true;
+        st.legacy_cursor_update = false;
+        st.num_conns = 1;
+        cs->mode_changed = false;
+        assert(dev->mode_config.funcs->atomic_check(dev, &st) == 0 && cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
+        crtc->state = cs;
+        M.mock_edid_has_audio = false;
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x200u);
+        M.conn_connected[0] = 0u;
+        M.conn_connected[1] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.commit_head_calls == 18 && M.last_commit_dpy_id == 0x200u);
+        struct drm_crtc_state *rev_cs = crtc->funcs->atomic_duplicate_state(crtc);
+        assert(rev_cs != NULL);
+        rev_cs->mode_changed = false;
+        struct drm_atomic_state rev_st = st;
+        rev_st.allow_modeset = false;
+        rev_st.num_conns = 0;
+        rev_st.new_crtc_states[0] = rev_cs;
+        assert(dev->mode_config.funcs->atomic_check(dev, &rev_st) == 0 && !rev_cs->mode_changed);
+        assert(crtc->helper_private->atomic_check(crtc, &rev_st) == 0);
+        crtc->helper_private->atomic_flush(crtc, &rev_st);
+        assert(M.commit_head_calls == 19 && M.last_commit_dpy_id == 0x200u);
+        assert(M.last_commit_audio_eld_len == 0u);
+        crtc->funcs->atomic_destroy_state(crtc, rev_cs);
         M.conn_connected[0] = 0u;
         M.conn_connected[1] = 1u;
         assert(c0->funcs->detect(c0, true) == connector_status_connected);
