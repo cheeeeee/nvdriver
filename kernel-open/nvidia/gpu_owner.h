@@ -34,6 +34,7 @@ bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *owner, unsigne
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *);
 /* Caller holds registry/removal serialization until acquiring its Rust lease. */
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *);
+u64 nv_rs_gpu_owner_session_id(struct nv_rs_gpu_owner *);
 struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *);
 unsigned int nv_rs_gpu_owner_pending(void);
 unsigned int nv_rs_gpu_owner_retries(void);
@@ -103,6 +104,7 @@ void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediat
                                           bool force_rollback);
 void nv_rs_laptop_tgp_exit(void);
 u32 nv_rs_v100_hbm_ndiv(void);
+u32 nv_rs_v100_cilp(void);
 size_t nv_rs_v100_hbm_ndiv_map_copy(u8 *out, size_t cap);
 void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us);
 void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv,
@@ -148,6 +150,7 @@ void nv_rs_nvlink_link_log(u32 gpu_a, u32 link_a, u32 gpu_b, u32 link_b, u32 sta
 void nv_rs_nvlink_hshub_log(u32 gpu_id, u32 peer_id, u32 link_mask, u32 cfg0, u32 cfg1, u32 cfg2);
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
+int nv_rs_gpu_owner_runtime_stop_detail(struct nv_rs_gpu_owner *owner, bool *out_stopped);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 /* Snapshot of the dedicated worker lifecycle. The caller holds the owner alive. */
@@ -167,6 +170,8 @@ int nv_rs_gpu_owner_read_bar1_static_bytes(const struct nv_rs_gpu_owner *owner, 
  * worker clears it before it drops the lease, so read it after the reference count. */
 const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
+bool nv_rs_gpu_owner_aer_quarantine_diagnostic(struct nv_rs_gpu_owner *owner,
+                                                unsigned long deadline);
 bool nv_rs_gpu_owner_aer_recovering(const struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_modeset_resume_pending(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_take_modeset_resume_pending(struct nv_rs_gpu_owner *owner);
@@ -174,7 +179,7 @@ void nv_rs_gpu_owner_set_aer_drain_ok(struct nv_rs_gpu_owner *owner, bool ok);
 bool nv_rs_gpu_owner_aer_drain_ok(struct nv_rs_gpu_owner *owner);
 int nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
-void nv_rs_runtime_set_short_wait(struct nv_rs_pci *pci, bool fast);
+void nv_rs_runtime_set_short_wait(struct nv_rs_pci *pci, bool fast, bool idle_poll);
 int nv_rs_runtime_publish_ready(struct nv_rs_pci *pci);
 void nv_rs_runtime_wait_stop(struct nv_rs_pci *pci);
 void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc);

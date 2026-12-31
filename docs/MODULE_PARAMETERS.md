@@ -33,6 +33,7 @@ Key module parameters:
 - `v100_pmu_power=0` *(opt-in, read-only `0444`)*: On a GV100, uploads the PMU's power tables from the card's VBIOS even if the driver finds an INA3221 power sensor on the board. Without that sensor it does so by itself, because it then reads the board power through the PMU.
 - `v100_power_balance=0` *(opt-in, read-only `0444`)*: Groundwork for balancing the power inputs of a GV100. After the PMU's power tables (see `v100_pmu_power`), the driver also sends the voltage groups, unless this start already tried to load them to raise the voltage, and then clock groups 1 to 5. Without those power tables this parameter does nothing, so a board on which the driver finds an INA3221 power sensor also needs `v100_pmu_power=1`. Nothing is balanced yet (SD-189, SD-219).
 - `idle_pcie_gen=0` *(opt-in, runtime-writable `0644`)*: On a GV100, lowers the PCIe link to Gen1 while `idle_pstate` holds the GPU idle, and restores the earlier speed on wake. Ignored for a card whose speed is set by `force_pcie_gen` or its map.
+- `v100_cilp=0` *(default, read-only `0444`, requires module reload)*: On GV100, enables the opt-in `0x20801210` compute preemption mode request to be stored per channel group and written to its GR MAIN image. A live group is stopped through the `0xa06c` preemption path before the image write. `0` keeps the existing range-check-only reply and performs no context-image register or memory access.
 - `nvlink=1` *(default, read-only `0444`)*: Brings up NVLink 2.0 when a GV100 with NVLink starts. `0` skips it.
 - `v100_fan_control=1` *(default, read-only `0444`, requires module reload)*: On a GV100 with a fan, the PMU drives the fan by the card's own VBIOS curve while the driver runs. If the PMU refuses or does not answer, the first open fails (SD-185), and the kernel log names the step (`GV100 fan ... so the open fails`). `0` sends no fan command: the fan then keeps the speed it had at the first open, whatever the temperature, until the runtime ends and the card's own firmware gets it back. Use it only to find a fault. Cards without a fan ignore it.
 - `unlock_nvenc_sessions=1` *(default)*: Removes the artificial 8-session concurrent NVENC limit on Pre-GSP and GSP-RM GPUs (`0x20808163`).
@@ -54,8 +55,8 @@ Key module parameters:
 - `sleep_save_vram=0` *(default)*: Experimental, GB20x with the 580 GSP-RM and AD10x with the 615 one. With `1`, a suspend saves the video memory and the GSP-RM state of a GPU that a CUDA program uses to system memory, so the program survives the sleep. With `2` it does so whatever uses the GPU, for a desktop session that should survive the sleep. It needs free system memory for the video memory that the programs use, for 256 MiB that they may still allocate, and for the driver's own part of the video memory. A sleep before which they allocate more is refused with `EBUSY`; the next one has room for it. One GPU is saved in a sleep: the first with a CUDA program that gets this memory, and only without one another GPU. The bare name and the letters of a bool still work: `Y` and `on` are `1`, `N` and `off` are `0`. Another number, also `02`, is refused: the module does not load with it, and a write at run time changes nothing. In suspend-to-idle `s2idle_keep_gpu` comes first when both apply. Hibernation keeps no GPU powered, so there this parameter alone decides: the image grows by as much and holds the programs' video memory, with `2` also that of a desktop session without a CUDA program. Use encrypted swap if others can read the disk, or set this to `0` before a hibernation to keep the video memory out of the image. Writable at run time.
 - `s2idle_keep_gpu=0` *(default)*: With `1`, a GPU that a CUDA program uses stays powered during suspend-to-idle on AC power, so the program survives the sleep. Only for GPUs that run GSP-RM (Turing to Blackwell). The GPU draws its idle power meanwhile, also from the battery if the system is unplugged during the sleep; the clock boosts of the programs are taken back until the resume. Without a CUDA program, on battery, in S3 and in hibernation it is powered down as usual. With `2`, an initialised GPU stays powered whatever uses it and whatever the power source, for a desktop session that should survive the sleep, and S3, which would end that session, is refused with `EBUSY`, also with `sleep_save_vram`; hibernation still ends it, unless `sleep_save_vram` saves it. The system then has to use suspend-to-idle (`SuspendState=freeze` in systemd's `sleep.conf`). Writable at run time.
 - `enable_resizable_bar=1` *(default)*: Expands BAR1 to the largest supported ReBAR aperture automatically.
-- `force_p2p=0x11` *(default)*: Enables PCIe P2P Read+Write (`0x211` adds PCIe P2P Atomics).
-- `force_pcie_gen=0` *(opt-in, runtime-writable `0644`; plus `force_pcie_gen_map`)*: Overrides target PCIe link generation, clamped to upstream bridge `LNKCAP`.
+- `force_p2p=0x11` *(default)*: Enables PCIe P2P Read+Write on eligible paths (`0x211` adds PCIe P2P Atomics, and `0` disables PCIe P2P). The Intel root-port guard applies at every setting.
+- `force_pcie_gen=0` *(default, runtime-writable `0644`; plus `force_pcie_gen_map`)*: PCIe link-speed policy (`0` = automatic stock `580.178.04` Maxwell/Pascal XP BIF link training up to `min(hw_cap, upstream_max)`, untouched on other families; `1` or per-BDF `=0`/`=1` = explicit opt-out/untouched; `2`/`3`/`4` = explicit target generation override clamped to upstream bridge `LNKCAP`).
 - `vram_limit_mb=0` *(opt-in)*: Caps exposed VRAM size in MiB (useful for testing or isolating bad memory regions).
 - `v100_internal_vram_mb=0` *(default, read-only `0444`, requires module reload)*: GV100/V100 top-of-VRAM region kept for the driver's own page tables, instance blocks, runlists, and GR contexts, in MiB (`0` = automatic stock-aligned FB-scaled reserve `212 MiB + ceil(FB / 512)` rounded up to an even MiB: `276 MiB` on 32 GiB and `244 MiB` on 16 GiB; explicit non-zero values are clamped to `192..1024` and rounded up to an even MiB, e.g. `512` restores the historical 512 MiB layout while `192` trims the reserve to the floor, returning +84 MiB on 32 GiB vs automatic `276 MiB`; ignored when `vram_limit_mb` clamps below 1 GiB). Bring-up notes `0x4957_0001` / `0x4957_0002` log the allocator window size excluding the 48 MiB top guard (`effective_reserve - 48 MiB`, e.g. `228 MiB` at default `276 MiB` on 32 GiB, `196 MiB` at default `244 MiB` on 16 GiB, `464 MiB` at explicit `512`) and bump-cursor usage in KiB at activate/deactivate.
 - `idle_pstate=1` *(default, runtime-writable `0644`; plus `idle_pstate_delay_s=5`, `idle_pstate_gpc_khz=0`)*: Built-in headless idle P-state governor (steps GPC & LOGIC rail to P8 `300 MHz / 650 mV` after `idle_pstate_delay_s` and wakes immediately on activity).
@@ -74,6 +75,7 @@ Key module parameters:
 - `ga10x_gsp=1` *(default)*: Boots Turing through Blackwell (`TU10x`/`TU11x`, `GA100`/`GA10x`, `AD10x`, `GH100`, `GB10x`/`GB20x`) on GSP-RM `580.178.04` through `ga10x_gsp.rs` regardless of `gsp_abi`; with `driver_version=580.196.07`, TU102/TU116 and GA102-class GPUs boot GSP-RM `580.196.07` instead. Set `0` to use `gsp_bringup`.
 - `ga10x_nvlink=off` *(default, read-only `0444`)*: With `probe`, a GPU on the GA10x path asks GSP-RM, once it is up, what it knows about NVLink, with the read-only queries NVIDIA's driver sends GSP-RM (`0x20800a87` device info, `0x20800a8e` IOCTRL info, `0x20800a90` links trained, `0x20800a93` link state and clocks), and logs each answer as kernel log lines starting `ga10x: nvlink probe:`: the discovered links and NVLink version, each link's IOCTRL, PLL partner and DL/PL version, which links are trained, and each link's state (3 = active, 2 = safe), sublink states, whether it is connected to a peer or to system memory, and its line rate. Nothing is trained, set or kept. The probe is the last request of the boot: it is skipped if GSP-RM has already left a request unanswered during the boot, and stops at its first transport error, so an unanswered probe request leaves no later boot request to reach the unanswered-request limit. The layouts follow the GSP-RM release booted (580, or the 620 profiles); a release without a verified layout (615.71.09) sends nothing. With `status` (GA102 to GA107 only), the GPU asks GSP-RM only the two discovery queries (`0x20800a87`, then `0x20800a8e` for each IOCTRL) once it is up and keeps what they report, as NVIDIA's driver does when it loads; userspace's `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS` (`0x20803001`) is then answered by nvidia_rs without GSP-RM, and `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` (`0x20803002`) after one `0x20800a93` for the enabled links, so `nvidia-smi nvlink` sees the links the way it does under NVIDIA's driver (on a GA102 without a bridge: four links, all inactive) instead of "Device does not have or support Nvlink". A failed discovery leaves NVLink absent and both controls go to GSP-RM as with `off`. Nothing is trained, enabled or synced. Use it as `options nvidia_rs ga10x_nvlink=status`. Any value other than `off`, `probe` or `status` is logged and sends nothing. Stock divergence SD-300 (`probe`), SD-301 (`status`).
 - `ga10x_events=1` *(default)*: Delivers RM events from GR and copy-engine non-stall interrupts on GA10x and GV100 so blocking-sync waits wake right away instead of hitting `libcuda`'s 100 ms fallback timer.
+- `gsp_bar2_window=0` *(opt-in, read-only `0444`, Turing on GSP-RM only)*: Sets up a 16 MiB BAR2 window onto the driver's own video memory at boot, checks it and logs the result (`BAR2 window: ...`). `0`: off, BAR2 is not touched. `1`: set up and checked only. `2`: also times page table writes through BAR1, PRAMIN and BAR2 at boot and logs the times. `3`: the driver writes the GPU's page tables through the window until shutdown; once the window is full, new UVM tables come from system memory and other tables from the memory below the window, written through BAR1 or PRAMIN. If the setup fails, page tables are written as with `0`. One failure is not caught that way: a GSP-RM message that can be neither read nor skipped stops the driver's connection to GSP-RM, as at any other point of the boot, and the GPU does not come up; load without the parameter then.
 - `gp102_events=3` *(default, read-only `0444`)*: GP102 runtime MSI interrupt bitmask (`bit 0` = non-stall GR/CE RM events, `bit 1` = PGRAPH stall service; `0` = disabled). Independent of `live_pci_irq`: set `gp102_events=0` or `1` to disable GP102 MSI PGRAPH stall handling.
 - `system_memory_pool_retain_mb=0` *(default)*: Trims cached order-0 system-memory pages on client close so `MemAvailable` stays accurate.
 - `wb_highorder_pool_mb=-1` *(default, runtime-writable `0644`)*: Shrinker-backed high-order (orders 4–9) cached WB system-memory pool (`-1` auto = `256` MiB when only live GSP-RM GPUs (Turing+) are present and running an active R620+ release; `0` MiB whenever any pre-GSP GPU such as GV100 is present — including mixed hosts — or on R580/R615 GSP-RM paths such as default `ga10x_gsp=1, ga10x_gsp_rm=580`; `0` = disabled everywhere; `> 0` = explicit MiB cap everywhere). Retained high-order WB chunks are reclaimed under OS shrinker or RMAPI budget pressure, on cap reduction, or on module unload.
@@ -162,3 +164,48 @@ See [SD-3278](STOCK_DIVERGENCES.md#sd-3278-gv100-and-legacy-maxwellpascal-energy
 can use a lower per-tick target derived from input and memory power limits. Both the read-only
 hwmon cap and the replacement RM limit reply stay at the configured target during those reductions.
 See the [GV100 PCIe power qualification](../tests/offline/fixtures/power_provenance.md#live-pcie-gv100-power-qualification).
+
+### Read-only telemetry CLI (`tools/nvdriver_status.py`)
+
+Without arguments the tool prints version information. Choose one mode for JSON with
+`schema_version: 1`. Start with discovery, then use a full lowercase PCI address (BDF) from the result.
+
+```sh
+python3 tools/nvdriver_status.py --discover
+python3 tools/nvdriver_status.py --thermal 0000:04:00.0
+```
+
+These four **sysfs and hwmon modes** (`--discover`, `--hbm2`, `--thermal`, `--vram`) skip NVML and never open GPU device nodes.
+`--pcie-link` is not zero-wake: it reads PCI link attributes without a runtime power-state check, so on a
+suspended GPU or behind a D3cold upstream bridge the read may wake the device.
+
+| Mode | What it reads |
+| --- | --- |
+| `--discover` | Saved [driver status](DRIVER_PROFILES.md#driver-status-in-sysfs), [PCI binding status](DRIVER_PROFILES.md#pci-binding-status-in-sysfs), runtime power state and hwmon index for GPUs bound to nvdriver. |
+| `--pcie-link <BDF>` | Negotiated speed and width from Linux PCI sysfs, even without an nvdriver binding. |
+| `--hbm2 <BDF>` | Cached HBM2 junction temperature in millidegrees Celsius. |
+| `--thermal <BDF>` | Cached GPU hotspot temperature and slowdown alarm. |
+| `--vram <BDF>` | [Client VRAM](DRIVER_PROFILES.md#client-vram-in-sysfs) usage, usable and reserved capacity, and largest free extent in bytes. |
+
+If permissions block discovery, check `errors` alongside the devices listed (exit 1).
+
+`python3 tools/collect_field_report.py --telemetry <BDF>` opts into the HBM2 and VRAM reads
+(zero-wake) and the PCIe link read, which carries the same wake warning as `--pcie-link`.
+Repeat the option for additional devices.
+
+Only the **opt-in NVML mode** (`--pcie-counters <BDF>`) loads `libnvidia-ml.so.1` through
+`tools/nvdriver_pcie_counters.py` in a subprocess with a five-second timeout. It requires
+an active NVML runtime, opens GPU device nodes and can wake a suspended GPU. It reports
+PCIe transmit and receive throughput (KiB/s), replays and volatile corrected and
+uncorrected DRAM ECC counts.
+
+The HBM2, thermal, VRAM and counter modes require an nvdriver binding on a verified
+PCIe GV100 board, either Quadro GV100 (`10de:1dba`) or Tesla V100 PCIe 16 GiB (`10de:1db4`).
+They exclude Tesla V100 PCIe 32 GB (`10de:1db6`), Tesla V100 SXM2 (`10de:1db1` and `10de:1db5`)
+and GSP-RM profiles. These modes require
+`power/runtime_status` to be `active` and discard samples across binding or resume changes.
+Check each [v1 sample](../tests/offline/fixtures/nvdriver_status_v1.md) even on exit 0.
+A measured zero is valid. Gaps carry `value: null` and a `state` such as `unavailable` for `ENODATA`.
+
+`python3 tools/compare_hbm2.py --paired-capture saved-pair-probe.json` compares `temp3_input`
+with [saved RM channel 28 readings](../tests/offline/hbm2-comparison.md) offline.

@@ -274,6 +274,7 @@ MOCK_HEADERS: dict[str, str] = {
         }
         struct spinlock { int locked; };
         typedef struct spinlock spinlock_t;
+        #define DEFINE_SPINLOCK(n) spinlock_t n = { 0 }
         struct rw_semaphore { int readers; int writers; };
         struct wait_queue_head { int wake_calls; };
         typedef struct wait_queue_head wait_queue_head_t;
@@ -314,6 +315,7 @@ MOCK_HEADERS: dict[str, str] = {
             u64 dma_mask;
             u64 bus_dma_limit;
             bool swiotlb_force;
+            bool translating_iommu;
             bool is_pci;
             int numa_node;
             int refs;
@@ -1723,6 +1725,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         assert(M.gpu_dev_map[gpu_id]->refs > 0);
         M.default_dma_calls++;
     }
+    bool nv_rs_dev_has_translating_iommu(struct device *dev) { return dev && dev->translating_iommu; }
     size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap)
     {
         assert(M.rmapi_node_locked == 0);
@@ -1901,9 +1904,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *pages_mapped_out,
                                             u32 *replays_out, u32 *cancelled_gpu_id_out,
-                                            u64 *cancelled_inst_ptr_out, u64 *cancelled_va_out)
+                                            u64 *cancelled_inst_ptr_out, u64 *cancelled_va_out,
+                                            bool *keep_legacy_polling_out)
     {
-        (void)legacy;
+        *keep_legacy_polling_out = legacy;
         M.replayable_calls++;
         *pages_mapped_out = 1;
         *replays_out = 1;
@@ -2557,7 +2561,7 @@ TEST_HARNESS_C = textwrap.dedent(
         nv_rs_uvm_fault_poll_start();
         nv_rs_uvm_fault_poll_r620(true);
         assert(M.queue_delayed_calls == q_before);
-        assert(M.cancel_delayed_calls == c_before + 2);
+        assert(M.cancel_delayed_calls == c_before + 1);
 
         mock_assert_clean_locks();
         mock_assert_clean_refs();
@@ -2867,6 +2871,34 @@ TEST_HARNESS_C = textwrap.dedent(
         nv_rs_uvm_free_pt_page(p0);
         assert(dev.refs == 0);
         nv_rs_uvm_free_pt_page(p1);
+
+        /* Non-directly-mappable pages (swiotlb_force or above DMA limit) fail cleanly without mapping */
+        void *p_bounce = NULL;
+        u64 bounce_phys = 0;
+        assert(nv_rs_uvm_alloc_pt_page(&bounce_phys, &p_bounce) == 0);
+        maps_before = M.dma_map_calls;
+        dev.swiotlb_force = true;
+        assert(nv_rs_uvm_cpu_to_dma(1, p_bounce) == 0);
+        assert(M.dma_map_calls == maps_before && dev.refs == 0);
+        dev.swiotlb_force = false;
+        dev.bus_dma_limit = bounce_phys - 1;
+        assert(nv_rs_uvm_cpu_to_dma(1, p_bounce) == 0);
+        assert(M.dma_map_calls == maps_before && dev.refs == 0);
+        /* Behind a translating IOMMU the IOVA is allocated under the mask, so a page above the physical limit still maps;
+         * swiotlb_force still rejects it */
+        dev.translating_iommu = true;
+        dev.bus_dma_limit = bounce_phys - 1;
+        maps_before = M.dma_map_calls;
+        dev.swiotlb_force = true;
+        assert(nv_rs_uvm_cpu_to_dma(1, p_bounce) == 0);
+        assert(M.dma_map_calls == maps_before && dev.refs == 0);
+        dev.swiotlb_force = false;
+        assert(nv_rs_uvm_cpu_to_dma(1, p_bounce) != 0);
+        assert(M.dma_map_calls == maps_before + 1 && dev.refs == 1);
+        nv_rs_uvm_free_pt_page(p_bounce);
+        assert(dev.refs == 0);
+        dev.translating_iommu = false;
+        dev.bus_dma_limit = 0;
 
         /* Multi-batch retire (>16 entries) */
         void *bulk[20];

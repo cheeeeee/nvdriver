@@ -72,7 +72,6 @@ unsafe extern "C" {
     fn nv_rs_ga10x_nvlink() -> *const core::ffi::c_char;
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
-    fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
     fn nv_rs_pci_is_suspended(pci: *mut c_void) -> bool;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_pci_notify_boot_ended();
@@ -1250,6 +1249,8 @@ pub(crate) struct Ga10xGpu {
     gsp: *mut Ga10xGsp,
     pub mem: Ga10xMem,
     pub dyn_bar1: crate::bar1_dynamic_hw::DynamicBar1Hw,
+    /// Tables of the BAR2 window (`ga10x_bar2`); 0 without one.
+    pub bar2_tables: u64,
     pub sys: SysPool,
     pub objs: Objects,
     pub scrub: crate::ga10x_scrub::CeScrubber,
@@ -2876,10 +2877,28 @@ impl Ga10xGpu {
     /// The GSP-RM transport still runs (a reply it cannot skip stops it: `drop_message`) and no fatal event stopped
     /// RPCs to it (`Ga10xGsp::fatal`: PMU halted, forced driver shutdown; every later RPC gives `ENODEV`): the readiness
     /// of bring-up. Teardown reads `running` itself.
-    fn transport_running(&self) -> bool {
+    pub(crate) fn transport_running(&self) -> bool {
         // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the pointer to
         // null; two plain `bool` fields are read through it, no reference outlives the expression.
         !self.gsp.is_null() && unsafe { (*self.gsp).running && !(*self.gsp).fatal }
+    }
+
+    /// The transport runs and an RPC may be risked ([`Ga10xGsp::may_send_optional_rpc`]).
+    pub(crate) fn transport_answers(&mut self) -> bool {
+        // SAFETY: `transport_running` found `self.gsp` non-null, so it is this GPU's `Ga10xGsp`. It is reached only
+        // through this `Ga10xGpu`, which is borrowed mutably here, and the reference does not outlive the expression.
+        self.transport_running() && unsafe { (*self.gsp).may_send_optional_rpc() }
+    }
+
+    /// Marks a transport that ran before running again after [`Self::transport_answers`] or an optional RPC sent under
+    /// it: a status record that can be neither read nor skipped stops it, but the unload
+    /// request needs no reply (`Ga10xGsp::unload` waits for the mailbox).
+    pub(crate) fn keep_transport_for_unload(&mut self) {
+        if !self.gsp.is_null() {
+            // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the pointer to
+            // null; one plain `bool` field is written, no reference to it is live.
+            unsafe { (*self.gsp).running = true };
+        }
     }
 
     pub(crate) fn link_caps(&self) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
@@ -3139,7 +3158,7 @@ impl Ga10xGpu {
     /// - Turing / Ampere / Ada (`SysmembarFlush::LegacyUflush`): legacy `NV_UFLUSH_FB_FLUSH` `0x70000`.
     pub fn fb_flush(&mut self) -> Result<(), i32> {
         if self.mem.flush_mode == fw::SysmembarFlush::GspControl {
-            self.mem.drain_bar1_wc();
+            self.mem.drain_pt_writes();
             let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
             return match self.rm_control(c, s, fw::CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR, &mut []) {
                 Ok(0) => Ok(()),
@@ -3246,7 +3265,7 @@ impl Ga10xGpu {
     /// `GSP_RM_CONTROL` executed directly inside `self.scratch` (zero stack array, zero extra
     /// heap allocation). Calls `fill` with the zeroed `len`-byte parameter window, sends the
     /// RPC, and returns `(rm_status, Some(&[u8]))` when `rm_status == 0` and GSP-RM copied at
-    /// least `len` reply bytes back.
+    /// least `len` reply bytes back. A header-only resized setter reply yields an empty slice.
     #[inline(never)]
     pub fn rm_control_in_scratch(
         &mut self,
@@ -3265,11 +3284,10 @@ impl Ga10xGpu {
         let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, h + len)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
         let st = rm_control_status(res, &b[..n.min(b.len())]).unwrap_or(0x40);
-        if st == 0 && len > 0 && n >= h + len {
-            Ok((0, Some(&b[h..h + len])))
-        } else {
-            Ok((st, None))
-        }
+        let body = nv_rs_core::rmapi::r620_translate::scratch_control_body(
+            cmd, st, len, &b[..n.min(b.len())],
+        );
+        Ok((st, body))
     }
 
     /// `ALLOC_MEMORY` (`rpc_alloc_memory_v13_01`, `func::ALLOC_MEMORY = 0x04`): registers a
@@ -3291,6 +3309,18 @@ impl Ga10xGpu {
         hdr.encode(&[phys_addr], b).map_err(|_| EINVAL)?;
         let (res, _) = self.rpc_scratch(nv_rs_core::gpu::gsp_rpc::func::ALLOC_MEMORY, len)?;
         Ok(res)
+    }
+
+    /// `UPDATE_BAR_PDE` (`rpcUpdateBarPde_v15_00`): entry 0 of GSP-RM's BAR2 root becomes `entry`. A refusal is the
+    /// positive RM status.
+    #[inline(never)]
+    pub fn update_bar2_root(&mut self, entry: u64) -> Result<(), i32> {
+        use nv_rs_core::mmu::gsp_bar2::{update_bar_pde, UPDATE_BAR_PDE_BYTES};
+        fw::copy(self.scratch(UPDATE_BAR_PDE_BYTES)?, &update_bar_pde(entry));
+        match self.rpc_scratch(nv_rs_core::gpu::gsp_rpc::func::UPDATE_BAR_PDE, UPDATE_BAR_PDE_BYTES)? {
+            (0, _) => Ok(()),
+            (status, _) => Err(status as i32),
+        }
     }
 
     /// `FREE` (`rpc_free_v03_00`): the RM status.
@@ -5546,6 +5576,7 @@ impl Ga10xGpu {
             );
         } else {
             crate::ga10x_mem::bar1_identity(self)?;
+            crate::ga10x_bar2::open(self);
         }
         self.alloc_gr_global_buffers()?;
         self.device_info()?;
@@ -6922,6 +6953,7 @@ impl Ga10xGpu {
             self.mem.free(self.disp_instmem_pa, 0x1_0000);
             self.disp_instmem_pa = 0;
         }
+        crate::ga10x_bar2::close(self);
         let hw_live = self.mem.bar1_hw_live();
         self.dyn_bar1.teardown_and_free(&mut self.mem, hw_live);
         self.mem.fini();
@@ -7008,6 +7040,7 @@ impl Ga10xGpu {
             crate::rmapi_node::ga10x_disarm_scrub(gpu_id);
         }
         self.dyn_bar1.clear_and_free();
+        self.bar2_tables = 0;
         self.mem.fini();
         let gsp_ptr = self.gsp;
         if !gsp_ptr.is_null() {
@@ -7848,6 +7881,31 @@ pub(crate) fn hwmon_poll(
     0
 }
 
+/// Copies part of GPU `gpu_id`'s GSP log stream (`Ga10xGsp::log_read_layout`) into `dst[..len]`.
+/// After GSP-RM teardown the live GPU is unpublished; the host mirrors retained from that session are served
+/// until the GPU is removed or a new boot is attempted.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+pub(crate) fn gsp_log_read(gpu_id: u32, off: u64, dst: *mut u8, len: usize, layout: *mut u32) -> isize {
+    if dst.is_null() || layout.is_null() {
+        return EINVAL as isize;
+    }
+    // SAFETY: `dst` is non-null and the caller (`gsp_log_adapter.c`) allocated `len` writable bytes.
+    let dst = unsafe { core::slice::from_raw_parts_mut(dst, len) };
+    let mut current = 0;
+    let n = if let Some(g) = get(gpu_id).filter(|g| !g.gsp.is_null()) {
+        // SAFETY: `g.gsp` is this published GPU's live `Ga10xGsp`; the caller holds the RM API node lock.
+        unsafe { (*g.gsp).log_read_layout(off, dst, &mut current) }
+    } else {
+        let Some(n) = ga10x_gsp::retained_log_read(gpu_id, off, dst, &mut current) else {
+            return -19; // -ENODEV
+        };
+        n
+    };
+    // SAFETY: the adapter passes a separate writable per-file layout under its mutex.
+    let layout = unsafe { &mut *layout };
+    ga10x_gsp::check_log_layout(off, layout, current, n)
+}
+
 #[inline(never)]
 fn finish_power_control(
     res: Result<(u32, Option<u32>), i32>,
@@ -8232,9 +8290,10 @@ fn boot(
         Ok((mut h, rm)) => {
             if !slot.boot_publishable()
                 || crate::gsp_quarantine::native_dma_quarantined(gpu_id)
-                || unsafe {
-                    nv_rs_pci_is_removed(pci) || boot_dma_invalidated_for(pci, suspend_gen)
-                }
+                || crate::rmapi_engine::pci_is_removed(pci)
+                || crate::rmapi_engine::pci_aer_mmio_blocked(pci)
+                // SAFETY: the boot slot still owns this PCI lease.
+                || unsafe { boot_dma_invalidated_for(pci, suspend_gen) }
             {
                 slot.retire_lost_boot(h, gpu_id, cur_dsn);
                 return Err(EIO);
@@ -8808,6 +8867,11 @@ fn end_with_restore(
             result = Err(EIO);
         }
     }
+    if removing {
+        // No later boot can retain another capture: `nv_rs_remove` refuses new opens and joins the runtime worker
+        // (`nv_rs_gpu_owner_runtime_stop`), so a boot that lost its GPU has retired before this last `end`.
+        ga10x_gsp::drop_retained_logs(gpu_id);
+    }
     result
 }
 
@@ -8945,6 +9009,8 @@ pub(crate) fn end_all() {
             _ => {}
         }
     }
+    // Suspend leaves the GPU unpublished with its capture retained; unload must still free it.
+    ga10x_gsp::drop_all_retained_logs();
 }
 
 pub(crate) fn status_to_errno(st: u32) -> i32 {

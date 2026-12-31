@@ -1,26 +1,41 @@
-//! Foundation types, VMMU/region/channel-memory layout helpers, and session-state
-//! primitives for per-VF GA10x GSP-RM sessions (`1280-C1`).
+//! Foundation types, VMMU/region/channel-memory layout helpers, VF client/channel/runlist
+//! state-machine primitives, [`VfSession`] / runlist programming, and guest escape translation
+//! and root/PD validation helpers for per-VF GA10x GSP-RM sessions (`1280-C1`..`1280-C4a`).
 //!
 //! Nothing calls this module in production at this layer; follow-up `1280-C*` slices
-//! wire the session container, runlists, VMMU provisioning/retirement, guest RM escapes,
-//! and VFIO-PCI mediator entry points on top of these primitives.
+//! wire VMMU provisioning/retirement, guest RM escapes, and VFIO-PCI mediator entry
+//! points on top of these primitives.
 
 #![cfg_attr(not(test), allow(dead_code))]
 
+use crate::ga10x::is_ga10x_ambiguous_staged;
 use crate::ga10x_gsp::{EBUSY, ENOMEM, ETIMEDOUT};
 use core::sync::atomic::{AtomicU32, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
-    gpu::sriov_vgpu::{Gfid, VmmuGeometry},
-    le::idx::{put_u32 as wr32, put_u64 as wr64, u32 as rd32, u64 as rd64},
+    gpu::{
+        bar0_poll::is_pri_fault_word,
+        registers::RegisterIo,
+        sriov_vgpu::{Gfid, PerGfid, VmmuGeometry, VmmuOwnership, MAX_VF_VMMU_GFIDS},
+        vf_client_fields::{self, ClientFields},
+    },
+    le::{get as le_get, idx::{put_u32 as wr32, put_u64 as wr64, u32 as rd32, u64 as rd64}},
     rmapi::status,
+    vgpu_mediator::{CTRL_CMD_DMA_SET_PAGE_DIRECTORY, CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY},
 };
 
 pub(crate) const PF_CHIDS: u32 = 128;
+pub(crate) const VF_CLIENTS_PER_GFID: usize = 16;
+pub(crate) const VF_CHANNELS_PER_GFID: usize = 64;
 pub(crate) const VF_CHIDS: u32 = 256;
 pub(crate) const VF_CHANNEL_INSTANCE_BYTES: u64 = 0x1000;
 pub(crate) const VF_CHANNEL_USERD_BYTES: u64 = 0x200;
+pub(crate) const VF_DOORBELL_CHID_MASK: u32 = 0xfff;
+pub(crate) const GA100_RUNLIST_CFG: u32 = 0x280;
+pub(crate) const GA10X_RUNLIST_CFG: u32 = 0x300;
 pub(crate) const PLUGIN_HEAP_BYTES: u64 = 0x400_0000;
+pub(crate) const VF_TEMPORARY_VAS_HANDLE: u32 = 0x7f00_0001;
+pub(crate) const SET_PAGE_DIRECTORY_FLAGS_ALL_CHANNELS: u32 = 1 << 3;
 pub(crate) const VF_RESERVATION_NEW: u32 = 0;
 pub(crate) const VF_RESERVATION_SCRUBBING: u32 = 1;
 pub(crate) const VF_RESERVATION_OWNED: u32 = 2;
@@ -108,6 +123,61 @@ impl VfChannelBacking {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StaleMark {
+    pub(crate) function: u32,
+    pub(crate) seq: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum RmObjectLifetime { Live, AllocUnconfirmed, FreeUnconfirmed }
+
+impl RmObjectLifetime {
+    pub(crate) fn after_alloc(reply: Result<u32, (i32, bool)>) -> Option<Self> {
+        match reply {
+            Ok(0) => Some(Self::Live),
+            reply if is_ga10x_ambiguous_staged(reply) => Some(Self::AllocUnconfirmed),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn observe_free(&mut self, ambiguous: bool) -> bool {
+        let may_be_absent = *self != Self::Live;
+        if ambiguous { *self = Self::FreeUnconfirmed; }
+        may_be_absent
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct VfPageDirectoryHold {
+    pub(crate) client: u32,
+    pub(crate) device: u32,
+    pub(crate) vaspace: u32,
+    pub(crate) all_channels: bool,
+    pub(crate) ch_id: u32,
+    pub(crate) late_reply: Option<StaleMark>,
+    pub(crate) free_pending: bool,
+}
+
+impl VfPageDirectoryHold {
+    pub(crate) const fn covered_by(
+        &self, client: u32, device: u32, vaspace: u32, all_channels: bool, ch_id: u32,
+    ) -> bool {
+        client != 0 && device != 0 && vaspace != 0
+            && self.client == client && self.device == device && self.vaspace == vaspace
+            && (all_channels || (!self.all_channels && self.ch_id == ch_id))
+    }
+}
+
+fn complete_pending(pending: &mut bool, run: impl FnOnce() -> Result<(), i32>) -> Result<(), i32> {
+    if *pending {
+        run()?;
+        *pending = false;
+    }
+    Ok(())
+}
+
 pub(crate) struct VfVmmuSlot {
     pub(crate) geometry: VmmuGeometry,
     pub(crate) base: u64,
@@ -120,6 +190,7 @@ pub(crate) struct VfVmmuSlot {
     pub(crate) pdb_flush_pending: bool,
     pub(crate) control_publication: Option<(u32, u32)>,
     pub(crate) control_publication_invalid_address: bool,
+    pub(crate) page_directory_hold: Option<VfPageDirectoryHold>,
 }
 
 impl VfVmmuSlot {
@@ -136,6 +207,7 @@ impl VfVmmuSlot {
             pdb_flush_pending: false,
             control_publication: None,
             control_publication_invalid_address: false,
+            page_directory_hold: None,
         }
     }
 
@@ -195,30 +267,566 @@ impl VfVmmuSlot {
         }
     }
 
-    fn complete_pending(
-        pending: &mut bool,
-        run: impl FnOnce() -> Result<(), i32>,
-    ) -> Result<(), i32> {
-        if *pending {
-            run()?;
-            *pending = false;
-        }
-        Ok(())
-    }
-
     pub(crate) fn complete_scrub_flush(
         &mut self,
         flush: impl FnOnce() -> Result<(), i32>,
     ) -> Result<(), i32> {
-        Self::complete_pending(&mut self.scrub_flush_pending, flush)
+        complete_pending(&mut self.scrub_flush_pending, flush)
     }
 
     pub(crate) fn complete_pdb_flush(
         &mut self,
         publish: impl FnOnce() -> Result<(), i32>,
     ) -> Result<(), i32> {
-        Self::complete_pending(&mut self.pdb_flush_pending, publish)
+        complete_pending(&mut self.pdb_flush_pending, publish)
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct VfChildObject {
+    pub(crate) parent: u32,
+    pub(crate) handle: u32,
+    pub(crate) lifetime: RmObjectLifetime,
+}
+
+impl VfChildObject {
+    pub(crate) const EMPTY: Self = Self { parent: 0, handle: 0, lifetime: RmObjectLifetime::Live };
+
+    pub(crate) fn after_alloc(parent: u32, handle: u32, reply: Result<u32, (i32, bool)>) -> Self {
+        if parent == 0 || handle == 0 { return Self::EMPTY; }
+        match RmObjectLifetime::after_alloc(reply) {
+            Some(lifetime) => Self { parent, handle, lifetime },
+            None => Self::EMPTY,
+        }
+    }
+
+    pub(crate) fn tracked(&self) -> bool { self.handle != 0 }
+
+    pub(crate) fn matches(&self, object: u32) -> bool { self.tracked() && self.handle == object }
+
+    pub(crate) fn clear_if_covered(&mut self, root: bool, object: u32) {
+        if root || (object != 0 && (self.handle == object || self.parent == object)) {
+            *self = Self::EMPTY;
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct VfClient {
+    pub(crate) handle: u32,
+    pub(crate) guest: u32,
+    pub(crate) device: u32,
+    pub(crate) gfid: Gfid,
+    pub(crate) root_lifetime: RmObjectLifetime,
+    pub(crate) device_lifetime: RmObjectLifetime,
+    pub(crate) pending_device: VfChildObject,
+    pub(crate) temporary_vas: VfChildObject,
+}
+
+impl VfClient {
+    pub(crate) const EMPTY: Self = Self {
+        handle: 0, guest: 0, device: 0, gfid: Gfid::new(1).unwrap(),
+        root_lifetime: RmObjectLifetime::Live, device_lifetime: RmObjectLifetime::Live,
+        pending_device: VfChildObject::EMPTY, temporary_vas: VfChildObject::EMPTY,
+    };
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.handle != 0 && self.root_lifetime == RmObjectLifetime::Live
+            && self.device_lifetime == RmObjectLifetime::Live && !self.pending_device.tracked()
+    }
+
+    pub(crate) fn check_device_alloc(&self, handle: u32) -> Result<(), NvStatus> {
+        if self.handle == 0 { return Err(status::INVALID_CLIENT); }
+        if handle == 0 { return Err(status::INVALID_OBJECT_HANDLE); }
+        if handle == self.device { return Err(status::INSERT_DUPLICATE_NAME); }
+        if self.device != 0 || self.pending_device.tracked() {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_device_alloc(
+        &mut self, parent: u32, handle: u32, reply: Result<u32, (i32, bool)>,
+    ) -> NvStatus {
+        if self.handle == 0 { return status::INVALID_CLIENT; }
+        if handle == 0 { return status::INVALID_OBJECT_HANDLE; }
+        let st = rm_status(reply.map_err(|(err, _)| err));
+        if st == NvStatus::OK {
+            self.device = handle;
+            self.device_lifetime = RmObjectLifetime::Live;
+            self.pending_device = VfChildObject::EMPTY;
+        } else {
+            self.pending_device = VfChildObject::after_alloc(parent, handle, reply);
+        }
+        st
+    }
+
+    pub(crate) fn record_temporary_vas_alloc(
+        &mut self, parent: u32, reply: Result<u32, (i32, bool)>,
+    ) -> Result<u32, NvStatus> {
+        if self.handle == 0 { return Err(status::INVALID_CLIENT); }
+        if parent == 0 { return Err(status::INVALID_OBJECT_PARENT); }
+        if self.temporary_vas.tracked() { return Err(status::INSUFFICIENT_RESOURCES); }
+        let handle = VF_TEMPORARY_VAS_HANDLE;
+        self.temporary_vas = VfChildObject::after_alloc(parent, handle, reply);
+        let st = rm_status(reply.map_err(|(err, _)| err));
+        if st == NvStatus::OK { Ok(handle) } else { Err(st) }
+    }
+
+    pub(crate) fn owns_channel(&self, object: u32, ch: &VfChannel) -> bool {
+        self.handle != 0 && object != 0 && ch.client == self.handle
+            && (object == self.handle || (self.device != 0 && object == self.device)
+                || ch.handle == object || ch.parent == object)
+    }
+
+    pub(crate) fn free_status(
+        &mut self, object: u32, reply: Result<u32, (i32, bool)>, channel_retry: bool,
+    ) -> NvStatus {
+        if self.handle == 0 { return status::INVALID_CLIENT; }
+        if object == 0 { return status::INVALID_OBJECT_HANDLE; }
+        let (root, device) = (object == self.handle, self.device != 0 && object == self.device);
+        let ambiguous = is_ga10x_ambiguous_staged(reply);
+        let retry = if root {
+            self.root_lifetime.observe_free(ambiguous)
+        } else if device {
+            self.device_lifetime.observe_free(ambiguous)
+        } else if self.pending_device.matches(object) {
+            self.pending_device.lifetime.observe_free(ambiguous)
+        } else if self.temporary_vas.matches(object) {
+            self.temporary_vas.lifetime.observe_free(ambiguous)
+        } else {
+            channel_retry
+        };
+        let st = rm_status(reply.map_err(|(err, _)| err));
+        if st == NvStatus::OK
+            || (retry && (st == status::INVALID_OBJECT_HANDLE || (root && st == status::INVALID_CLIENT)))
+        {
+            if root {
+                *self = Self::EMPTY;
+            } else {
+                if device {
+                    self.device = 0;
+                    self.device_lifetime = RmObjectLifetime::Live;
+                }
+                self.pending_device.clear_if_covered(false, object);
+                self.temporary_vas.clear_if_covered(false, object);
+            }
+            return NvStatus::OK;
+        }
+        st
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum VfChannelPhase { Allocated, Retiring }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UserdUpdate { Followed, Unconfirmed, AwaitingReply(StaleMark) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum UserdHold { Open, Unconfirmed { written: bool }, Disabled }
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PendingPdbWrite { pub(crate) addr: u64, pub(crate) value: u64, pub(crate) active: bool }
+
+impl PendingPdbWrite {
+    pub(crate) const NONE: Self = Self { addr: 0, value: 0, active: false };
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct VfChannel {
+    pub(crate) client: u32,
+    pub(crate) handle: u32,
+    pub(crate) parent: u32,
+    pub(crate) gfid: Gfid,
+    pub(crate) chid: u32,
+    pub(crate) guest_chid: u32,
+    pub(crate) runlist: u32,
+    pub(crate) instance: VfChannelBacking,
+    pub(crate) userd: VfChannelBacking,
+    pub(crate) userd_lost: bool,
+    pub(crate) userd_update: UserdUpdate,
+    pub(crate) userd_hold: UserdHold,
+    pub(crate) owned_method: u64,
+    pub(crate) owned_method_bytes: u64,
+    pub(crate) phase: VfChannelPhase,
+    pub(crate) lifetime: RmObjectLifetime,
+}
+
+impl VfChannel {
+    pub(crate) const EMPTY: Self = Self {
+        client: 0, handle: 0, parent: 0, gfid: Gfid::new(1).unwrap(), chid: 0, guest_chid: 0,
+        runlist: 0, instance: VfChannelBacking::EMPTY, userd: VfChannelBacking::EMPTY,
+        userd_lost: false, userd_update: UserdUpdate::Followed, userd_hold: UserdHold::Open,
+        owned_method: 0, owned_method_bytes: 0, phase: VfChannelPhase::Allocated,
+        lifetime: RmObjectLifetime::Live,
+    };
+
+    pub(crate) fn work_submit_token(&self) -> u32 {
+        ((self.runlist & 0x7f) << 16) | (self.guest_chid & VF_DOORBELL_CHID_MASK)
+    }
+
+    pub(crate) fn check_live(&self, tsg_free_pending: bool) -> Result<(), NvStatus> {
+        if self.client == 0 || self.handle == 0
+            || self.lifetime != RmObjectLifetime::Live || tsg_free_pending
+        {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(())
+    }
+}
+
+#[repr(transparent)]
+pub(crate) struct VfChannels([VfChannel; VF_CHANNELS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1)]);
+
+impl VfChannels {
+    pub(crate) const EMPTY: Self =
+        Self([VfChannel::EMPTY; VF_CHANNELS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1)]);
+
+    pub(crate) fn partition(gfid: Gfid) -> core::ops::Range<usize> {
+        let first = (gfid.get() as usize).saturating_sub(1).saturating_mul(VF_CHANNELS_PER_GFID);
+        first..first.saturating_add(VF_CHANNELS_PER_GFID)
+    }
+
+    pub(crate) fn of(&self, gfid: Gfid) -> &[VfChannel] { &self.0[Self::partition(gfid)] }
+    pub(crate) fn of_mut(&mut self, gfid: Gfid) -> &mut [VfChannel] { &mut self.0[Self::partition(gfid)] }
+    pub(crate) fn get(&self, index: usize) -> Option<&VfChannel> { self.0.get(index) }
+    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut VfChannel> { self.0.get_mut(index) }
+
+    pub(crate) fn free_slot(&self, gfid: Gfid) -> Option<usize> {
+        let range = Self::partition(gfid);
+        let rel = self.0[range.clone()].iter().position(|ch| ch.client == 0 && ch.handle == 0)?;
+        range.start.checked_add(rel)
+    }
+}
+
+impl core::ops::Index<usize> for VfChannels {
+    type Output = VfChannel;
+    fn index(&self, index: usize) -> &VfChannel { &self.0[index] }
+}
+
+impl core::ops::IndexMut<usize> for VfChannels {
+    fn index_mut(&mut self, index: usize) -> &mut VfChannel { &mut self.0[index] }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct VfRunlist {
+    pub(crate) pri: u32,
+    pub(crate) chram: u32,
+    pub(crate) config: u32,
+    pub(crate) config_reg: u32,
+    pub(crate) configured_gfids: u32,
+    pub(crate) pending: bool,
+}
+
+impl VfRunlist {
+    pub(crate) const EMPTY: Self = Self {
+        pri: 0, chram: 0, config: 0, config_reg: 0, configured_gfids: 0, pending: false,
+    };
+
+    pub(crate) fn restore_gfid(
+        &mut self, io: &mut impl RegisterIo, gfid: Gfid, restore_pf: bool,
+    ) -> Result<(), NvStatus> {
+        let bit = 1u32.checked_shl(gfid.get()).ok_or(status::INVALID_ARGUMENT)?;
+        if restore_pf && self.configured_gfids & !bit != 0 {
+            return Err(status::INVALID_STATE);
+        }
+        if self.configured_gfids & bit != 0 {
+            if self.config_reg == 0 { return Err(status::INVALID_STATE); }
+            let reg = gfid.get().checked_mul(4)
+                .and_then(|off| self.config_reg.checked_add(off))
+                .ok_or(status::INVALID_ADDRESS)?;
+            io.write32(reg, 0)?;
+            self.configured_gfids &= !bit;
+        }
+        if restore_pf && self.config_reg != 0 {
+            io.write32(self.config_reg, self.config)?;
+            self.config_reg = 0;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn complete_patch(&mut self, submit: impl FnOnce() -> Result<(), i32>) -> Result<(), i32> {
+        complete_pending(&mut self.pending, submit)
+    }
+}
+
+pub(crate) struct VfSession {
+    pub(crate) slots: PerGfid<VfVmmuSlot>,
+    pub(crate) vmmu_ownership: VmmuOwnership,
+    pub(crate) clients: [VfClient; VF_CLIENTS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1)],
+    pub(crate) channels: VfChannels,
+    /// Interrupted 64-bit PDB rewrites indexed parallel to `channels.0`, kept out of `VfChannel`
+    /// so `VfChannel` stays small enough to copy without LLVM emitting `memcpy`.
+    pub(crate) pending_pdb_writes:
+        [PendingPdbWrite; VF_CHANNELS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1)],
+    pub(crate) va_spaces: [GspVaSpace; 32],
+    pub(crate) device_default_vas: [GspVaSpace; 32],
+    pub(crate) runlists: [VfRunlist; 16],
+    pub(crate) pf_video_last: u64,
+    pub(crate) stall_logs: u8,
+}
+
+impl VfSession {
+    pub(crate) fn owns_client_handle(&self, client: u32) -> bool {
+        client != 0 && self.clients.iter().any(|c| c.handle == client)
+    }
+
+    pub(crate) fn record_runlist(&mut self, runlist: u32, pri: u32, chram: u32) {
+        if pri != 0 && let Some(r) = self.runlists.get_mut(runlist as usize) {
+            if r.pri != pri && (r.configured_gfids != 0 || r.config_reg != 0) {
+                return;
+            }
+            let added = r.pri == 0;
+            (r.pri, r.chram) = (pri, chram);
+            if added {
+                for (_, slot) in self.slots.iter_mut() { slot.ready = false; }
+            }
+        }
+    }
+
+    pub(crate) fn pf_chid_limit(&self) -> usize {
+        if self.slots.iter().any(|(_, slot)| slot.bytes != 0) { PF_CHIDS as usize } else { usize::MAX }
+    }
+
+    pub(crate) fn slot(&self, gfid: Gfid) -> Option<&VfVmmuSlot> {
+        Some(&self.slots[gfid]).filter(|slot| slot.ready)
+    }
+
+    pub(crate) fn cancel_scrubs(&self) {
+        for (_, slot) in self.slots.iter().filter(|(_, slot)| slot.scrubbing()) {
+            if let Some(res) = slot.reservation { res.set_state(VF_RESERVATION_OWNED); }
+        }
+    }
+
+    pub(crate) fn start_retiring(&mut self, gfid: Gfid) -> Option<&VfVmmuSlot> {
+        let slot = Some(&mut self.slots[gfid]).filter(|s| s.bytes != 0 && !s.scrubbing())?;
+        slot.ready = false;
+        Some(slot)
+    }
+
+    pub(crate) fn client_partition(gfid: Gfid) -> core::ops::Range<usize> {
+        let first = (gfid.get() as usize).saturating_sub(1).saturating_mul(VF_CLIENTS_PER_GFID);
+        first..first.saturating_add(VF_CLIENTS_PER_GFID)
+    }
+
+    pub(crate) fn client(&self, gfid: Gfid, client: u32) -> Option<usize> {
+        self.clients.iter().position(|c| c.handle != 0 && c.handle == client && c.gfid == gfid)
+    }
+
+    pub(crate) fn firmware_client(&self, gfid: Gfid, guest: u32) -> Result<u32, NvStatus> {
+        if guest == 0 { return Err(status::INVALID_CLIENT); }
+        self.clients.iter().find(|c| c.handle != 0 && c.gfid == gfid && c.guest == guest)
+            .map(|c| c.handle).ok_or(status::INVALID_CLIENT)
+    }
+
+    pub(crate) fn guest_client(&self, gfid: Gfid, handle: u32) -> u32 {
+        self.client(gfid, handle).map_or(0, |i| self.clients[i].guest)
+    }
+
+    pub(crate) fn active_client(&self, gfid: Gfid, client: u32) -> Result<usize, NvStatus> {
+        let index = self.client(gfid, client).ok_or(status::INVALID_CLIENT)?;
+        if !self.clients[index].is_active() { return Err(status::INVALID_STATE); }
+        Ok(index)
+    }
+
+    pub(crate) fn record_client_alloc(
+        &mut self, index: usize, gfid: Gfid, guest: u32, handle: u32, reply: Result<u32, (i32, bool)>,
+    ) -> Result<usize, NvStatus> {
+        if guest == 0 || handle == 0 { return Err(status::INVALID_CLIENT); }
+        if !Self::client_partition(gfid).contains(&index) { return Err(status::INVALID_ARGUMENT); }
+        let st = rm_status(reply.map_err(|(err, _)| err));
+        if let Some(root_lifetime) = RmObjectLifetime::after_alloc(reply) {
+            if self.clients.iter().enumerate().any(|(i, c)| {
+                i != index && c.handle != 0 && (c.handle == handle || (c.gfid == gfid && c.guest == guest))
+            }) {
+                return Err(status::INVALID_STATE);
+            }
+            let slot = self.clients.get_mut(index).ok_or(status::INVALID_ARGUMENT)?;
+            let retry_same = slot.handle == handle
+                && slot.guest == guest
+                && slot.root_lifetime == RmObjectLifetime::AllocUnconfirmed;
+            if slot.handle != 0 && !retry_same {
+                return Err(status::INVALID_STATE);
+            }
+            *slot = VfClient { handle, guest, gfid, root_lifetime, ..VfClient::EMPTY };
+        }
+        if st == NvStatus::OK { Ok(index) } else { Err(st) }
+    }
+
+    pub(crate) fn release_clients(&mut self, mut release: impl FnMut(u32)) {
+        for client in self.clients.iter_mut().filter(|c| c.handle != 0) {
+            release(client.handle);
+            *client = VfClient::EMPTY;
+        }
+    }
+
+    pub(crate) fn runlists_for_free(&self, client: &VfClient, object: u32) -> u32 {
+        self.channels.of(client.gfid).iter().filter(|ch| client.owns_channel(object, ch))
+            .fold(0, |mask, ch| mask | 1u32.checked_shl(ch.runlist).unwrap_or(0))
+    }
+
+    pub(crate) fn confirm_free(
+        &mut self, index: usize, object: u32, reply: Result<u32, (i32, bool)>,
+    ) -> NvStatus {
+        let Some(owner) = self.clients.get(index) else { return status::INVALID_CLIENT; };
+        let owner_gfid = owner.gfid;
+        let mut channel_retry = false;
+        let mut owned_mask = 0u64;
+        let ambiguous = is_ga10x_ambiguous_staged(reply);
+        if object != 0 && owner.handle != 0 {
+            for (i, ch) in self.channels.of_mut(owner_gfid).iter_mut().enumerate() {
+                if owner.owns_channel(object, ch) {
+                    owned_mask |= 1u64 << i;
+                    channel_retry |= ch.lifetime.observe_free(ambiguous);
+                }
+            }
+        }
+        let st = self.clients[index].free_status(object, reply, channel_retry);
+        if st == NvStatus::OK && owned_mask != 0 {
+            for (i, ch) in self.channels.of_mut(owner_gfid).iter_mut().enumerate() {
+                if owned_mask & (1u64 << i) != 0 {
+                    ch.phase = VfChannelPhase::Retiring;
+                }
+            }
+        }
+        st
+    }
+
+    /// A free channel record in `gfid`'s own partition; a retiring or unconfirmed one keeps its record.
+    pub(crate) fn free_channel_slot(&self, gfid: Gfid) -> Result<usize, NvStatus> {
+        self.channels.free_slot(gfid).ok_or(status::NO_FREE_FIFOS)
+    }
+
+    /// Records a channel allocation outcome. Frees `ch.owned_method` only when `reply`
+    /// guarantees GSP-RM did not create the channel (`RmObjectLifetime::after_alloc(reply)` is
+    /// `None`); otherwise any rejection leaves buffer ownership with the caller until the RM
+    /// channel is freed.
+    pub(crate) fn record_channel_alloc(
+        &mut self, slot: usize, mut ch: VfChannel, reply: Result<u32, (i32, bool)>,
+        free_method: impl FnOnce(u64, u64),
+    ) -> Result<(), NvStatus> {
+        let st = rm_status(reply.map_err(|(e, _)| e));
+        let Some(lifetime) = RmObjectLifetime::after_alloc(reply) else {
+            if ch.owned_method != 0 { free_method(ch.owned_method, ch.owned_method_bytes); }
+            return Err(st);
+        };
+        if ch.client == 0 || ch.handle == 0 || !VfChannels::partition(ch.gfid).contains(&slot) {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        if lifetime == RmObjectLifetime::Live
+            && self.channel_for_doorbell(ch.gfid, ch.runlist, ch.guest_chid).is_some()
+        {
+            return Err(status::INVALID_STATE);
+        }
+        let Some(dst) = self.channels.get_mut(slot) else {
+            return Err(status::INVALID_ARGUMENT);
+        };
+        if dst.client != 0 {
+            return Err(status::INVALID_STATE);
+        }
+        ch.lifetime = lifetime;
+        ch.phase = if lifetime == RmObjectLifetime::Live {
+            VfChannelPhase::Allocated
+        } else {
+            VfChannelPhase::Retiring
+        };
+        *dst = ch;
+        self.pending_pdb_writes[slot] = PendingPdbWrite::NONE;
+        if st == NvStatus::OK { Ok(()) } else { Err(st) }
+    }
+
+    pub(crate) fn channel_for_token(&self, gfid: Gfid, token: u32) -> Option<&VfChannel> {
+        self.slot(gfid)?;
+        let ch = self.channel_for_doorbell(gfid, (token >> 16) & 0x7f, token & VF_DOORBELL_CHID_MASK)?;
+        self.active_client(gfid, ch.client).ok()?;
+        Some(ch)
+    }
+
+    /// A VF's channels live only in its own partition, so a doorbell looks at live records there alone.
+    pub(crate) fn channel_for_doorbell(&self, gfid: Gfid, runlist: u32, chid: u32) -> Option<&VfChannel> {
+        self.channels.of(gfid).iter().find(|ch| {
+            ch.client != 0
+                && ch.phase == VfChannelPhase::Allocated
+                && ch.lifetime == RmObjectLifetime::Live
+                && ch.runlist == runlist
+                && ch.guest_chid == chid
+        })
+    }
+
+    /// A VF is ready once its VMMU segments, the PF TLB and every runlist's ChID range for it are in hardware.
+    pub(crate) fn publish_vmmu(
+        &mut self, io: &mut impl RegisterIo, gfid: Gfid,
+        flush: impl FnOnce() -> Result<(), i32>, invalidate: impl FnOnce() -> Result<(), i32>,
+    ) -> bool {
+        self.slots[gfid].ready = false;
+        let (geometry, base, bytes) = (self.slots[gfid].geometry, self.slots[gfid].base, self.slots[gfid].bytes);
+        if self.slots[gfid].complete_scrub_flush(flush).is_err() { return false; }
+        self.slots[gfid].vmmu_started = true;
+        if geometry.program(io, &mut self.vmmu_ownership, gfid, base, bytes).is_err()
+            || invalidate().is_err()
+            || self.runlists.iter_mut().filter(|r| r.pri != 0).any(|r| program_runlist_gfid(io, r, gfid).is_err())
+        {
+            return false;
+        }
+        self.slots[gfid].ready = true;
+        true
+    }
+
+    pub(crate) fn has_reservations(&self) -> bool {
+        self.slots.iter().any(|(_, slot)| slot.reservation.is_some())
+    }
+
+    /// True when every active VF reservation is still uncommitted (`!slot.ready`, covering both
+    /// provisional `SCRUBBING` slots and failed first-VF provisions awaiting retirement).
+    pub(crate) fn has_only_provisional_reservations(&self) -> bool {
+        let mut uncommitted = false;
+        for (_, slot) in self.slots.iter() {
+            if slot.reservation.is_some() {
+                if slot.ready { return false; }
+                uncommitted = true;
+            }
+        }
+        uncommitted
+    }
+}
+
+pub(crate) fn runlist_capacity(cfg: u32) -> u32 {
+    if cfg & 0x1fff == 0 { 2048 } else { (cfg & 0x1fff) + 1 }
+}
+
+pub(crate) fn runlist_config(io: &mut impl RegisterIo, runlist: &VfRunlist) -> Result<(u32, u32), NvStatus> {
+    if runlist.config_reg != 0 { return Ok((runlist.config_reg, runlist.config)); }
+    let ga100 = runlist.pri.checked_add(GA100_RUNLIST_CFG).ok_or(status::INVALID_ADDRESS)?;
+    let ga10x = runlist.pri.checked_add(GA10X_RUNLIST_CFG).ok_or(status::INVALID_ADDRESS)?;
+    let (cfg100, cfg10x) = (io.read32(ga100)?, io.read32(ga10x)?);
+    let (fault100, fault10x) = (is_pri_fault_word(cfg100), is_pri_fault_word(cfg10x));
+    if !fault100 && cfg100 & (1 << 31) != 0 && (fault10x || cfg10x & (1 << 31) == 0) {
+        Ok((ga100, cfg100))
+    } else if !fault10x {
+        Ok((ga10x, cfg10x))
+    } else {
+        Err(status::INVALID_STATE)
+    }
+}
+
+pub(crate) fn program_runlist_gfid(io: &mut impl RegisterIo, runlist: &mut VfRunlist, gfid: Gfid) -> Result<(), NvStatus> {
+    if runlist.pri == 0 && runlist.config_reg == 0 { return Err(status::INVALID_STATE); }
+    let (reg, cfg) = runlist_config(io, runlist)?;
+    let start = gfid_chid_start(gfid);
+    let avail = runlist_capacity(cfg).checked_sub(start).filter(|&n| n != 0).ok_or(status::INSUFFICIENT_RESOURCES)?;
+    let count = VF_CHIDS.min(avail);
+    let gfid_reg = gfid.get().checked_mul(4).and_then(|o| reg.checked_add(o)).ok_or(status::INVALID_ADDRESS)?;
+    let bit = 1u32.checked_shl(gfid.get()).ok_or(status::INVALID_ARGUMENT)?;
+    if runlist.config_reg == 0 {
+        io.write32(reg, 0x8000_0000 | (PF_CHIDS - 1))?;
+        (runlist.config_reg, runlist.config) = (reg, cfg);
+    }
+    io.write32(gfid_reg, 0x8000_0000 | (start << 16) | (count - 1))?;
+    runlist.configured_gfids |= bit;
+    Ok(())
 }
 
 pub(crate) fn gfid_chid_start(gfid: Gfid) -> u32 {
@@ -338,6 +946,126 @@ pub(crate) fn write_channel_memdesc(
     wr64(p, off + 8, bytes);
     wr32(p, off + 16, aperture);
     wr32(p, off + 20, cache);
+}
+
+/// A guest's escape parameter block with bounds-checked accesses (`INVALID_PARAM_STRUCT` on short blocks).
+pub(crate) struct VfParams<'a>(pub(crate) &'a mut [u8]);
+
+impl VfParams<'_> {
+    pub(crate) fn field(&self, off: usize, len: usize) -> Result<&[u8], NvStatus> {
+        off.checked_add(len).and_then(|end| self.0.get(off..end)).ok_or(status::INVALID_PARAM_STRUCT)
+    }
+    pub(crate) fn u32(&self, off: usize) -> Result<u32, NvStatus> { self.field(off, 4).map(|b| rd32(b, 0)) }
+    pub(crate) fn u64(&self, off: usize) -> Result<u64, NvStatus> { self.field(off, 8).map(|b| rd64(b, 0)) }
+    pub(crate) fn put_u32(&mut self, off: usize, value: u32) -> Result<(), NvStatus> {
+        self.field(off, 4)?; wr32(self.0, off, value); Ok(())
+    }
+    pub(crate) fn put_u64(&mut self, off: usize, value: u64) -> Result<(), NvStatus> {
+        self.field(off, 8)?; wr64(self.0, off, value); Ok(())
+    }
+    pub(crate) fn bytes(&mut self) -> &mut [u8] { self.0 }
+}
+
+/// Guest handles carried in an escape's top-level block, resolved to firmware handles before
+/// any write, applied for the GSP-RM call, and restored for the reply.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct GuestTop { fields: [(usize, u32, u32); 4], count: usize }
+
+impl GuestTop {
+    pub(crate) fn resolve(vf: &VfSession, gfid: Gfid, escape: u32, top: &[u8]) -> Result<Self, NvStatus> {
+        let mut this = Self { fields: [(0, 0, 0); 4], count: 0 };
+        let mut stage = |off, guest, client| { this.fields[this.count] = (off, guest, client); this.count += 1; };
+        let top_u32 = |off| le_get::u32(top, off).ok_or(status::INVALID_PARAM_STRUCT);
+        let guest = top_u32(0)?;
+        let client = vf.firmware_client(gfid, guest)?;
+        stage(0, guest, client);
+        let handles: &[usize] = match escape { 0x29 | 0x2b => &[4, 8], 0x2a | 0x34 => &[4], _ => &[] };
+        for &off in handles {
+            if names_client(top_u32(off)?, guest, client)? { stage(off, guest, client); }
+        }
+        if escape == 0x34 {
+            let source = top_u32(12)?;
+            let source_client = vf.firmware_client(gfid, source)?;
+            stage(12, source, source_client);
+            if names_client(top_u32(16)?, source, source_client)? { stage(16, source, source_client); }
+        }
+        Ok(this)
+    }
+
+    pub(crate) fn apply(&self, top: &mut [u8]) -> Result<(), NvStatus> { self.write(top, false) }
+    pub(crate) fn restore(&self, top: &mut [u8]) -> Result<(), NvStatus> { self.write(top, true) }
+
+    fn write(&self, top: &mut [u8], restore: bool) -> Result<(), NvStatus> {
+        let staged = &self.fields[..self.count];
+        if staged.iter().any(|&(off, _, _)| off.checked_add(4).is_none_or(|end| end > top.len())) {
+            return Err(status::INVALID_PARAM_STRUCT);
+        }
+        for &(off, guest, client) in staged { wr32(top, off, if restore { guest } else { client }); }
+        Ok(())
+    }
+}
+
+/// Whether `handle` names the guest client `guest`; colliding with `client` is rejected.
+pub(crate) fn names_client(handle: u32, guest: u32, client: u32) -> Result<bool, NvStatus> {
+    if guest == 0 || client == 0 { Err(status::INVALID_CLIENT) }
+    else if handle == guest { Ok(true) }
+    else if handle == client { Err(status::INVALID_OBJECT_HANDLE) }
+    else { Ok(false) }
+}
+
+/// A new object takes neither its guest client handle nor the firmware handle it stands for.
+pub(crate) fn check_new_object_name(object: u32, guest: u32, client: u32) -> Result<(), NvStatus> {
+    if names_client(object, guest, client)? { Err(status::INSERT_DUPLICATE_NAME) } else { Ok(()) }
+}
+
+pub(crate) fn embedded_client_fields(escape: u32, top: &[u8]) -> ClientFields {
+    match escape {
+        0x2a => le_get::u32(top, 8).map_or(ClientFields::EMPTY, vf_client_fields::control_fields),
+        0x2b => le_get::u32(top, 12).map_or(ClientFields::EMPTY, vf_client_fields::alloc_fields),
+        _ => ClientFields::EMPTY,
+    }
+}
+
+pub(crate) fn allocates_root(top: &[u8]) -> bool { matches!(le_get::u32(top, 12), Some(0 | 1 | 0x41)) }
+
+/// Matches 580 `serverAllocClient` (`rm.rs:233-246`, `server.rs:2352`): requires a non-zero
+/// `hClient` (`+0`) and normalizes `hObjectNew` (`+8`) to `hClient`, ignoring the caller's
+/// requested `hObjectNew` value so reply restoration returns `hObjectNew == hClient`.
+pub(crate) fn check_root_shape(top: &mut [u8]) -> Result<(), NvStatus> {
+    if top.len() < 12 { return Err(status::INVALID_PARAM_STRUCT); }
+    let client = rd32(top, 0);
+    if client == 0 { return Err(status::INVALID_CLIENT); }
+    wr32(top, 8, client);
+    Ok(())
+}
+
+/// 580 `serverAllocClient` ordering: duplicate client handle is `INSERT_DUPLICATE_NAME`,
+/// then any non-zero `hObjectParent` is `OBJECT_NOT_FOUND`.
+pub(crate) fn check_new_root(vf: &VfSession, gfid: Gfid, top: &[u8]) -> Result<(), NvStatus> {
+    let guest = le_get::u32(top, 0).ok_or(status::INVALID_PARAM_STRUCT)?;
+    let parent = le_get::u32(top, 4).ok_or(status::INVALID_PARAM_STRUCT)?;
+    if vf.firmware_client(gfid, guest).is_ok() { Err(status::INSERT_DUPLICATE_NAME) }
+    else if parent != 0 { Err(status::OBJECT_NOT_FOUND) }
+    else { Ok(()) }
+}
+
+pub(crate) fn is_confirming_page_directory_control(
+    vf: &VfSession, gfid: Gfid, escape: u32, top: &[u8], params: &[u8],
+) -> bool {
+    if escape != 0x2a { return false; }
+    let Some(hold) = vf.slots[gfid].page_directory_hold.as_ref() else { return false; };
+    let (Some(guest), Some(device), Some(cmd)) =
+        (le_get::u32(top, 0), le_get::u32(top, 4), le_get::u32(top, 8)) else { return false; };
+    let Ok(client) = vf.firmware_client(gfid, guest) else { return false; };
+    let (vaspace, all_channels, ch_id) = match cmd {
+        CTRL_CMD_DMA_SET_PAGE_DIRECTORY if params.len() >= 32 => {
+            let all_channels = (rd32(params, 0x0c) & SET_PAGE_DIRECTORY_FLAGS_ALL_CHANNELS) != 0;
+            (rd32(params, 0x10), all_channels, if all_channels { 0 } else { rd32(params, 0x14) })
+        }
+        CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY if params.len() >= 8 => (rd32(params, 0x00), true, 0),
+        _ => return false,
+    };
+    hold.covered_by(client, device, vaspace, all_channels, ch_id)
 }
 
 #[cfg(test)]
@@ -502,5 +1230,476 @@ mod tests {
         assert!(record_vas(&mut spaces, 1, 2, 0xabcd) && record_vas(&mut spaces, 1, 2, 0xef01));
         assert!(record_vas(&mut spaces, 2, 3, 0x1111) && !record_vas(&mut spaces, 3, 4, 0x2222));
         assert_eq!((spaces[0].pde3, spaces[1].client), (0xef01, 2));
+    }
+
+    #[test]
+    fn page_directory_hold_coverage_and_sentinels() {
+        let mark = StaleMark { function: 0x12, seq: 7 };
+        let per_ch = VfPageDirectoryHold {
+            client: 10, device: 20, vaspace: 30, all_channels: false, ch_id: 5,
+            late_reply: Some(mark), free_pending: false,
+        };
+        assert_eq!(SET_PAGE_DIRECTORY_FLAGS_ALL_CHANNELS, 1 << 3);
+        assert!(per_ch.covered_by(10, 20, 30, false, 5) && !per_ch.covered_by(10, 20, 30, false, 6));
+        assert!(per_ch.covered_by(10, 20, 30, true, 99));
+        assert!(!per_ch.covered_by(0, 20, 30, true, 5) && !per_ch.covered_by(10, 0, 30, true, 5));
+        assert!(!per_ch.covered_by(10, 20, 0, true, 5));
+        let mut slot = VfVmmuSlot { page_directory_hold: Some(VfPageDirectoryHold { all_channels: true, ..per_ch }), ..ready_slot() };
+        let all_ch = slot.page_directory_hold.as_ref().unwrap();
+        assert!(!all_ch.covered_by(10, 20, 30, false, 5) && all_ch.covered_by(10, 20, 30, true, 0));
+        slot.finish_retirement();
+        assert!(slot.page_directory_hold.is_none());
+    }
+
+    #[test]
+    fn vf_client_and_child_object_lifecycle_and_sentinels() {
+        assert_eq!(VF_CLIENTS_PER_GFID, 16);
+        assert!(!VfChildObject::after_alloc(0, 1, Ok(0)).tracked());
+        assert!(!VfChildObject::after_alloc(1, 0, Ok(0)).tracked());
+        let mut child = VfChildObject::after_alloc(10, 20, Err((ETIMEDOUT, true)));
+        assert_eq!(child.lifetime, RmObjectLifetime::AllocUnconfirmed);
+        assert!(child.matches(20) && !child.matches(0));
+        child.clear_if_covered(false, 0);
+        assert!(child.tracked());
+        child.clear_if_covered(false, 10);
+        assert!(!child.tracked());
+
+        let mut c = VfClient::EMPTY;
+        assert!(!c.is_active() && c.check_device_alloc(0x80) == Err(status::INVALID_CLIENT));
+        assert_eq!(c.record_device_alloc(1, 0x80, Ok(0)), status::INVALID_CLIENT);
+        assert_eq!(c.record_temporary_vas_alloc(1, Ok(0)), Err(status::INVALID_CLIENT));
+        assert_eq!(c.free_status(1, Ok(0), false), status::INVALID_CLIENT);
+
+        c.handle = 0x100;
+        assert!(c.is_active() && c.check_device_alloc(0) == Err(status::INVALID_OBJECT_HANDLE));
+        assert_eq!(c.record_device_alloc(0x100, 0, Ok(0)), status::INVALID_OBJECT_HANDLE);
+        assert_eq!(c.record_device_alloc(0x100, 0x80, Err((ETIMEDOUT, true))), status::TIMEOUT);
+        assert!(!c.is_active() && c.pending_device.matches(0x80));
+        assert_eq!(c.check_device_alloc(0x81), Err(status::INSUFFICIENT_RESOURCES));
+        assert_eq!(c.free_status(0x80, Ok(status::INVALID_OBJECT_HANDLE.0), false), NvStatus::OK);
+        assert!(c.is_active() && !c.pending_device.tracked());
+
+        assert_eq!(c.check_device_alloc(0x80), Ok(()));
+        assert_eq!(c.record_device_alloc(0x100, 0x80, Ok(0)), NvStatus::OK);
+        assert_eq!(c.check_device_alloc(0x80), Err(status::INSERT_DUPLICATE_NAME));
+        assert_eq!(c.record_temporary_vas_alloc(0, Ok(0)), Err(status::INVALID_OBJECT_PARENT));
+        assert_eq!(c.record_temporary_vas_alloc(0x80, Ok(0)), Ok(VF_TEMPORARY_VAS_HANDLE));
+
+        let ch = VfChannel { client: 0x100, handle: 0x300, parent: 0x200, ..VfChannel::EMPTY };
+        assert!(c.owns_channel(0x100, &ch) && c.owns_channel(0x80, &ch));
+        assert!(c.owns_channel(0x200, &ch) && c.owns_channel(0x300, &ch));
+        assert!(!c.owns_channel(0, &ch) && !c.owns_channel(0x999, &ch));
+
+        assert_eq!(c.free_status(0, Ok(0), false), status::INVALID_OBJECT_HANDLE);
+        assert_eq!(c.free_status(0x100, Err((ETIMEDOUT, true)), false), status::TIMEOUT);
+        assert_eq!(c.root_lifetime, RmObjectLifetime::FreeUnconfirmed);
+        assert_eq!(c.free_status(0x100, Ok(status::INVALID_CLIENT.0), false), NvStatus::OK);
+        assert!(!c.temporary_vas.tracked());
+    }
+
+    #[test]
+    fn vf_client_successful_frees_reset_state_and_temporary_vas_guard() {
+        let mut c = VfClient::EMPTY;
+        c.handle = 0x100;
+        assert_eq!(c.record_device_alloc(0x100, 0x80, Ok(0)), NvStatus::OK);
+        assert_eq!(c.record_temporary_vas_alloc(0x80, Ok(0)), Ok(VF_TEMPORARY_VAS_HANDLE));
+        assert_eq!(c.record_temporary_vas_alloc(0x80, Ok(0)), Err(status::INSUFFICIENT_RESOURCES));
+        assert!(c.temporary_vas.matches(VF_TEMPORARY_VAS_HANDLE));
+
+        assert_eq!(c.free_status(0x80, Ok(0), false), NvStatus::OK);
+        assert_eq!((c.device, c.device_lifetime), (0, RmObjectLifetime::Live));
+        assert!(!c.temporary_vas.tracked() && c.is_active());
+        assert_eq!(c.check_device_alloc(0x81), Ok(()));
+
+        assert_eq!(c.record_device_alloc(0x100, 0x81, Ok(0)), NvStatus::OK);
+        assert_eq!(c.free_status(0x100, Ok(0), false), NvStatus::OK);
+        assert_eq!(c, VfClient::EMPTY);
+        assert!(!c.is_active());
+        assert_eq!(c.check_device_alloc(0x81), Err(status::INVALID_CLIENT));
+    }
+
+    #[test]
+    fn vf_channels_partitions_tokens_live_and_capacity() {
+        let mut chs = VfChannels::EMPTY;
+        assert_eq!(VfChannels::partition(G1), 0..VF_CHANNELS_PER_GFID);
+        assert_eq!(VfChannels::partition(G2), VF_CHANNELS_PER_GFID..2 * VF_CHANNELS_PER_GFID);
+        assert_eq!((chs.free_slot(G1), chs.free_slot(G2)), (Some(0), Some(VF_CHANNELS_PER_GFID)));
+        assert!(chs.get(VF_CHANNELS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1)).is_none());
+
+        for (i, ch) in chs.of_mut(G1).iter_mut().enumerate() {
+            (ch.client, ch.handle) = (0x100, 0x200 + i as u32);
+        }
+        assert_eq!((chs.free_slot(G1), chs.of(G1).len()), (None, VF_CHANNELS_PER_GFID));
+        assert_eq!(chs.free_slot(G2), Some(VF_CHANNELS_PER_GFID));
+
+        let ch = chs.get_mut(0).unwrap();
+        (ch.runlist, ch.guest_chid) = (0x85, 0x1abc);
+        ch.phase = VfChannelPhase::Retiring;
+        ch.userd_update = UserdUpdate::Unconfirmed;
+        ch.userd_update = UserdUpdate::AwaitingReply(StaleMark { function: 1, seq: 2 });
+        ch.userd_hold = UserdHold::Unconfirmed { written: true };
+        ch.userd_hold = UserdHold::Disabled;
+        assert_eq!(chs[0].work_submit_token(), (0x05 << 16) | 0x0abc);
+        assert_eq!((chs[0].check_live(false), chs[0].check_live(true)), (Ok(()), Err(status::INVALID_STATE)));
+        chs[0].lifetime = RmObjectLifetime::FreeUnconfirmed;
+        assert_eq!(chs[0].check_live(false), Err(status::INVALID_STATE));
+        assert_eq!(VfChannel::EMPTY.check_live(false), Err(status::INVALID_STATE));
+        assert!(!PendingPdbWrite::NONE.active);
+    }
+
+    #[test]
+    fn vf_runlist_restore_gfid_and_complete_patch() {
+        struct LogIo { writes: [(u32, u32); 4], len: usize, fail_on: Option<usize> }
+        impl RegisterIo for LogIo {
+            fn read32(&mut self, _: u32) -> Result<u32, NvStatus> { unreachable!() }
+            fn write32(&mut self, reg: u32, val: u32) -> Result<(), NvStatus> {
+                if self.fail_on == Some(self.len) { return Err(status::INVALID_STATE); }
+                self.writes[self.len] = (reg, val);
+                self.len += 1;
+                Ok(())
+            }
+        }
+        let mut io = LogIo { writes: [(0, 0); 4], len: 0, fail_on: Some(0) };
+        let mut rl = VfRunlist {
+            config: 0xdead_beef, config_reg: 0x3000,
+            configured_gfids: (1 << G1.get()) | (1 << G2.get()), pending: true, ..VfRunlist::EMPTY
+        };
+        assert_eq!(rl.restore_gfid(&mut io, G1, false), Err(status::INVALID_STATE));
+        assert_eq!(rl.configured_gfids, (1 << G1.get()) | (1 << G2.get()));
+        io.fail_on = None;
+        assert_eq!(rl.restore_gfid(&mut io, G1, false), Ok(()));
+        assert_eq!((rl.configured_gfids, rl.config_reg), (1 << G2.get(), 0x3000));
+        assert_eq!(rl.restore_gfid(&mut io, G2, true), Ok(()));
+        assert_eq!((rl.configured_gfids, rl.config_reg), (0, 0));
+        assert_eq!(&io.writes[..io.len], &[(0x3004, 0), (0x3008, 0), (0x3000, 0xdead_beef)]);
+
+        let mut pf = VfRunlist {
+            config: 0xbeef, config_reg: 0x3000,
+            configured_gfids: (1 << G1.get()) | (1 << G2.get()), ..VfRunlist::EMPTY
+        };
+        assert_eq!(pf.restore_gfid(&mut io, G1, true), Err(status::INVALID_STATE));
+        assert_eq!((pf.configured_gfids, pf.config_reg, io.len), ((1 << G1.get()) | (1 << G2.get()), 0x3000, 3));
+        let mut bad = VfRunlist { config_reg: 0, configured_gfids: 1 << G1.get(), ..VfRunlist::EMPTY };
+        assert_eq!(bad.restore_gfid(&mut io, G1, false), Err(status::INVALID_STATE));
+        let mut ovf = VfRunlist { config_reg: u32::MAX, configured_gfids: 1 << G1.get(), ..VfRunlist::EMPTY };
+        assert_eq!(ovf.restore_gfid(&mut io, G1, false), Err(status::INVALID_ADDRESS));
+        assert_eq!(rl.complete_patch(|| Err(ETIMEDOUT)), Err(ETIMEDOUT));
+        assert!(rl.pending && rl.complete_patch(|| Ok(())).is_ok() && !rl.pending);
+    }
+
+    fn empty_session() -> std::boxed::Box<VfSession> {
+        let geometry = ready_slot().geometry;
+        std::boxed::Box::new(VfSession {
+            slots: PerGfid::new(core::array::from_fn(|_| VfVmmuSlot::empty(geometry))),
+            vmmu_ownership: VmmuOwnership::default(),
+            clients: [VfClient::EMPTY; VF_CLIENTS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1)],
+            channels: VfChannels::EMPTY,
+            pending_pdb_writes: [PendingPdbWrite::NONE;
+                VF_CHANNELS_PER_GFID * (MAX_VF_VMMU_GFIDS - 1)],
+            va_spaces: [GspVaSpace { client: 0, handle: 0, pde3: 0 }; 32],
+            device_default_vas: [GspVaSpace { client: 0, handle: 0, pde3: 0 }; 32],
+            runlists: [VfRunlist::EMPTY; 16],
+            pf_video_last: 0,
+            stall_logs: 0,
+        })
+    }
+
+    #[test]
+    fn vf_session_slots_reservations_scrubs_and_runlists() {
+        static SCRUB: VfReservation = VfReservation::new_for_test(VF_RESERVATION_SCRUBBING);
+        static READY: VfReservation = VfReservation::new_for_test(VF_RESERVATION_OWNED);
+        let mut vf = empty_session();
+        assert_eq!(vf.pf_chid_limit(), usize::MAX);
+        assert!(!vf.has_reservations() && !vf.has_only_provisional_reservations());
+        assert!(vf.slot(G1).is_none() && vf.start_retiring(G1).is_none());
+
+        vf.record_runlist(0, 0, 0x10);
+        vf.record_runlist(99, 0x1000, 0x20);
+        vf.record_runlist(1, 0x2000, 0x30);
+        assert_eq!((vf.runlists[0].pri, vf.runlists[1].pri, vf.runlists[1].chram), (0, 0x2000, 0x30));
+
+        vf.slots[G1] = VfVmmuSlot { ready: false, reservation: Some(&SCRUB), ..ready_slot() };
+        assert_eq!(vf.pf_chid_limit(), PF_CHIDS as usize);
+        assert!(vf.has_reservations() && vf.has_only_provisional_reservations());
+        assert!(vf.slot(G1).is_none() && vf.start_retiring(G1).is_none());
+
+        vf.cancel_scrubs();
+        assert_eq!(SCRUB.state(), VF_RESERVATION_OWNED);
+        assert_eq!(vf.start_retiring(G1).unwrap().bytes, ready_slot().bytes);
+
+        vf.slots[G2] = VfVmmuSlot { reservation: Some(&READY), ..ready_slot() };
+        assert!(vf.slot(G2).is_some() && vf.has_reservations() && !vf.has_only_provisional_reservations());
+        assert!(!vf.start_retiring(G2).unwrap().ready);
+        assert!(vf.slot(G2).is_none() && vf.has_only_provisional_reservations());
+        assert!(record_vas(&mut vf.va_spaces, 1, 2, 0x1000) && record_vas(&mut vf.device_default_vas, 1, 3, 0x2000));
+        assert_eq!((vf.va_spaces[0].pde3, vf.device_default_vas[0].pde3, vf.pf_video_last, vf.stall_logs), (0x1000, 0x2000, 0, 0));
+    }
+
+    #[test]
+    fn vf_session_clients_channels_free_and_doorbells() {
+        let mut vf = empty_session();
+        assert_eq!(VfSession::client_partition(G1), 0..VF_CLIENTS_PER_GFID);
+        assert_eq!(VfSession::client_partition(G2), VF_CLIENTS_PER_GFID..2 * VF_CLIENTS_PER_GFID);
+        assert!(!vf.owns_client_handle(0) && !vf.owns_client_handle(0x100));
+        assert_eq!(vf.record_client_alloc(0, G1, 0, 0x100, Ok(0)), Err(status::INVALID_CLIENT));
+        assert_eq!(vf.record_client_alloc(0, G1, 1, 0, Ok(0)), Err(status::INVALID_CLIENT));
+        assert_eq!(vf.record_client_alloc(999, G1, 1, 0x100, Ok(0)), Err(status::INVALID_ARGUMENT));
+        assert_eq!(vf.record_client_alloc(VF_CLIENTS_PER_GFID, G1, 1, 0x100, Ok(0)), Err(status::INVALID_ARGUMENT));
+        assert_eq!(vf.record_client_alloc(0, G1, 1, 0x100, Ok(status::NO_MEMORY.0)), Err(status::NO_MEMORY));
+        assert!(!vf.owns_client_handle(0x100));
+
+        assert_eq!(vf.record_client_alloc(0, G1, 7, 0x100, Err((ETIMEDOUT, true))), Err(status::TIMEOUT));
+        assert_eq!(vf.active_client(G1, 0x100), Err(status::INVALID_STATE));
+        assert_eq!(vf.record_client_alloc(0, G1, 8, 0x100, Ok(0)), Err(status::INVALID_STATE));
+        assert_eq!(vf.record_client_alloc(0, G1, 7, 0x100, Ok(0)), Ok(0));
+        assert_eq!(vf.record_client_alloc(0, G1, 7, 0x100, Ok(0)), Err(status::INVALID_STATE));
+        assert_eq!(vf.record_client_alloc(0, G1, 8, 0x101, Ok(0)), Err(status::INVALID_STATE));
+        assert_eq!(vf.record_client_alloc(1, G1, 7, 0x101, Ok(0)), Err(status::INVALID_STATE));
+        assert_eq!(vf.record_client_alloc(1, G1, 8, 0x100, Ok(0)), Err(status::INVALID_STATE));
+        assert!(vf.owns_client_handle(0x100) && !vf.owns_client_handle(0x101) && vf.active_client(G1, 0x100) == Ok(0));
+        assert_eq!((vf.firmware_client(G1, 7), vf.firmware_client(G1, 0)), (Ok(0x100), Err(status::INVALID_CLIENT)));
+        assert_eq!((vf.guest_client(G1, 0x100), vf.guest_client(G2, 0x100)), (7, 0));
+
+        let slot = vf.free_channel_slot(G1).unwrap();
+        let mut freed = None;
+        let mk_ch = |handle, rl, chid, method| VfChannel {
+            client: 0x100, handle, gfid: G1, runlist: rl, guest_chid: chid,
+            owned_method: method, owned_method_bytes: 0x1000, ..VfChannel::EMPTY
+        };
+        assert_eq!(
+            vf.record_channel_alloc(VF_CHANNELS_PER_GFID, mk_ch(1, 1, 2, 0x5000), Ok(0), |a, n| freed = Some((a, n))),
+            Err(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(freed, None);
+        assert_eq!(
+            vf.record_channel_alloc(slot, mk_ch(0, 1, 2, 0x5500), Ok(0), |a, n| freed = Some((a, n))),
+            Err(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(freed, None);
+        assert_eq!(
+            vf.record_channel_alloc(slot, mk_ch(1, 1, 2, 0x6000), Err((ETIMEDOUT, false)), |a, n| freed = Some((a, n))),
+            Err(status::TIMEOUT)
+        );
+        assert_eq!(freed, Some((0x6000, 0x1000)));
+        assert_eq!(
+            vf.record_channel_alloc(slot, mk_ch(2, 1, 3, 0x7000), Err((ETIMEDOUT, true)), |_, _| panic!("must retain")),
+            Err(status::TIMEOUT)
+        );
+        assert_eq!((vf.channels[slot].phase, vf.channels[slot].lifetime), (VfChannelPhase::Retiring, RmObjectLifetime::AllocUnconfirmed));
+        freed = None;
+        assert_eq!(
+            vf.record_channel_alloc(slot, mk_ch(3, 1, 4, 0x8000), Ok(0), |a, n| freed = Some((a, n))),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!((freed, vf.channels[slot].handle), (None, 2));
+        let slot2 = vf.free_channel_slot(G1).unwrap();
+        assert_ne!(slot2, slot);
+        assert_eq!(vf.record_channel_alloc(slot2, mk_ch(3, 1, 4, 0x8000), Ok(0), |_, _| panic!("must retain")), Ok(()));
+
+        let tok = vf.channels[slot2].work_submit_token();
+        assert!(vf.channel_for_token(G1, tok).is_none());
+        vf.slots[G1] = ready_slot();
+        assert_eq!(vf.channel_for_token(G1, tok).unwrap().handle, 3);
+        assert!(vf.channel_for_token(G2, tok).is_none());
+        assert_eq!(vf.runlists_for_free(&vf.clients[0], 3), 1 << 1);
+        assert_eq!(vf.confirm_free(999, 0x100, Ok(0)), status::INVALID_CLIENT);
+        assert_eq!(vf.confirm_free(0, 3, Err((ETIMEDOUT, true))), status::TIMEOUT);
+        assert_eq!(vf.confirm_free(0, 3, Ok(status::INVALID_OBJECT_HANDLE.0)), NvStatus::OK);
+        let slot3 = vf.free_channel_slot(G1).unwrap();
+        let mut ch4 = mk_ch(4, 1, 5, 0x9000);
+        ch4.parent = 0x40;
+        assert_eq!(vf.record_channel_alloc(slot3, ch4, Ok(0), |_, _| panic!("must retain")), Ok(()));
+        let tok3 = vf.channels[slot3].work_submit_token();
+        assert_eq!(vf.channel_for_token(G1, tok3).unwrap().handle, 4);
+        assert_eq!(vf.confirm_free(0, 0x40, Ok(0)), NvStatus::OK);
+        assert!(vf.channel_for_token(G1, tok3).is_none());
+        let slot4 = vf.free_channel_slot(G1).unwrap();
+        assert_eq!(vf.record_channel_alloc(slot4, mk_ch(5, 1, 5, 0xa000), Ok(0), |_, _| panic!("must retain")), Ok(()));
+        assert_eq!(vf.channel_for_token(G1, tok3).unwrap().handle, 5);
+        let slot5 = vf.free_channel_slot(G1).unwrap();
+        assert_eq!(vf.record_channel_alloc(slot5, mk_ch(6, 1, 5, 0xb000), Ok(0), |_, _| panic!("must retain")), Err(status::INVALID_STATE));
+        assert_eq!(vf.confirm_free(0, 0x100, Err((ETIMEDOUT, true))), status::TIMEOUT);
+        assert!(vf.channel_for_token(G1, tok).is_none());
+
+        let mut released = 0u32;
+        vf.release_clients(|h| released = h);
+        assert_eq!((released, vf.owns_client_handle(0x100)), (0x100, false));
+    }
+
+    #[test]
+    fn runlist_programming_and_publish_vmmu() {
+        struct MockIo { cfg100: u32, cfg10x: u32, fail_write: Option<u32>, writes: Vec<(u32, u32)> }
+        impl RegisterIo for MockIo {
+            fn read32(&mut self, off: u32) -> Result<u32, NvStatus> {
+                match off {
+                    0x1280 => Ok(self.cfg100),
+                    0x1300 => Ok(self.cfg10x),
+                    _ => Ok((512 << 22) | 1),
+                }
+            }
+            fn write32(&mut self, off: u32, val: u32) -> Result<(), NvStatus> {
+                if self.fail_write == Some(off) { return Err(status::INVALID_STATE); }
+                self.writes.push((off, val));
+                Ok(())
+            }
+        }
+        assert_eq!((runlist_capacity(0), runlist_capacity(0x8000_007f), runlist_capacity(0x1fff)), (2048, 128, 8192));
+
+        let mut io = MockIo { cfg100: 0x8000_01ff, cfg10x: 0, fail_write: None, writes: Vec::new() };
+        let mut rl = VfRunlist::EMPTY;
+        assert_eq!(program_runlist_gfid(&mut io, &mut rl, G1), Err(status::INVALID_STATE));
+        rl.pri = 0x1000;
+        assert_eq!(runlist_config(&mut io, &rl), Ok((0x1280, 0x8000_01ff)));
+        for fault in [u32::MAX, 0xbad0_0000] {
+            io.cfg10x = fault;
+            assert_eq!(runlist_config(&mut io, &rl), Ok((0x1280, 0x8000_01ff)));
+        }
+        io.cfg100 = 0;
+        assert_eq!(runlist_config(&mut io, &rl), Err(status::INVALID_STATE));
+        io.cfg10x = 0;
+        io.cfg100 = 0x8000_007f;
+        assert_eq!(program_runlist_gfid(&mut io, &mut rl, G1), Err(status::INSUFFICIENT_RESOURCES));
+        assert_eq!((rl.config_reg, io.writes.len()), (0, 0));
+
+        io.cfg100 = 0;
+        io.fail_write = Some(0x1304);
+        assert_eq!(program_runlist_gfid(&mut io, &mut rl, G1), Err(status::INVALID_STATE));
+        assert_eq!((rl.config_reg, rl.configured_gfids), (0x1300, 0));
+        assert_eq!(io.writes, vec![(0x1300, 0x8000_0000 | (PF_CHIDS - 1))]);
+        io.fail_write = None;
+        assert_eq!(program_runlist_gfid(&mut io, &mut rl, G1), Ok(()));
+        assert_eq!(io.writes[1], (0x1304, 0x8000_0000 | (PF_CHIDS << 16) | (VF_CHIDS - 1)));
+        assert_eq!(rl.restore_gfid(&mut io, G1, true), Ok(()));
+        assert_eq!(rl.config_reg, 0);
+
+        let geo = ready_slot().geometry;
+        for inv in [Err(ETIMEDOUT), Ok(())] {
+            let mut vf = empty_session();
+            vf.slots[G1] = VfVmmuSlot {
+                base: 4 * geo.segment_bytes(), bytes: geo.segment_bytes(),
+                scrub_flush_pending: true, ready: false, ..ready_slot()
+            };
+            vf.record_runlist(0, 0x1000, 0);
+            vf.runlists[0].config_reg = 0x1300;
+            vf.record_runlist(0, 0x1800, 0);
+            assert_eq!((vf.runlists[0].pri, vf.runlists[0].config_reg), (0x1000, 0x1300));
+            vf.runlists[0].config_reg = 0;
+            vf.record_runlist(0, 0x1800, 0);
+            assert_eq!(vf.runlists[0].pri, 0x1800);
+            vf.record_runlist(0, 0x1000, 0);
+            let mut vio = MockIo { cfg100: 0, cfg10x: 0, fail_write: None, writes: Vec::new() };
+            assert_eq!(vf.publish_vmmu(&mut vio, G1, || Err(ETIMEDOUT), || Ok(())), false);
+            assert!(!vf.slots[G1].vmmu_started && vf.slots[G1].scrub_flush_pending);
+            assert_eq!(vf.publish_vmmu(&mut vio, G1, || Ok(()), || inv), inv.is_ok());
+            assert_eq!((vf.slots[G1].ready, vf.runlists[0].configured_gfids != 0), (inv.is_ok(), inv.is_ok()));
+            if inv.is_ok() {
+                vf.record_runlist(0, 0x3000, 0);
+                assert_eq!(vf.runlists[0].pri, 0x1000);
+                vf.record_runlist(1, 0x2000, 0);
+                assert!(vf.slot(G1).is_none());
+                vio.fail_write = Some(0x2304);
+                assert!(!vf.publish_vmmu(&mut vio, G1, || Ok(()), || Ok(())));
+                assert!(vf.slot(G1).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn vf_params_and_guest_top_translation_enforce_bounds_and_collisions() {
+        let mut raw = [0u8; 12];
+        let mut p = VfParams(&mut raw);
+        assert_eq!((p.put_u32(0, 0x1122_3344), p.put_u64(4, 0x0102_0304_0506_0708)), (Ok(()), Ok(())));
+        assert_eq!((p.u32(0), p.u64(4), p.bytes().len()), (Ok(0x1122_3344), Ok(0x0102_0304_0506_0708), 12));
+        for bad in [9, usize::MAX] {
+            assert_eq!((p.u32(bad), p.put_u32(bad, 1)), (Err(status::INVALID_PARAM_STRUCT), Err(status::INVALID_PARAM_STRUCT)));
+        }
+        assert_eq!((p.u64(5), p.put_u64(usize::MAX, 1), p.field(12, 1)),
+            (Err(status::INVALID_PARAM_STRUCT), Err(status::INVALID_PARAM_STRUCT), Err(status::INVALID_PARAM_STRUCT)));
+
+        let mut vf = empty_session();
+        assert_eq!((vf.record_client_alloc(0, G1, 0x10, 0x100, Ok(0)), vf.record_client_alloc(1, G1, 0x20, 0x200, Ok(0))), (Ok(0), Ok(1)));
+        let mut top = [0u8; 20];
+        let words = |b: &[u8]| [rd32(b, 0), rd32(b, 4), rd32(b, 8), rd32(b, 12), rd32(b, 16)];
+        for (i, v) in [0x10, 0x10, 0x10, 0x20, 0x20].into_iter().enumerate() { wr32(&mut top, i * 4, v); }
+        for (esc, short, expected) in [
+            (0x29, 8, [0x100, 0x100, 0x100, 0x20, 0x20]), (0x2b, 8, [0x100, 0x100, 0x100, 0x20, 0x20]),
+            (0x2a, 4, [0x100, 0x100, 0x10, 0x20, 0x20]), (0x34, 16, [0x100, 0x100, 0x10, 0x200, 0x200]),
+            (0x99, 0, [0x100, 0x10, 0x10, 0x20, 0x20]),
+        ] {
+            assert_eq!(GuestTop::resolve(&vf, G1, esc, &top[..short]), Err(status::INVALID_PARAM_STRUCT));
+            let gt = GuestTop::resolve(&vf, G1, esc, &top).unwrap();
+            assert_eq!(gt.apply(&mut top), Ok(()));
+            assert_eq!(words(&top), expected);
+            assert_eq!(gt.restore(&mut top), Ok(()));
+            assert_eq!(words(&top), [0x10, 0x10, 0x10, 0x20, 0x20]);
+            if short > 0 {
+                let mut trunc = top[..short].to_vec();
+                assert_eq!((gt.apply(&mut trunc), gt.restore(&mut trunc)), (Err(status::INVALID_PARAM_STRUCT), Err(status::INVALID_PARAM_STRUCT)));
+                assert_eq!(trunc, top[..short]);
+            }
+        }
+        wr32(&mut top, 4, 0x100);
+        assert_eq!(GuestTop::resolve(&vf, G1, 0x2a, &top), Err(status::INVALID_OBJECT_HANDLE));
+        wr32(&mut top, 4, 0x77);
+        wr32(&mut top, 16, 0x200);
+        assert_eq!(GuestTop::resolve(&vf, G1, 0x34, &top), Err(status::INVALID_OBJECT_HANDLE));
+        wr32(&mut top, 12, 0x99);
+        assert_eq!(GuestTop::resolve(&vf, G1, 0x34, &top), Err(status::INVALID_CLIENT));
+    }
+
+    #[test]
+    fn names_embedded_fields_root_checks_and_confirming_pd_control() {
+        assert_eq!((names_client(0x10, 0x10, 0x100), names_client(0x55, 0x10, 0x100)), (Ok(true), Ok(false)));
+        assert_eq!((names_client(0x100, 0x10, 0x100), names_client(0, 0, 0x100)), (Err(status::INVALID_OBJECT_HANDLE), Err(status::INVALID_CLIENT)));
+        assert_eq!((check_new_object_name(0x10, 0x10, 0x100), check_new_object_name(0x100, 0x10, 0x100), check_new_object_name(0x55, 0x10, 0x100)),
+            (Err(status::INSERT_DUPLICATE_NAME), Err(status::INVALID_OBJECT_HANDLE), Ok(())));
+
+        let mut top = [0u8; 16];
+        wr32(&mut top, 8, 0x2080_012b);
+        wr32(&mut top, 12, 0x80);
+        assert_eq!((embedded_client_fields(0x2a, &top), embedded_client_fields(0x2b, &top)),
+            (vf_client_fields::control_fields(0x2080_012b), vf_client_fields::alloc_fields(0x80)));
+        assert_eq!((embedded_client_fields(0x2a, &top[..8]), embedded_client_fields(0x2b, &top[..12]), embedded_client_fields(0x29, &top)),
+            (ClientFields::EMPTY, ClientFields::EMPTY, ClientFields::EMPTY));
+
+        let mut vf = empty_session();
+        assert_eq!(vf.record_client_alloc(0, G1, 0x10, 0x100, Ok(0)), Ok(0));
+        assert!(!allocates_root(&top) && !allocates_root(&top[..12]));
+        for class in [0, 1, 0x41] {
+            for (off, v) in [(0, 0x20), (4, 0), (8, 0), (12, class)] { wr32(&mut top, off, v); }
+            assert!(allocates_root(&top));
+            assert_eq!(check_root_shape(&mut top), Ok(()));
+            assert_eq!(rd32(&top, 8), 0x20);
+        }
+        assert_eq!(check_root_shape(&mut top[..8]), Err(status::INVALID_PARAM_STRUCT));
+        wr32(&mut top, 0, 0);
+        assert_eq!(check_root_shape(&mut top), Err(status::INVALID_CLIENT));
+        wr32(&mut top, 0, 0x20);
+        assert_eq!((check_new_root(&vf, G1, &top), check_new_root(&vf, G1, &top[..4])), (Ok(()), Err(status::INVALID_PARAM_STRUCT)));
+        wr32(&mut top, 4, 0x55);
+        assert_eq!(check_new_root(&vf, G1, &top), Err(status::OBJECT_NOT_FOUND));
+        wr32(&mut top, 0, 0x10);
+        assert_eq!(check_new_root(&vf, G1, &top), Err(status::INSERT_DUPLICATE_NAME));
+
+        let (mut ctrl, mut set_p, mut unset_p) = ([0u8; 12], [0u8; 32], [0u8; 8]);
+        for (off, v) in [(0, 0x10), (4, 0x80), (8, CTRL_CMD_DMA_SET_PAGE_DIRECTORY)] { wr32(&mut ctrl, off, v); }
+        wr32(&mut set_p, 0x10, 0x30); wr32(&mut set_p, 0x14, 5); wr32(&mut unset_p, 0x00, 0x30);
+        assert!(!is_confirming_page_directory_control(&vf, G1, 0x2a, &ctrl, &set_p));
+        vf.slots[G1].page_directory_hold = Some(VfPageDirectoryHold {
+            client: 0x100, device: 0x80, vaspace: 0x30, all_channels: false, ch_id: 5, late_reply: None, free_pending: false,
+        });
+        assert!(is_confirming_page_directory_control(&vf, G1, 0x2a, &ctrl, &set_p));
+        assert!(!is_confirming_page_directory_control(&vf, G1, 0x2b, &ctrl, &set_p)
+            && !is_confirming_page_directory_control(&vf, G1, 0x2a, &ctrl[..8], &set_p)
+            && !is_confirming_page_directory_control(&vf, G1, 0x2a, &ctrl, &set_p[..28]));
+        wr32(&mut set_p, 0x14, 6);
+        assert!(!is_confirming_page_directory_control(&vf, G1, 0x2a, &ctrl, &set_p));
+        wr32(&mut set_p, 0x0c, SET_PAGE_DIRECTORY_FLAGS_ALL_CHANNELS);
+        assert!(is_confirming_page_directory_control(&vf, G1, 0x2a, &ctrl, &set_p));
+        wr32(&mut ctrl, 8, CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY);
+        assert!(is_confirming_page_directory_control(&vf, G1, 0x2a, &ctrl, &unset_p)
+            && !is_confirming_page_directory_control(&vf, G1, 0x2a, &ctrl, &unset_p[..4]));
+        wr32(&mut ctrl, 0, 0x99);
+        assert!(!is_confirming_page_directory_control(&vf, G1, 0x2a, &ctrl, &unset_p));
     }
 }

@@ -1,5 +1,6 @@
 """reload_stage1.sh installs and loads nvidia_rs_dma_retention.ko with the nvidia_rs.ko that imports from it."""
 import os
+from pathlib import Path
 import shutil
 import unittest
 
@@ -73,7 +74,8 @@ class ReloadHelperTests(unittest.TestCase):
 
         def after(work):
             installed = work / "modules" / os.uname().release / "updates/nvidia-rs"
-            self.installed = {path.name: path.read_bytes() for path in installed.iterdir()}
+            self.installed = {path.name: path.readlink() if path.is_symlink() else path.read_bytes()
+                              for path in installed.iterdir()}
 
         sysfs = {}
         for name in loaded:
@@ -220,6 +222,7 @@ class ReloadHelperTests(unittest.TestCase):
         for case, installed, new, refused in (
                 ("needed", apart, helper(0x2), True),
                 ("needed, unreadable", {**apart, keep: b"?"}, helper(0x2), True),
+                ("needed, a link to nothing", {**apart, keep: Path("gone.ko")}, helper(0x2), True),
                 ("needed, no core", {name: text for name, text in apart.items() if name != "nvidia_rs.ko"}, helper(0x2), True),
                 ("needed, and fits", apart, helper(0x1) + b"\0", False),
                 ("outdated", {**apart, "nvidia_rs.ko": core("nvdriver_pci_b", 0xA)}, helper(0x2), False),

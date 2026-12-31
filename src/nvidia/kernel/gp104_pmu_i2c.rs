@@ -22,9 +22,9 @@ use nv_rs_core::{
         acr_unload, acr_wpr_region,
         firmware_pack::Pack,
         firmware_unpack::{self, Limits, Workspace},
-        gp104_gr_boot, gp106_acr, gp106_acr_verify, gp106_sec2_boot, gp106_sec2_control,
-        gp106_sec2_inputs, gp106_sec2_run, gp106_upload, gp106_wpr, gr_golden, gr_level,
-        legacy_hal,
+        gp104_gr_boot, gp106_acr, gp106_acr_verify, gp106_gr_init, gp106_sec2_boot,
+        gp106_sec2_control, gp106_sec2_inputs, gp106_sec2_run, gp106_upload, gp106_wpr,
+        gr_golden, gr_level, legacy_hal,
         lsf_entry::AllocationRequest, nvdec_hs_run as flcn, pmu_bar2,
         pmu_events, pmu_fbq,
         pmu_i2c::{self, CarveLayout, PMU_PT_PAGES, WPR_BYTES},
@@ -54,6 +54,16 @@ const NOTE_PMU_I2C_STAGE: u32 = 0x5049_0001;
 const NOTE_PMU_I2C_DETAIL: u32 = 0x5049_0002;
 const NOTE_STAGE_GP104_GR_WPR: u32 = 0x02;
 const NOTE_STAGE_GP104_GR_INIT: u32 = 0x03;
+const NOTE_STAGE_GP104_GR_FALCONS: u32 = 0x04;
+const NOTE_STAGE_GP104_FECS_READY: u32 = 0x05;
+const NOTE_STAGE_GP104_GR_GOLDEN: u32 = 0x06;
+const FECS_SCTL: u32 = 0x0040_9240;
+const GPCCS_SCTL: u32 = 0x0041_a240;
+const NV_UFLUSH_FB_FLUSH: u32 = 0x0007_0000;
+const GOLDEN_VA: u64 = pmu_bar2::VA_START;
+const GOLDEN_BUNDLE_VA: u64 = GOLDEN_VA + pmu_i2c::GOLDEN_CTX_MAX_BYTES as u64;
+const GOLDEN_PAGEPOOL_VA: u64 = GOLDEN_BUNDLE_VA + pmu_i2c::GOLDEN_BUNDLE_BYTES;
+const GOLDEN_ATTRIB_VA: u64 = GOLDEN_PAGEPOOL_VA + pmu_i2c::GOLDEN_PAGEPOOL_BYTES;
 
 const PMU_SURF_BYTES: u32 = 0x20_7a00;
 const PMU_SURF_ALLOC_BYTES: u64 = 0x20_8000;
@@ -122,19 +132,32 @@ fn encode_vram_pdb_words(root_pdb: u64) -> (u32, u32) {
     (pdb_lo, pdb_hi)
 }
 
-fn wait_mmu_control_mask(guard: &mut LockedGpuRegisters, mask: u32) -> Result<(), NvStatus> {
-    for _ in 0..50_000 {
-        let ctrl = guard.read(MMU_CONTROL).map_err(|_| NvStatus(0xffff))?;
-        if !legacy_hal::readable_u32(ctrl) {
-            return Err(NvStatus(0xffff));
+fn invalidate_pascal_mmu_pdb<R: RegisterIo>(
+    io: &mut R,
+    root_pdb: u64,
+    trigger: u32,
+) -> Result<(), i32> {
+    let poll = |io: &mut R, mask: u32| -> Result<(), i32> {
+        for _ in 0..50_000 {
+            let v = io.read32(MMU_CONTROL).unwrap_or(u32::MAX);
+            if !legacy_hal::readable_u32(v) {
+                return Err(-5);
+            }
+            if v & mask != 0 {
+                return Ok(());
+            }
+            // SAFETY: thread-safe busy-wait delay helper.
+            unsafe { nv_rs_os_busy_us(1) };
         }
-        if (ctrl & mask) != 0 {
-            return Ok(());
-        }
-        // SAFETY: thread-safe busy-wait delay helper.
-        unsafe { nv_rs_os_busy_us(1) };
-    }
-    Err(NvStatus(0x65))
+        Err(-110)
+    };
+    let (pdb_val, pdb_hi) = encode_vram_pdb_words(root_pdb);
+    poll(io, MMU_CONTROL_QUEUE_MASK)?;
+    io.write32(MMU_INVALIDATE_PDB, pdb_val)
+        .and_then(|_| io.write32(MMU_INVALIDATE_PDB_HIGH, pdb_hi))
+        .and_then(|_| io.write32(MMU_INVALIDATE, trigger))
+        .map_err(|_| -5)?;
+    poll(io, MMU_CONTROL_ACK_BIT)
 }
 
 fn invalidate_mmu_space(
@@ -142,18 +165,13 @@ fn invalidate_mmu_space(
     root_pdb: u64,
     trigger: u32,
 ) -> Result<(), NvStatus> {
-    let (pdb_val, pdb_hi) = encode_vram_pdb_words(root_pdb);
-    wait_mmu_control_mask(guard, MMU_CONTROL_QUEUE_MASK)?;
-    guard
-        .write(MMU_INVALIDATE_PDB, pdb_val)
-        .map_err(|_| NvStatus(0xffff))?;
-    guard
-        .write(MMU_INVALIDATE_PDB_HIGH, pdb_hi)
-        .map_err(|_| NvStatus(0xffff))?;
-    guard
-        .write(MMU_INVALIDATE, trigger)
-        .map_err(|_| NvStatus(0xffff))?;
-    wait_mmu_control_mask(guard, MMU_CONTROL_ACK_BIT)
+    invalidate_pascal_mmu_pdb(&mut Bus(guard), root_pdb, trigger).map_err(|e| {
+        if e == -110 {
+            NvStatus(0x65)
+        } else {
+            NvStatus(0xffff)
+        }
+    })
 }
 
 struct AcrIo<'a> {
@@ -238,87 +256,52 @@ impl acr_wpr_region::Services for AcrIo<'_> {
     }
 }
 
-fn encode_pmu_page_tables(pages: &mut [u8], layout: &CarveLayout) -> Result<(), NvStatus> {
-    let page_bytes = K4 as usize;
-    if pages.len() < PMU_PT_PAGES * page_bytes {
+fn encode_pascal_v2_inst_and_pds(
+    pages: &mut [u8],
+    base_phys: u64,
+    va_start: u64,
+    pt_count: usize,
+    wfi_ptr: Option<u64>,
+) -> Result<(), NvStatus> {
+    let pb = K4 as usize;
+    let total = 5usize
+        .checked_add(pt_count)
+        .and_then(|n| n.checked_mul(pb))
+        .ok_or(NvStatus::INVALID_ARGUMENT)?;
+    if va_start & 0x1f_ffff != 0
+        || ((va_start >> 21) & 0xff).saturating_add(pt_count as u64) > 256
+        || pages.len() < total
+    {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    nv_rs_core::le::idx::zero(pages);
-    let inst_root = layout.pmu_page(1);
-    let pd2 = layout.pmu_page(2);
-    let pd1 = layout.pmu_page(3);
-    let pd0 = layout.pmu_page(4);
-    let pt0 = layout.pmu_page(5);
-    let pt1 = layout.pmu_page(6);
-
-    let put64 = |buf: &mut [u8], page_idx: usize, offset: usize, val: u64| {
-        let base = page_idx * page_bytes + offset;
-        nv_rs_core::le::idx::put_u64(buf, base, val);
+    nv_rs_core::le::idx::zero(&mut pages[..total]);
+    let pp = |i: usize| base_phys + (i as u64) * K4;
+    let put64 = |b: &mut [u8], p: usize, off: usize, v: u64| {
+        nv_rs_core::le::idx::put_u64(b, p * pb + off, v)
     };
-
-    // Level 0..2 directories covering VA `PMU_VA_START` (`0x400_0000`).
-    put64(
-        pages,
-        1,
-        bar2_setup::entry_offset(0, PMU_VA_START) as usize,
-        bar2_setup::directory_pointer(pd2),
-    );
-    put64(
-        pages,
-        2,
-        bar2_setup::entry_offset(1, PMU_VA_START) as usize,
-        bar2_setup::directory_pointer(pd1),
-    );
-    put64(
-        pages,
-        3,
-        bar2_setup::entry_offset(2, PMU_VA_START) as usize,
-        bar2_setup::directory_pointer(pd0),
-    );
-    // PD0 holds dual 8-byte PDEs; small 4K table pointer lives at +8 inside the 16-byte slot.
-    let va_pt1 = PMU_VA_START + 512 * K4;
-    put64(
-        pages,
-        4,
-        bar2_setup::entry_offset(3, PMU_VA_START) as usize + 8,
-        bar2_setup::directory_pointer(pt0),
-    );
-    put64(
-        pages,
-        4,
-        bar2_setup::entry_offset(3, va_pt1) as usize + 8,
-        bar2_setup::directory_pointer(pt1),
-    );
-
-    let surf_pages = (u64::from(PMU_SURF_BYTES)).div_ceil(K4);
-    for p in 0..surf_pages {
-        let va = PMU_VA_START + p * K4;
-        let pt_page_idx = if p < 512 { 5 } else { 6 };
-        let entry = nv_rs_core::mmu::encode_pte(
-            Architecture::Pascal,
-            Pte {
-                address: layout.pmu_surface() + p * K4,
-                aperture: Aperture::Video,
-                protection: Protection::ReadWriteAtomic,
-                cached: true,
-                access_counters_disabled: false,
-            },
-            K4,
-        )
-        .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+    for l in 0..3usize {
         put64(
             pages,
-            pt_page_idx,
-            bar2_setup::entry_offset(4, va) as usize,
-            entry,
+            l + 1,
+            bar2_setup::entry_offset(l, va_start) as usize,
+            bar2_setup::directory_pointer(pp(l + 2)),
         );
     }
-
-    // Instance block (`pages[0]`) with Pascal GMMU V2 PDB at 0x200..0x208.
+    for pt in 0..pt_count {
+        put64(
+            pages,
+            4,
+            bar2_setup::entry_offset(3, va_start + (pt as u64) * 512 * K4) as usize + 8,
+            bar2_setup::directory_pointer(pp(5 + pt)),
+        );
+    }
     put64(pages, 0, 0x208, pmu_bar2::VA_LIMIT);
-    let pdb = ramin::encode_pdb(
+    if let Some(wfi) = wfi_ptr {
+        put64(pages, 0, 0x210, wfi);
+    }
+    ramin::encode_pdb(
         Some(ramin::RootDescriptor {
-            dma_address: inst_root,
+            dma_address: pp(1),
             aperture: ramin::Aperture::Video,
             volatile: false,
         }),
@@ -329,10 +312,60 @@ fn encode_pmu_page_tables(pages: &mut [u8], layout: &CarveLayout) -> Result<(), 
             big_page_64k: true,
         },
     )
-    .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-    pdb.apply_unpublished(&mut pages[..page_bytes])
+    .and_then(|pdb| pdb.apply_unpublished(&mut pages[..pb]))
+    .map_err(|_| NvStatus::INVALID_ARGUMENT)
+}
+
+fn map_pascal_4k_range(
+    pages: &mut [u8],
+    va_base: u64,
+    pt_start: usize,
+    phys: u64,
+    page_count: u64,
+) -> Result<(), NvStatus> {
+    let pt_pages = usize::try_from(page_count.div_ceil(512)).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+    let need = 5usize
+        .checked_add(pt_start)
+        .and_then(|n| n.checked_add(pt_pages))
+        .and_then(|n| n.checked_mul(K4 as usize))
+        .ok_or(NvStatus::INVALID_ARGUMENT)?;
+    if va_base & 0x1f_ffff != 0 || pages.len() < need {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    for p in 0..page_count {
+        let entry = nv_rs_core::mmu::encode_pte(
+            Architecture::Pascal,
+            Pte {
+                address: phys + p * K4,
+                aperture: Aperture::Video,
+                protection: Protection::ReadWriteAtomic,
+                cached: true,
+                access_counters_disabled: false,
+            },
+            K4,
+        )
         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        nv_rs_core::le::idx::put_u64(
+            pages,
+            (5 + pt_start + (p / 512) as usize) * K4 as usize
+                + bar2_setup::entry_offset(4, va_base + p * K4) as usize,
+            entry,
+        );
+    }
     Ok(())
+}
+
+fn encode_pmu_page_tables(pages: &mut [u8], layout: &CarveLayout) -> Result<(), NvStatus> {
+    encode_pascal_v2_inst_and_pds(pages, layout.pmu_page(0), PMU_VA_START, 2, None)?;
+    map_pascal_4k_range(pages, PMU_VA_START, 0, layout.pmu_surface(), u64::from(PMU_SURF_BYTES).div_ceil(K4))
+}
+
+fn encode_golden_page_tables(pages: &mut [u8], golden_base: u64, main_ctx_bytes: u32) -> Result<(), NvStatus> {
+    if main_ctx_bytes == 0 || main_ctx_bytes > pmu_i2c::GOLDEN_CTX_MAX_BYTES || main_ctx_bytes & 3 != 0 { return Err(NvStatus::INVALID_ARGUMENT); }
+    encode_pascal_v2_inst_and_pds(pages, golden_base, GOLDEN_VA, pmu_i2c::GOLDEN_PT_PAGES - 5, Some((GOLDEN_VA & !0xfff) | 0x4))?;
+    map_pascal_4k_range(pages, GOLDEN_VA, 0, golden_base + pmu_i2c::GOLDEN_CTX_OFFSET, u64::from(main_ctx_bytes).div_ceil(K4))?;
+    let cb = pmu_i2c::GOLDEN_BUNDLE_BYTES + pmu_i2c::GOLDEN_PAGEPOOL_BYTES + pmu_i2c::GOLDEN_ATTRIB_ALLOC_BYTES;
+    map_pascal_4k_range(pages, GOLDEN_BUNDLE_VA, 1, golden_base + pmu_i2c::GOLDEN_BUNDLE_OFFSET, cb.div_ceil(K4))
 }
 
 struct PmuIo<'a> {
@@ -704,7 +737,7 @@ pub(crate) fn reconcile_recovery(
         return Ok(());
     }
     let pci = lease.pci_token();
-    let (need_wpr_unload, wpr_has_gr, sec2_root, fuse_word) = {
+    let (need_wpr_unload, wpr_has_gr, keep_pgraph_enabled, sec2_root, fuse_word) = {
         // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
         let mut guard = unsafe { lease.lock_register_io() }?;
         guard.check_or_claim_gp104_recovery()?;
@@ -734,8 +767,14 @@ pub(crate) fn reconcile_recovery(
                 return clear_wpr_and_reconcile_pgraph(guard, lease);
             }
             Ok(Ok(_)) if owned_obligation => {
+                if rec.wpr_has_gr_clients() {
+                    quiesce_pgraph_for_recovery(&mut guard)?;
+                }
+                let rec = guard.gp104_pmu_i2c_recovery();
+                let keep_enabled =
+                    rec.pgraph_restore_enabled() || rec.pgraph_restore_reset_enabled();
                 let fuse = guard.read(flcn::REG_10AC08).unwrap_or(0);
-                (true, rec.wpr_has_gr_clients(), rec.sec2_root, fuse)
+                (true, rec.wpr_has_gr_clients(), keep_enabled, rec.sec2_root, fuse)
             }
             Ok(Ok(_)) => {
                 // Pre-existing/foreign locked WPR1 that this driver did not
@@ -762,7 +801,15 @@ pub(crate) fn reconcile_recovery(
         })?;
         let pack = loaded.pack().map_err(|_| -22)?;
         let unload_ok = matches!(
-            run_acr_unload(lease, pci, sec2_root, &pack, fuse_word, wpr_has_gr, false),
+            run_acr_unload(
+                lease,
+                pci,
+                sec2_root,
+                &pack,
+                fuse_word,
+                wpr_has_gr,
+                keep_pgraph_enabled,
+            ),
             Ok((NvStatus::OK, 0, Some(r1))) if is_wpr_unlocked(r1)
         );
         finish_wpr_unload_recovery(lease, unload_ok, wpr_has_gr)?;
@@ -1109,6 +1156,7 @@ fn apply_pgraph_restore(rec: &mut crate::gpu::Gp104PmuI2cRecovery, restore: Pgra
 #[repr(C)]
 struct SessionInner {
     layout: CarveLayout,
+    golden_base: Option<u64>,
     transport: pmu_fbq::Transport,
     pramin: pramin::Window,
     cmd_buf: HeapBuf,
@@ -1218,9 +1266,10 @@ impl Session {
                 StartError::Clean(-22)
             });
         }
-        let Some(layout) = retired_pages
-            .and_then(|pages| CarveLayout::from_vram(probed_vram, vram_bytes, pages, reserved_ranges))
-        else {
+        let Some((layout, pages)) = retired_pages.and_then(|pages| {
+            CarveLayout::from_vram(probed_vram, vram_bytes, pages, reserved_ranges)
+                .map(|layout| (layout, pages))
+        }) else {
             // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
             unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, 0x12) };
             return Err(if prior_unresolved {
@@ -1229,6 +1278,13 @@ impl Session {
                 StartError::Clean(-28)
             });
         };
+        let is_gp104_gr =
+            lease.boot().is_ok_and(|b| is_gp104_boot0(b.boot0)) && wpr_blob::has_any_gp104_gr_record(pack);
+        // The golden carve is only required when GR clients are staged; `boot_gr_init` refuses a
+        // missing carve (-28) at that point, so debug-fused packs that stage PMU and SEC2 only still start.
+        let golden_base = is_gp104_gr
+            .then(|| layout.golden_base(vram_bytes, pages, reserved_ranges))
+            .flatten();
 
         let mut storage = HeapBuf::alloc(mem::size_of::<SessionInner>()).ok_or(
             if prior_unresolved {
@@ -1256,6 +1312,7 @@ impl Session {
         // writing every field individually initializes `SessionInner` in place without stack-copy `memcpy`.
         unsafe {
             (&raw mut (*inner).layout).write(layout);
+            (&raw mut (*inner).golden_base).write(golden_base);
             (&raw mut (*inner).transport).write(pmu_fbq::Transport::default());
             (*inner).transport.set_pascal_command_heads();
             (&raw mut (*inner).pramin).write(pramin::Window::new());
@@ -1307,7 +1364,7 @@ impl Session {
         prior_unresolved: bool,
     ) -> Result<(), StartError> {
         let pci = lease.pci_token();
-        let (sec2_root, owned_stale_wpr, wpr_has_gr, fuse_word) = {
+        let (sec2_root, owned_stale_wpr, wpr_has_gr, keep_pgraph_enabled, fuse_word) = {
             // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
             let mut guard = unsafe { lease.lock_register_io() }.map_err(|e| {
                 if prior_unresolved || !lease.gp104_pmu_i2c_recovery().is_clean() {
@@ -1372,11 +1429,17 @@ impl Session {
                     }
                     reconcile_pgraph_restore_under_guard(&mut guard)
                         .map_err(StartError::Unresolved)?;
-                    (sec2_root, false, false, 0)
+                    (sec2_root, false, false, false, 0)
                 }
                 ExistingWpr::OwnedLocked => {
+                    if rec.wpr_has_gr_clients() {
+                        quiesce_pgraph_for_recovery(&mut guard).map_err(StartError::Unresolved)?;
+                    }
+                    let rec = guard.gp104_pmu_i2c_recovery();
+                    let keep_enabled =
+                        rec.pgraph_restore_enabled() || rec.pgraph_restore_reset_enabled();
                     let fuse = guard.read(flcn::REG_10AC08).unwrap_or(0);
-                    (sec2_root, true, rec.wpr_has_gr_clients(), fuse)
+                    (sec2_root, true, rec.wpr_has_gr_clients(), keep_enabled, fuse)
                 }
                 ExistingWpr::ForeignLocked => {
                     reconcile_pgraph_restore_under_guard(&mut guard)
@@ -1393,7 +1456,15 @@ impl Session {
         };
         if owned_stale_wpr {
             let unload_ok = matches!(
-                run_acr_unload(lease, pci, sec2_root, pack, fuse_word, wpr_has_gr, false),
+                run_acr_unload(
+                    lease,
+                    pci,
+                    sec2_root,
+                    pack,
+                    fuse_word,
+                    wpr_has_gr,
+                    keep_pgraph_enabled,
+                ),
                 Ok((NvStatus::OK, 0, Some(r1))) if is_wpr_unlocked(r1)
             );
             finish_wpr_unload_recovery(lease, unload_ok, wpr_has_gr)
@@ -1499,7 +1570,7 @@ impl Session {
     /// generic bootloader (`0x11432e0`) so WPR1 is released cleanly.
     #[inline(never)]
     pub fn stop(mut self, lease: &GpuLease, fw_pack: Option<&Pack<'_>>) -> Result<(), i32> {
-        let pgraph_restore =
+        let mut pgraph_restore =
             core::mem::replace(&mut self.inner_mut().pgraph_restore, PgraphRestore::None);
         let pci = lease.pci_token();
         let mut stop_err: Option<i32> = None;
@@ -1561,9 +1632,10 @@ impl Session {
             guard.set_gp104_pmu_i2c_recovery(rec);
             return Err(-5);
         }
-        let (wpr_loaded, gr_clients_staged, pmu_unresolved, sec2_root, fuse_word) = {
+        let (wpr_loaded, gr_clients_staged, pmu_unresolved, gr_quiesce_failed, sec2_root, fuse_word) = {
             let SessionInner {
                 layout,
+                golden_base: _,
                 transport,
                 pramin,
                 cmd_buf,
@@ -1680,18 +1752,39 @@ impl Session {
             } else {
                 transport.shut_down();
             }
-            let fuse = if *wpr_loaded && !pmu_unresolved {
+            let mut gr_quiesce_failed = false;
+            if *gr_clients_staged && !pmu_unresolved {
+                if quiesce_pgraph_for_stop(&mut Bus(&mut guard), &mut pgraph_restore).is_err() {
+                    gr_quiesce_failed = true;
+                    stop_err.get_or_insert(-5);
+                    let mut rec = guard.gp104_pmu_i2c_recovery();
+                    if *wpr_loaded {
+                        rec.set_wpr_obligation(true);
+                        rec.set_wpr_has_gr_clients(true);
+                    }
+                    apply_pgraph_restore(&mut rec, pgraph_restore);
+                    guard.set_gp104_pmu_i2c_recovery(rec);
+                }
+            }
+            let fuse = if *wpr_loaded && !pmu_unresolved && !gr_quiesce_failed {
                 guard.read(flcn::REG_10AC08).unwrap_or(0)
             } else {
                 0
             };
-            (*wpr_loaded, *gr_clients_staged, pmu_unresolved, layout.sec2_page(1), fuse)
+            (
+                *wpr_loaded,
+                *gr_clients_staged,
+                pmu_unresolved,
+                gr_quiesce_failed,
+                layout.sec2_page(1),
+                fuse,
+            )
         };
         drop(guard);
 
         if wpr_loaded {
             let mut wpr_released = false;
-            if !pmu_unresolved {
+            if !pmu_unresolved && !gr_quiesce_failed {
                 if let Some(pack) = fw_pack {
                     match run_acr_unload(
                         lease,
@@ -1784,7 +1877,11 @@ impl Session {
                 }
             }
         }
-        if pgraph_restore != PgraphRestore::None && !wpr_loaded && !pmu_unresolved {
+        if pgraph_restore != PgraphRestore::None
+            && !wpr_loaded
+            && !pmu_unresolved
+            && !gr_quiesce_failed
+        {
             // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
             if let Ok(mut guard) = unsafe { lease.lock_register_io() } {
                 if !restore_pgraph_for_session(&mut guard, pgraph_restore) {
@@ -2711,11 +2808,37 @@ fn run_gp104_gr_init<R: RegisterIo>(
     io: &mut R,
     lists: &gp104_gr_boot::NetlistInitLists<'_>,
     pgraph_restore: &mut PgraphRestore,
+    topo_out: &mut gp106_gr_init::Topology,
 ) -> Result<u32, (i32, u32)> {
     reset_and_enable_pgraph(io, pgraph_restore).map_err(|e| (e, 0))?;
     let mut gr_io = GrIo { io, io_err: false };
     let err = match gp104_gr_boot::init_gr(&mut gr_io, lists) {
         Ok(t) if !gr_io.io_err => {
+            (topo_out.gpc_count, topo_out.tpc_count, topo_out.rop_count) =
+                (t.gpc_count, t.tpc_count, t.rop_count);
+            (
+                topo_out.pascal.max_tpc_per_ppc,
+                topo_out.pascal.min_tpc_per_ppc,
+                topo_out.pascal.gpc_max,
+                topo_out.pascal.tpc_max,
+            ) = (
+                t.pascal.max_tpc_per_ppc,
+                t.pascal.min_tpc_per_ppc,
+                t.pascal.gpc_max,
+                t.pascal.tpc_max,
+            );
+            nv_rs_core::le::idx::copy(&mut topo_out.tpcs, &t.tpcs);
+            nv_rs_core::le::idx::copy(&mut topo_out.pascal.ppc_masks, &t.pascal.ppc_masks);
+            for g in 0..6 {
+                nv_rs_core::le::idx::copy(
+                    &mut topo_out.pascal.ppc_tpc_counts[g],
+                    &t.pascal.ppc_tpc_counts[g],
+                );
+                nv_rs_core::le::idx::copy(
+                    &mut topo_out.pascal.ppc_tpc_masks[g],
+                    &t.pascal.ppc_tpc_masks[g],
+                );
+            }
             return Ok((u32::from(t.gpc_count) << 16)
                 | (u32::from(t.tpc_count) << 8)
                 | u32::from(t.rop_count));
@@ -2731,6 +2854,177 @@ fn run_gp104_gr_init<R: RegisterIo>(
         }
     }
     Err(err)
+}
+
+fn start_falcon_cpu<R: RegisterIo>(io: &mut R, base: u32) -> Result<(), i32> {
+    use legacy_hal::pre_gsp_boot::{FALCON_CPUCTL, FALCON_CPUCTL_ALIAS, FALCON_CPUCTL_ALIAS_EN, FALCON_CPUCTL_STARTCPU};
+    let c = io.read32(base + FALCON_CPUCTL).unwrap_or(u32::MAX);
+    if !legacy_hal::readable_u32(c) { return Err(-5); }
+    io.write32(base + if c & FALCON_CPUCTL_ALIAS_EN != 0 { FALCON_CPUCTL_ALIAS } else { FALCON_CPUCTL }, FALCON_CPUCTL_STARTCPU).map_err(|_| -5)
+}
+
+fn clear_fecs_mb0<R: RegisterIo>(io: &mut R) -> Result<(), i32> {
+    if io.write32(gr_golden::FECS_MAILBOX0, 0).is_ok() && io.read32(gr_golden::FECS_MAILBOX0) == Ok(0) { Ok(()) } else { Err(-5) }
+}
+
+fn poll_fecs_mb0<R: RegisterIo>(io: &mut R, pred: impl Fn(u32) -> bool) -> Result<u32, i32> {
+    for _ in 0..TIMEOUT_POLLS {
+        let v = io.read32(gr_golden::FECS_MAILBOX0).unwrap_or(u32::MAX);
+        if !legacy_hal::readable_u32(v) { return Err(-5); }
+        if pred(v) { return Ok(v); }
+        // SAFETY: thread-safe busy-wait delay helper.
+        unsafe { nv_rs_os_busy_us(POLL_STEP_US) };
+    }
+    Err(-110)
+}
+
+#[inline(never)]
+fn start_gr_falcons_and_discover<R: RegisterIo>(io: &mut R) -> Result<u32, (i32, u32)> {
+    use legacy_hal::pre_gsp_boot::{
+        valid_legacy_fecs_ctx_size, FALCON_DMACTL, FECS_FALCON_BASE,
+        FECS_METHOD_DISCOVER_IMAGE_SIZE, FECS_METHOD_DISCOVER_PM_IMAGE_SIZE,
+        FECS_METHOD_DISCOVER_ZCULL_IMAGE_SIZE, FECS_METHOD_WATCHDOG, GPCCS_FALCON_BASE,
+    };
+    clear_fecs_mb0(io).map_err(|e| (e, 0x100))?;
+    io.write32(GPCCS_FALCON_BASE + FALCON_DMACTL, 0)
+        .and_then(|_| io.write32(FECS_FALCON_BASE + FALCON_DMACTL, 0))
+        .map_err(|_| (-5, 0x101))?;
+    start_falcon_cpu(io, GPCCS_FALCON_BASE).map_err(|e| (e, 0x103))?;
+    start_falcon_cpu(io, FECS_FALCON_BASE).map_err(|e| (e, 0x104))?;
+    poll_fecs_mb0(io, |v| v & 1 != 0).map_err(|e| (e, io.read32(gr_golden::FECS_MAILBOX0).unwrap_or(u32::MAX)))?;
+    let pending = io.read32(0x40_9c18).unwrap_or(u32::MAX);
+    if !legacy_hal::readable_u32(pending) { return Err((-5, 0x105)); }
+    if pending != 0 { for (r, v) in [(0x40_9c20, pending), (0x40_9858, u32::MAX), (0x40_0100, 0x0008_0000)] { io.write32(r, v).map_err(|_| (-5, 0x105))?; } }
+    clear_fecs_mb0(io).map_err(|e| (e, 0x106))?;
+    io.write32(gr_golden::FECS_METHOD_DATA, 0x3fff_ffff).and_then(|_| io.write32(gr_golden::FECS_METHOD_PUSH, FECS_METHOD_WATCHDOG)).map_err(|_| (-5, 0x107))?;
+    let mut main_bytes = 0u32;
+    for method in [FECS_METHOD_DISCOVER_IMAGE_SIZE, FECS_METHOD_DISCOVER_ZCULL_IMAGE_SIZE, FECS_METHOD_DISCOVER_PM_IMAGE_SIZE] {
+        clear_fecs_mb0(io).map_err(|e| (e, 0x200 | method))?;
+        io.write32(gr_golden::FECS_METHOD_DATA, 0).and_then(|_| io.write32(gr_golden::FECS_METHOD_PUSH, method)).map_err(|_| (-5, 0x200 | method))?;
+        let sz = poll_fecs_mb0(io, |v| v != 0).map_err(|e| (e, 0x300 | method))?;
+        if method == FECS_METHOD_DISCOVER_IMAGE_SIZE { main_bytes = sz; }
+    }
+    if !valid_legacy_fecs_ctx_size(main_bytes) || main_bytes > pmu_i2c::GOLDEN_CTX_MAX_BYTES || main_bytes & 3 != 0 { return Err((-22, main_bytes)); }
+    Ok(main_bytes)
+}
+
+#[inline(never)]
+fn bootstrap_gr_falcons(guard: &mut LockedGpuRegisters, inner: &mut SessionInner) -> Result<u32, (i32, u32)> {
+    refresh_pramin_window(guard, &mut inner.pramin).map_err(|_| (-5, 0x400))?;
+    let res = {
+        let SessionInner { layout, transport, pramin, cmd_buf, .. } = inner;
+        let mut pmu_io = PmuIo { guard, win: pramin, layout, cmd_buf: cmd_buf.as_mut_slice() };
+        [pmu_fbq::FALCON_FECS, pmu_fbq::FALCON_GPCCS].into_iter().enumerate().try_for_each(|(i, f)| match transport.falcon_request(&mut pmu_io, f, 0, (1, 0)) {
+            Ok(NvStatus::OK) => Ok(()),
+            Ok(st) => Err((-5, ((i as u32 + 1) << 24) | (st.0 & 0xff_ffff))),
+            Err(st) => Err((-5, ((i as u32 + 3) << 24) | (st.0 & 0xff_ffff))),
+        })
+    };
+    if inner.pramin.recovery_required() && inner.pramin.recover(&mut Bus(guard)).is_err() { return Err((-5, 0x401)); }
+    res?;
+    let (fs, gs) = (guard.read(FECS_SCTL).unwrap_or(u32::MAX), guard.read(GPCCS_SCTL).unwrap_or(u32::MAX));
+    let packed = ((fs & 0xffff) << 16) | (gs & 0xffff);
+    if !legacy_hal::readable_u32(fs) || !legacy_hal::readable_u32(gs) || (fs & 3) != 1 || (gs & 3) != 1 { return Err((-5, packed)); }
+    Ok(packed)
+}
+
+fn quiesce_pgraph_for_stop<R: RegisterIo>(
+    io: &mut R,
+    pgraph_restore: &mut PgraphRestore,
+) -> Result<(), i32> {
+    let pmc = io
+        .read32(legacy_hal::pre_gsp_boot::NV_PMC_ENABLE)
+        .unwrap_or(u32::MAX);
+    if !legacy_hal::readable_u32(pmc) {
+        if *pgraph_restore == PgraphRestore::None {
+            *pgraph_restore = PgraphRestore::ResetEnable;
+        }
+        return Err(-5);
+    }
+    if pmc & legacy_hal::pre_gsp_boot::NV_PMC_ENABLE_PGRAPH == 0 {
+        return Ok(());
+    }
+    let res = (|| -> Result<(), i32> {
+        for reg in [0x40_0500, 0x40_013c, 0x40_0124, 0x40_9c24] {
+            io.write32(reg, 0).map_err(|_| -5)?;
+        }
+        let mut reset_restore = PgraphRestore::None;
+        reset_and_enable_pgraph(io, &mut reset_restore).map_err(|e| {
+            if *pgraph_restore == PgraphRestore::None && reset_restore != PgraphRestore::None {
+                *pgraph_restore = reset_restore;
+            }
+            e
+        })
+    })();
+    if res.is_err() && *pgraph_restore == PgraphRestore::None {
+        *pgraph_restore = PgraphRestore::ResetEnable;
+    }
+    res
+}
+
+fn quiesce_pgraph_for_recovery(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+    let mut rec = guard.gp104_pmu_i2c_recovery();
+    let mut restore = if rec.pgraph_restore_gated() {
+        PgraphRestore::Gate
+    } else if rec.pgraph_restore_reset_enabled() {
+        PgraphRestore::ResetEnable
+    } else if rec.pgraph_restore_enabled() {
+        PgraphRestore::Enable
+    } else {
+        PgraphRestore::None
+    };
+    quiesce_pgraph_for_stop(&mut Bus(guard), &mut restore).inspect_err(|_| {
+        apply_pgraph_restore(&mut rec, restore);
+        guard.set_gp104_pmu_i2c_recovery(rec);
+    })
+}
+
+#[inline(never)]
+fn run_gp104_create_golden<R: RegisterIo>(io: &mut R, base: u64, topo: &gp106_gr_init::Topology, lists: &gp104_gr_boot::NetlistInitLists<'_>, cbs: &gr_golden::GlobalCtxBuffers) -> (gr_golden::GoldenOutcome, bool) {
+    let mut gr_io = GrIo { io, io_err: false };
+    (gp104_gr_boot::create_golden(&mut gr_io, base, topo, lists, cbs), gr_io.io_err)
+}
+
+#[inline(never)]
+fn stage_golden_vram(guard: &mut LockedGpuRegisters, win: &mut pramin::Window, golden_base: u64, main_ctx_bytes: u32) -> Result<(), i32> {
+    let mut pt_pages = HeapBuf::alloc(pmu_i2c::GOLDEN_PT_PAGES * K4 as usize).ok_or(-12)?;
+    let zero_page = HeapBuf::alloc(K4 as usize).ok_or(-12)?;
+    encode_golden_page_tables(pt_pages.as_mut_slice(), golden_base, main_ctx_bytes).map_err(|_| -22)?;
+    refresh_pramin_window(guard, win).map_err(|_| -5)?;
+    let res = (|| -> Result<(), i32> {
+        let ctx_phys = golden_base + pmu_i2c::GOLDEN_CTX_OFFSET;
+        win.write(&mut Bus(guard), golden_base, pt_pages.as_slice()).map_err(|_| -5)?;
+        pramin_zero_range(
+            guard,
+            win,
+            zero_page.as_slice(),
+            ctx_phys,
+            u64::from(main_ctx_bytes).next_multiple_of(K4),
+        )
+        .map_err(|_| -5)?;
+        let mut hdr = [0u8; 4];
+        nv_rs_core::le::idx::put_u32(&mut hdr, 0, 1);
+        win.write(&mut Bus(guard), ctx_phys + 0x1c, &hdr).map_err(|_| -5)?;
+        pramin_zero_range(guard, win, zero_page.as_slice(), golden_base + pmu_i2c::GOLDEN_BUNDLE_OFFSET, pmu_i2c::GOLDEN_BUNDLE_BYTES + pmu_i2c::GOLDEN_PAGEPOOL_BYTES).map_err(|_| -5)
+    })();
+    if win.recovery_required() && win.recover(&mut Bus(guard)).is_err() { return Err(-5); }
+    res?;
+    fence(Ordering::SeqCst);
+    let _ = guard.read(pmu_level::PRAMIN);
+    guard.write(NV_UFLUSH_FB_FLUSH, 1).map_err(|_| -5)?;
+    for i in 0..50_000u32 {
+        let f = guard.read(NV_UFLUSH_FB_FLUSH).unwrap_or(u32::MAX);
+        if !legacy_hal::readable_u32(f) {
+            return Err(-5);
+        } else if f & 3 == 0 {
+            break;
+        } else if i == 49_999 {
+            return Err(-110);
+        }
+        // SAFETY: thread-safe busy-wait delay helper.
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+    invalidate_pascal_mmu_pdb(&mut Bus(guard), golden_base + K4, pmu_bar2::INVALIDATE_SPACE)
 }
 
 #[inline(never)]
@@ -2754,16 +3048,53 @@ fn boot_gr_init(
         note(0x38, 0x2000_0000);
         -22
     })?;
-    match run_gp104_gr_init(&mut Bus(guard), &lists, &mut inner.pgraph_restore) {
-        Ok(packed) => {
-            note(NOTE_STAGE_GP104_GR_INIT, packed);
-            Ok(())
+    let mut topo_buf = HeapBuf::alloc(mem::size_of::<gp106_gr_init::Topology>()).ok_or(-12)?;
+    // SAFETY: `HeapBuf::alloc` provides page-aligned, zeroed, exclusively owned storage of at least
+    // `size_of::<gp106_gr_init::Topology>()` bytes; `Topology` consists only of integer primitives
+    // and fixed arrays of integers, for which an all-zero bit pattern is valid.
+    let topo =
+        unsafe { &mut *(topo_buf.as_mut_slice().as_mut_ptr() as *mut gp106_gr_init::Topology) };
+    let packed = run_gp104_gr_init(&mut Bus(guard), &lists, &mut inner.pgraph_restore, topo)
+        .map_err(|(e, d)| {
+            note(0x38, d);
+            e
+        })?;
+    note(NOTE_STAGE_GP104_GR_INIT, packed);
+    let sctl = bootstrap_gr_falcons(guard, inner).map_err(|(e, d)| {
+        note(0x39, d);
+        e
+    })?;
+    note(NOTE_STAGE_GP104_GR_FALCONS, sctl);
+    let main_ctx_bytes = start_gr_falcons_and_discover(&mut Bus(guard)).map_err(|(e, d)| {
+        note(0x3a, d);
+        e
+    })?;
+    note(NOTE_STAGE_GP104_FECS_READY, main_ctx_bytes);
+    let golden_base = inner
+        .golden_base
+        .ok_or(-28)
+        .inspect_err(|_| note(0x3b, 0x1000_001c))?;
+    stage_golden_vram(guard, &mut inner.pramin, golden_base, main_ctx_bytes)
+        .inspect_err(|&e| note(0x3b, 0x1000_0000 | (-e) as u32))?;
+    let cbs = gp104_gr_boot::global_ctx_buffers(
+        GOLDEN_BUNDLE_VA,
+        GOLDEN_PAGEPOOL_VA,
+        GOLDEN_ATTRIB_VA,
+    )
+    .ok_or(-22)
+    .inspect_err(|_| note(0x3b, 0x1000_0016))?;
+    let (out, io_err) = run_gp104_create_golden(&mut Bus(guard), golden_base, topo, &lists, &cbs);
+    if out.status != NvStatus::OK || io_err || out.unload_failed {
+        note(0x3b, ((out.step & 0xf) << 24) | (out.status.0 & 0xff_ffff));
+        // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
+        unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, out.fecs_mailbox0) };
+        if out.unload_failed {
+            let _ = quiesce_pgraph_for_stop(&mut Bus(guard), &mut inner.pgraph_restore);
         }
-        Err((err, detail)) => {
-            note(0x38, detail);
-            Err(err)
-        }
+        return Err(-5);
     }
+    note(NOTE_STAGE_GP104_GR_GOLDEN, main_ctx_bytes);
+    Ok(())
 }
 
 /// Ungates `NV_PMC_ENABLE_PGRAPH` before stock `0x11413c0` ACR unload resets FECS/GPCCS.
@@ -3263,6 +3594,7 @@ mod tests {
             unsafe {
                 inner_ptr.cast::<SessionInner>().write(SessionInner {
                     layout,
+                    golden_base: None,
                     transport: pmu_fbq::Transport::for_pascal(),
                     pramin,
                     cmd_buf,
@@ -5512,18 +5844,46 @@ mod tests {
                 pmc_writes: 0,
                 writes: std::vec::Vec::new(),
             };
+            let mut t = gp106_gr_init::Topology {
+                pascal: gr_golden::PascalTopology {
+                    ppc_tpc_counts: [[0; 3]; 6],
+                    ppc_tpc_masks: [[0; 3]; 6],
+                    ppc_masks: [0; 6],
+                    max_tpc_per_ppc: 0,
+                    min_tpc_per_ppc: 0,
+                    gpc_max: 0,
+                    tpc_max: 0,
+                },
+                tpcs: [0; 6],
+                gpc_count: 0,
+                tpc_count: 0,
+                rop_count: 0,
+            };
             let (mut io, mut g) = (mk(0x6121, 2, None), PgraphRestore::None);
-            assert_eq!(run_gp104_gr_init(&mut io, &lists, &mut g), Ok((4 << 16) | (20 << 8) | 8));
-            assert!(g == PgraphRestore::Gate && io.pmc == (0x6121 | NV_PMC_ENABLE_PGRAPH) && io.writes.contains(&(0x40_80a0, 7)));
+            assert_eq!(
+                run_gp104_gr_init(&mut io, &lists, &mut g, &mut t),
+                Ok((4 << 16) | (20 << 8) | 8)
+            );
+            assert!(
+                g == PgraphRestore::Gate
+                    && t.gpc_count == 4
+                    && t.tpc_count == 20
+                    && t.rop_count == 8
+                    && io.pmc == (0x6121 | NV_PMC_ENABLE_PGRAPH)
+                    && io.writes.contains(&(0x40_80a0, 7))
+            );
             assert!(gate_pgraph_if_enabled(&mut io) && io.pmc == 0x6121);
             let (mut warm, mut wg) = (mk(0x7121, 0, None), PgraphRestore::Gate);
-            assert!(run_gp104_gr_init(&mut warm, &lists, &mut wg).is_ok() && wg == PgraphRestore::None);
+            assert!(
+                run_gp104_gr_init(&mut warm, &lists, &mut wg, &mut t).is_ok()
+                    && wg == PgraphRestore::None
+            );
             assert_eq!(&warm.writes[..2], &[(NV_PMC_ENABLE, 0x6121), (NV_PMC_ENABLE, 0x7121)]);
             let (mut stuck, mut sg) = (mk(0x6121, 2001, None), PgraphRestore::None);
-            assert_eq!(run_gp104_gr_init(&mut stuck, &lists, &mut sg), Err((-5, 0)));
+            assert_eq!(run_gp104_gr_init(&mut stuck, &lists, &mut sg, &mut t), Err((-5, 0)));
             assert!(sg == PgraphRestore::None && stuck.pmc == 0x6121 && !stuck.writes.iter().any(|&(r, _)| r == 0x40_80a0));
             let (mut fault, mut fg) = (mk(0xbadf_1200, 0, None), PgraphRestore::None);
-            assert_eq!(run_gp104_gr_init(&mut fault, &lists, &mut fg), Err((-5, 0)));
+            assert_eq!(run_gp104_gr_init(&mut fault, &lists, &mut fg, &mut t), Err((-5, 0)));
             assert!(fg == PgraphRestore::None && fault.writes.is_empty());
             // When ungate succeeds, scrub fails, and rollback gate fails, restore_out tracks Gate.
             let mut rfail = mk(0x6121, 2001, None);
@@ -5549,12 +5909,12 @@ mod tests {
             assert_eq!(reset_and_enable_pgraph(&mut warm_dfail, &mut wd_r), Err(-5));
             assert!(wd_r == PgraphRestore::Enable && warm_dfail.pmc == 0x6121);
             let (mut werr, mut eg) = (mk(0x6121, 0, Some(0x40_80a0)), PgraphRestore::None);
-            assert_eq!(run_gp104_gr_init(&mut werr, &lists, &mut eg), Err((-5, 0xffff)));
+            assert_eq!(run_gp104_gr_init(&mut werr, &lists, &mut eg, &mut t), Err((-5, 0xffff)));
             assert!(eg == PgraphRestore::Gate && !werr.writes.iter().any(|&(r, v)| r == 0x41_8000 || (r == 0x40_0500 && v == 0x0001_0001)));
             // Enabled-start `init_gr` failure resets PGRAPH immediately when MMIO works,
             // or defers `ResetEnable` when the post-failure reset fails.
             let (mut wfail, mut wfg) = (mk(0x7121, 0, Some(0x40_80a0)), PgraphRestore::None);
-            assert_eq!(run_gp104_gr_init(&mut wfail, &lists, &mut wfg), Err((-5, 0xffff)));
+            assert_eq!(run_gp104_gr_init(&mut wfail, &lists, &mut wfg, &mut t), Err((-5, 0xffff)));
             assert!(
                 wfg == PgraphRestore::None
                     && wfail.pmc == 0x7121
@@ -5563,7 +5923,7 @@ mod tests {
             let mut wfail_reset = mk(0x7121, 0, Some(0x40_80a0));
             wfail_reset.fail_pmc_wr_from = 3;
             let mut wfr = PgraphRestore::None;
-            assert_eq!(run_gp104_gr_init(&mut wfail_reset, &lists, &mut wfr), Err((-5, 0xffff)));
+            assert_eq!(run_gp104_gr_init(&mut wfail_reset, &lists, &mut wfr, &mut t), Err((-5, 0xffff)));
             assert!(wfr == PgraphRestore::ResetEnable);
 
             // PGRAPH restore stays deferred while WPR1 obligation is active, then gates once WPR1 clears.
@@ -5706,6 +6066,191 @@ mod tests {
                                 == (0x0010_0101 | NV_PMC_ENABLE_PGRAPH)
                     );
                 }
+                drop(lease);
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
+                fixture_gp104_disable();
+            }
+        }
+
+        #[test]
+        fn gp104_golden_carve_page_tables_and_fecs_discovery() {
+            use legacy_hal::pre_gsp_boot::{FALCON_CPUCTL, FALCON_CPUCTL_ALIAS, FALCON_CPUCTL_ALIAS_EN, FECS_FALCON_BASE, GPCCS_FALCON_BASE};
+            let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30, &[], &[]).unwrap();
+            let gbase = layout.golden_base(8u64 << 30, &[], &[]).unwrap();
+            assert_eq!(gbase, layout.base - pmu_i2c::GOLDEN_CARVE_BYTES);
+            assert!(layout.golden_base(layout.base - K4, &[], &[]).is_none());
+            assert!(layout.golden_base(8u64 << 30, &[gbase + 0x1000], &[]).is_none());
+            assert!(layout.golden_base(8u64 << 30, &[], &[pmu_i2c::ReservedRange { base: gbase, bytes: 4096 }]).is_none());
+            assert_eq!(layout.golden_base(8u64 << 30, &[gbase + pmu_i2c::GOLDEN_CARVE_BYTES], &[]), Some(gbase));
+            let mut pts = std::vec![0u8; pmu_i2c::GOLDEN_PT_PAGES * K4 as usize];
+            assert!(encode_golden_page_tables(&mut pts, gbase, 0).is_err() && encode_golden_page_tables(&mut pts, gbase, 0x1001).is_err() && encode_golden_page_tables(&mut pts, gbase, pmu_i2c::GOLDEN_CTX_MAX_BYTES + 4).is_err());
+            encode_golden_page_tables(&mut pts, gbase, 0x9_0000).unwrap();
+            assert_eq!(nv_rs_core::le::idx::u64(&pts, 0x208), pmu_bar2::VA_LIMIT);
+            assert_eq!(nv_rs_core::le::idx::u64(&pts, 0x210), (GOLDEN_VA & !0xfff) | 0x4);
+            assert!(nv_rs_core::le::idx::u64(&pts, 0x200) & 0xfff == 0xc00 && nv_rs_core::le::idx::u64(&pts, 5 * K4 as usize) != 0 && nv_rs_core::le::idx::u64(&pts, 9 * K4 as usize) != 0);
+            struct FecsMock {
+                mb0: u32,
+                cpuctl: u32,
+                pending: u32,
+                main_sz: u32,
+                ctrl: u32,
+                pmc: u32,
+                fail_wr: Option<u32>,
+                fail_pmc_wr_from: u32,
+                pmc_writes: u32,
+                writes: std::vec::Vec<(u32, u32)>,
+            }
+            impl RegisterIo for FecsMock {
+                fn read32(&mut self, o: u32) -> Result<u32, NvStatus> {
+                    Ok(match o {
+                        gr_golden::FECS_MAILBOX0 => self.mb0,
+                        r if r == FECS_FALCON_BASE + FALCON_CPUCTL
+                            || r == GPCCS_FALCON_BASE + FALCON_CPUCTL =>
+                        {
+                            self.cpuctl
+                        }
+                        0x40_9c18 => self.pending,
+                        MMU_CONTROL => self.ctrl,
+                        legacy_hal::pre_gsp_boot::NV_PMC_ENABLE => self.pmc,
+                        _ => 0,
+                    })
+                }
+                fn write32(&mut self, o: u32, v: u32) -> Result<(), NvStatus> {
+                    if self.fail_wr == Some(o) {
+                        return Err(NvStatus(0xffff));
+                    }
+                    if o == legacy_hal::pre_gsp_boot::NV_PMC_ENABLE {
+                        self.pmc_writes += 1;
+                        if self.pmc_writes >= self.fail_pmc_wr_from {
+                            return Err(NvStatus(0xffff));
+                        }
+                        self.pmc = v;
+                    }
+                    self.writes.push((o, v));
+                    if o == gr_golden::FECS_MAILBOX0 {
+                        self.mb0 = v;
+                    } else if o == FECS_FALCON_BASE + FALCON_CPUCTL_ALIAS
+                        || o == FECS_FALCON_BASE + FALCON_CPUCTL
+                    {
+                        self.mb0 = 1;
+                    } else if o == gr_golden::FECS_METHOD_PUSH {
+                        self.mb0 = match v {
+                            0x10 => self.main_sz,
+                            0x16 => 0x1000,
+                            0x25 => 0x2000,
+                            _ => 0,
+                        };
+                    }
+                    Ok(())
+                }
+            }
+            let mk_fecs = |cpuctl, pending, main_sz, ctrl, pmc| FecsMock {
+                mb0: 0,
+                cpuctl,
+                pending,
+                main_sz,
+                ctrl,
+                pmc,
+                fail_wr: None,
+                fail_pmc_wr_from: u32::MAX,
+                pmc_writes: 0,
+                writes: std::vec::Vec::new(),
+            };
+            let mut m = mk_fecs(FALCON_CPUCTL_ALIAS_EN, 4, 0x9_6400, 0x0020_8001, 0x7121);
+            assert_eq!(start_gr_falcons_and_discover(&mut m), Ok(0x9_6400));
+            assert!(
+                m.writes.contains(&(GPCCS_FALCON_BASE + FALCON_CPUCTL_ALIAS, 2))
+                    && m.writes.contains(&(FECS_FALCON_BASE + FALCON_CPUCTL_ALIAS, 2))
+                    && m.writes.contains(&(0x40_9c20, 4))
+                    && m.writes.contains(&(gr_golden::FECS_METHOD_PUSH, 0x21))
+            );
+            assert_eq!(
+                invalidate_pascal_mmu_pdb(&mut m, gbase + K4, pmu_bar2::INVALIDATE_SPACE),
+                Ok(())
+            );
+            let mut qr = PgraphRestore::None;
+            assert!(
+                m.writes.contains(&(MMU_INVALIDATE_PDB, (((gbase + K4) >> 12) as u32) << 4))
+                    && m.writes.contains(&(MMU_INVALIDATE, pmu_bar2::INVALIDATE_SPACE))
+                    && quiesce_pgraph_for_stop(&mut m, &mut qr) == Ok(())
+                    && qr == PgraphRestore::None
+            );
+            assert!(
+                m.writes.contains(&(0x40_0500, 0))
+                    && m.writes.contains(&(0x40_013c, 0))
+                    && m.writes.contains(&(0x40_9c24, 0))
+            );
+            let mut bad = mk_fecs(0, 0, pmu_i2c::GOLDEN_CTX_MAX_BYTES + 4, 0xbadf_1200, 0x6121);
+            assert_eq!(
+                start_gr_falcons_and_discover(&mut bad),
+                Err((-22, pmu_i2c::GOLDEN_CTX_MAX_BYTES + 4))
+            );
+            assert!(
+                bad.writes.contains(&(FECS_FALCON_BASE + FALCON_CPUCTL, 2))
+                    && invalidate_pascal_mmu_pdb(&mut bad, gbase + K4, pmu_bar2::INVALIDATE_SPACE)
+                        == Err(-5)
+                    && quiesce_pgraph_for_stop(&mut bad, &mut qr) == Ok(())
+            );
+            let mut fault = mk_fecs(0xbadf_1201, 0, 0x9_6400, 0, 0xbadf_5040);
+            assert_eq!(start_gr_falcons_and_discover(&mut fault), Err((-5, 0x103)));
+            let mut fault_r = PgraphRestore::None;
+            assert_eq!(quiesce_pgraph_for_stop(&mut fault, &mut fault_r), Err(-5));
+            assert_eq!(fault_r, PgraphRestore::ResetEnable);
+            let mut wr_fail = mk_fecs(0, 0, 0, 0, 0x7121);
+            wr_fail.fail_wr = Some(0x40_013c);
+            let mut wr_r = PgraphRestore::None;
+            assert_eq!(quiesce_pgraph_for_stop(&mut wr_fail, &mut wr_r), Err(-5));
+            assert_eq!(wr_r, PgraphRestore::ResetEnable);
+            let mut gate_r = PgraphRestore::Gate;
+            assert_eq!(quiesce_pgraph_for_stop(&mut wr_fail, &mut gate_r), Err(-5));
+            assert_eq!(gate_r, PgraphRestore::Gate);
+            let mut post_gate = mk_fecs(0, 0, 0, 0, 0x7121);
+            post_gate.fail_pmc_wr_from = 2;
+            let mut pg_r = PgraphRestore::None;
+            assert_eq!(quiesce_pgraph_for_stop(&mut post_gate, &mut pg_r), Err(-5));
+            assert_eq!(pg_r, PgraphRestore::Enable);
+
+            // `Session::stop` with staged GR clients and unreadable `NV_PMC_ENABLE` fails closed,
+            // skips ACR unload, and persists WPR + GR + PGRAPH recovery obligations; deferred
+            // `quiesce_pgraph_for_recovery` also fails closed and preserves `ResetEnable`.
+            let mut storage = core::mem::MaybeUninit::uninit();
+            let info = gp104_probe_info();
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and stack `MaybeUninit<KernelGpu>` storage.
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_gp104_enable(info.boot0, 0x2, 0x9902, true);
+                let pci = fixture_pci_create();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci, &info, gpu, pci,
+                        Some(test_destroy), Some(test_retry), Some(test_lock), Some(test_unlock),
+                    ),
+                    0
+                );
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                fixture_gp104_set_pmc_enable(0xbadf_5040);
+                let mut sess = make_session_for_test(layout, None, true, None);
+                sess.inner_mut().gr_clients_staged = true;
+                assert_eq!(sess.stop(&lease, None), Err(-5));
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    let rec = guard.gp104_pmu_i2c_recovery();
+                    assert!(
+                        rec.wpr_owned()
+                            && rec.wpr_unresolved()
+                            && rec.wpr_has_gr_clients()
+                            && rec.pgraph_restore_reset_enabled()
+                    );
+                    assert_eq!(quiesce_pgraph_for_recovery(&mut guard), Err(-5));
+                    assert!(guard.gp104_pmu_i2c_recovery().pgraph_restore_reset_enabled());
+                    guard.set_gp104_pmu_i2c_recovery(crate::gpu::Gp104PmuI2cRecovery::default());
+                }
+                lease.release_gp104_recovery_if_clean();
                 drop(lease);
                 nv_rs_gpu_release_driver(gpu);
                 fixture_pci_remove(pci);
