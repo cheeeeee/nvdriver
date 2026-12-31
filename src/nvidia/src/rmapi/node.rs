@@ -14678,6 +14678,52 @@ mod version_negotiation_tests {
         assert_eq!(facts.props.resource_locks, [0, 0, 0]);
         assert_eq!(facts.props.compute_reservation, 0);
         assert_eq!(facts.props.watchdog.enable_requests, 0);
+        // State-acquiring controls (`0x20808163` resource lock, `0x20800145` compute reservation,
+        // `0x2080220b` watchdog enable) must be rejected on retired mirrors so delayed free with
+        // accounting release disabled can never strand newly acquired GPU counts.
+        let mut os_ctrl = NoOs;
+        let mut eng_ctrl = NoEngine;
+        let mut writes_ctrl = UserWrites::default();
+        for (cmd, size) in [
+            (crate::rmapi::gpu::CMD_GPU_ACQUIRE_RESOURCE_LOCK, 4usize),
+            (crate::rmapi::gpu::CMD_ACQUIRE_COMPUTE_MODE_RESERVATION, 0),
+            (crate::rmapi::gpu::CMD_RC_ENABLE_WATCHDOG, 0),
+        ] {
+            let mut params = std::vec![0u8; size];
+            let req = Control {
+                client: src_client,
+                object: sub_ret,
+                cmd,
+                flags: 0,
+                params_size: size as u32,
+                pointer_nonnull: size > 0,
+            };
+            assert_eq!(
+                node.control(
+                    &mut os_ctrl,
+                    &mut eng_ctrl,
+                    &src_caller,
+                    src_owner,
+                    &req,
+                    &mut params,
+                    &mut [],
+                    &mut writes_ctrl,
+                ),
+                status::OBJECT_NOT_FOUND,
+                "cmd {cmd:#x}"
+            );
+        }
+        assert_eq!(
+            node.classes
+                .find(src_client, sub_ret)
+                .unwrap()
+                .resource_locks,
+            [0, 0, 0]
+        );
+        let facts = node.gpus.facts(gpu_id).unwrap();
+        assert_eq!(facts.props.resource_locks, [0, 0, 0]);
+        assert_eq!(facts.props.compute_reservation, 0);
+        assert_eq!(facts.props.watchdog.enable_requests, 0);
         // Simulate the same client acquiring a new compute reservation (and another client
         // holding a lock); freeing the retired subdevice must not wipe either.
         {

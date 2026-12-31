@@ -2807,6 +2807,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 None => return Err(status::OBJECT_NOT_FOUND),
             }
         };
+        if resource.is_some_and(|resource| resource.mirror_session_retired) {
+            return Err(status::OBJECT_NOT_FOUND);
+        }
         if resource.is_some_and(|resource| resource.invalidated) {
             return Err(status::RESOURCE_LOST);
         }
