@@ -631,28 +631,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 top.len() >= 20 && {
                     let (dst, parent) = (word(top, 0), word(top, 4));
                     let (src, object) = (word(top, 12), word(top, 16));
-                    if parent != 0 && parent != dst {
-                        let mut cur = parent;
-                        let mut seen = [0u32; 8];
-                        for depth in 0..seen.len() {
-                            if cur == 0 || cur == dst || seen[..depth].contains(&cur) {
-                                break;
-                            }
-                            seen[depth] = cur;
-                            if self.server.resource_meta(dst, cur).is_some() {
-                                if self
-                                    .validate_active_firmware_only_mirror_chain(dst, cur)
-                                    .is_err()
-                                {
-                                    return false;
-                                }
-                                break;
-                            }
-                            let Some(entry) = self.classes.find(dst, cur) else {
-                                break;
-                            };
-                            cur = entry.parent;
-                        }
+                    if parent != 0 && parent != dst && !self.active_dup_dest_valid(dst, parent) {
+                        return false;
                     }
                     let same_device = self.dup_same_device(dst, parent, src, object);
                     self.may_dup_source_device(caller, Some(dst), src, object, same_device)
@@ -660,6 +640,30 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             _ => true,
         }
+    }
+
+    fn active_dup_dest_valid(&self, client: u32, parent: u32) -> bool {
+        let mut cur = parent;
+        let mut seen = [0u32; 8];
+        for depth in 0..seen.len() {
+            if cur == 0 || cur == client {
+                return true;
+            }
+            if seen[..depth].contains(&cur) {
+                return false;
+            }
+            seen[depth] = cur;
+            if self.server.resource_meta(client, cur).is_some() {
+                return self
+                    .validate_active_firmware_only_mirror_chain(client, cur)
+                    .is_ok();
+            }
+            let Some(entry) = self.classes.find(client, cur) else {
+                return true;
+            };
+            cur = entry.parent;
+        }
+        cur == 0 || cur == client
     }
 
     /// Resolves source share policy consistently across `NV_ESC_RM_DUP_OBJECT` forwarding
@@ -15999,6 +16003,44 @@ mod version_negotiation_tests {
         assert!(!node.gsp_forward_allowed(&src_caller, 0x34, &fwd_dup));
         fwd_dup[4..8].copy_from_slice(&dev_ph.to_le_bytes());
         assert!(node.gsp_forward_allowed(&src_caller, 0x34, &fwd_dup));
+        // Cycles and chains exceeding the 8-hop walk bound must fail closed.
+        let (cyc_a, cyc_b) = (0x0002_0695u32, 0x0002_0696u32);
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            cyc_a,
+            cyc_b,
+            Kind::BinaryApi,
+            gpu_id,
+            0x2,
+        );
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            cyc_b,
+            cyc_a,
+            Kind::BinaryApi,
+            gpu_id,
+            0x2,
+        );
+        fwd_dup[4..8].copy_from_slice(&cyc_a.to_le_bytes());
+        assert!(!node.gsp_forward_allowed(&src_caller, 0x34, &fwd_dup));
+        let mut deep_parent = dev;
+        for hop in 0..9u32 {
+            let h = 0x0002_06a0u32 + hop;
+            insert_test_class_entry(
+                &mut node,
+                src_client,
+                h,
+                deep_parent,
+                Kind::BinaryApi,
+                gpu_id,
+                0x2,
+            );
+            deep_parent = h;
+        }
+        fwd_dup[4..8].copy_from_slice(&deep_parent.to_le_bytes());
+        assert!(!node.gsp_forward_allowed(&src_caller, 0x34, &fwd_dup));
 
         // GT200_DEBUGGER (0x83de) must reject firmware-only mirrors and retired GSP placeholders
         // even for the owning caller.
@@ -16093,6 +16135,35 @@ mod version_negotiation_tests {
             tsg_reused,
             false
         ));
+        // GT200_DEBUGGER (0x83de) must also reject the active placeholder once its class entry
+        // has been replaced at the same handle.
+        let mut dbg_reused_bound = Bound {
+            classes: &mut node.classes,
+            gpus: &mut node.gpus,
+            nice: &mut node.gpu_nice,
+            os: &mut os,
+            engine: &mut engine,
+            nested: &mut [],
+        };
+        let mut dbg_reused_req = server::Alloc {
+            root: src_client,
+            parent: dev_ph,
+            new: 0x83de_0693u32,
+            class: 0x83de,
+            flags: 0,
+        };
+        let mut dbg_reused_params = [0u8; 12];
+        dbg_reused_params[8..12].copy_from_slice(&tsg_reused.to_le_bytes());
+        assert_eq!(
+            node.server.alloc(
+                &src_caller,
+                &mut dbg_reused_req,
+                true,
+                &mut dbg_reused_params,
+                &mut dbg_reused_bound
+            ),
+            status::INVALID_OBJECT_PARENT
+        );
 
         // Cleanup/free of existing descendants under retired mirrors still succeeds.
         let mut bound = Bound {

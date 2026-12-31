@@ -467,6 +467,11 @@ impl Resource {
     const fn key(&self) -> (u32, u32) {
         (self.internal_class, self.handle)
     }
+    /// Whether this resource is a firmware-only mirror or retired GSP placeholder that
+    /// cannot be shared, exported, duplicated, or targeted by a debugger session.
+    const fn is_non_shareable_mirror(&self) -> bool {
+        self.firmware_only_mirror || (self.gsp_placeholder && self.mirror_session_retired)
+    }
     /// Whether this resource is a firmware-only mirror or GSP placeholder bound to
     /// `(gpu_id, entry_id)`.
     const fn is_firmware_only_mirror_for(&self, gpu_id: u32, entry_id: u64) -> bool {
@@ -1606,7 +1611,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// (`hAppClient` at +4, 0 = the caller's) must exist and hold `hClass3dObject` (+8), and the caller needs debug
     /// rights on that object (`rsAccessCheckRights` RS_ACCESS_DEBUG, the share policy here).
     #[inline(never)]
-    fn debugger_target(&self, caller: &Caller, root: u32, params: &[u8]) -> NvStatus {
+    fn debugger_target<O: Objects>(
+        &self,
+        caller: &Caller,
+        root: u32,
+        params: &[u8],
+        objects: &O,
+    ) -> NvStatus {
         // a short buffer reads as zero: the API checks the application's PID, never the layout
         let field = |at: usize| crate::le::u32(params, at);
         let app = match field(4) {
@@ -1620,13 +1631,33 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if object == app || self.object(app, object).is_none() {
             return status::INVALID_OBJECT_PARENT;
         }
-        if self
-            .resource_slot(app, object)
-            .and_then(|s| self.resources[s])
-            .is_some_and(|res| {
-                res.firmware_only_mirror || (res.gsp_placeholder && res.mirror_session_retired)
-            })
-        {
+        let mut cur = object;
+        let mut seen = [0u32; MAX_RESOURCE_DEPTH as usize];
+        for depth in 0..seen.len() {
+            if cur == 0 || cur == app {
+                break;
+            }
+            if seen[..depth].contains(&cur) {
+                return status::INVALID_OBJECT_PARENT;
+            }
+            seen[depth] = cur;
+            let Some(slot) = self.resource_slot(app, cur) else {
+                return status::INVALID_OBJECT_PARENT;
+            };
+            let Some(res) = self.resources[slot] else {
+                return status::INVALID_OBJECT_PARENT;
+            };
+            if depth == 0 && res.is_non_shareable_mirror() {
+                return status::INVALID_OBJECT_PARENT;
+            }
+            if (res.firmware_only_mirror || res.gsp_placeholder)
+                && !objects.matches_firmware_only_mirror(&res.object(), res.class_entry_id)
+            {
+                return status::INVALID_OBJECT_PARENT;
+            }
+            cur = res.parent;
+        }
+        if cur != 0 && cur != app {
             return status::INVALID_OBJECT_PARENT;
         }
         // RS_ACCESS_DEBUG on the object, not the right to duplicate it (kernel_sm_debugger_session.c:284-301)
@@ -1751,7 +1782,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(res) = self.resources[slot] else {
             return Err(status::OBJECT_NOT_FOUND);
         };
-        if res.firmware_only_mirror || (res.gsp_placeholder && res.mirror_session_retired) {
+        if res.is_non_shareable_mirror() {
             return Err(status::OBJECT_NOT_FOUND);
         }
         if !self.may_share_from(
@@ -3012,7 +3043,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
         }
         if request.class == 0x83de && !caller.is_kernel() {
-            let st = self.debugger_target(caller, request.root, params);
+            let st = self.debugger_target(caller, request.root, params, objects);
             if st != status::OK {
                 return st;
             }
