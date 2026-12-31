@@ -457,6 +457,11 @@ struct nv_rs_drm_connector {
 	 * DP++ adapter connects on the sibling display ID. */
 	u32 primary_dpy_id;
 	u32 partner_dpy_id;
+	/* Latest probed sibling when detect() sees a DP++ partner change; kept
+	 * separate from `info` so ordinary page flips keep the programmed route
+	 * until an atomic modeset promotes it. */
+	struct nv_rs_kms_connector_info pending_info;
+	bool has_pending_route;
 #ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
 	bool edid_has_audio;
 #endif
@@ -4772,6 +4777,22 @@ out_exit:
 	return ret;
 }
 
+static bool nv_rs_conn_matches_dpy(const struct nv_rs_drm_connector *nv_conn, u32 dpy_id)
+{
+	u32 primary_dpy = nv_conn->primary_dpy_id
+				  ? nv_conn->primary_dpy_id
+				  : nv_conn->info.dpy_id;
+
+	return nv_conn->info.dpy_id == dpy_id || primary_dpy == dpy_id ||
+	       (nv_conn->partner_dpy_id && nv_conn->partner_dpy_id == dpy_id);
+}
+
+static const struct nv_rs_kms_connector_info *
+nv_rs_conn_detected_info(const struct nv_rs_drm_connector *nv_conn)
+{
+	return nv_conn->has_pending_route ? &nv_conn->pending_info : &nv_conn->info;
+}
+
 static int nv_rs_ioctl_get_conn_for_dpy(struct drm_device *dev, void *data,
 					struct drm_file *file_priv)
 {
@@ -4789,7 +4810,7 @@ static int nv_rs_ioctl_get_conn_for_dpy(struct drm_device *dev, void *data,
 	}
 	drm_connector_list_iter_begin(dev, &iter);
 	drm_for_each_connector_iter(conn, &iter) {
-		if (to_nv_conn(conn)->info.dpy_id == p->dpyId) {
+		if (nv_rs_conn_matches_dpy(to_nv_conn(conn), p->dpyId)) {
 			p->connectorId = conn->base.id;
 			ret = 0;
 			break;
@@ -5565,7 +5586,7 @@ static int nv_rs_drm_atomic_check(struct drm_device *dev,
 		struct nv_rs_drm_connector *conn = &nv_dev->connectors[i];
 		struct drm_connector_state *cs;
 
-		if (conn->info.dpy_id != dpy)
+		if (!nv_rs_conn_matches_dpy(conn, dpy))
 			continue;
 		cs = drm_atomic_get_new_connector_state(state, &conn->base);
 		if (!cs)
@@ -5992,9 +6013,12 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 					if (!cs)
 						cs = nv_conn->base.state;
 					if (cs && cs->crtc == crtc) {
-						dpy_id = nv_conn->info.dpy_id;
-						conn_type = nv_conn->info.type;
-						sor_index = nv_conn->info.sor_index;
+						const struct nv_rs_kms_connector_info *ci_info =
+							nv_rs_conn_detected_info(nv_conn);
+
+						dpy_id = ci_info->dpy_id;
+						conn_type = ci_info->type;
+						sor_index = ci_info->sor_index;
 						break;
 					}
 				}
@@ -6190,6 +6214,14 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 			struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[ci];
 
 			if (nv_conn->base.state && nv_conn->base.state->crtc == crtc) {
+				if (drm_atomic_crtc_needs_modeset(crtc_state) &&
+				    nv_conn->has_pending_route) {
+					u8 connected = nv_conn->info.connected;
+
+					nv_conn->info = nv_conn->pending_info;
+					nv_conn->info.connected = connected;
+					nv_conn->has_pending_route = false;
+				}
 				commit.dpy_id = nv_conn->info.dpy_id;
 				commit.connector_type = nv_conn->info.type;
 				commit.sor_index = nv_conn->info.sor_index;
@@ -6366,7 +6398,7 @@ static int nv_rs_conn_get_modes_kms(struct drm_connector *connector,
 
 	edid_buf = kzalloc(NV_RS_KMS_EDID_MAX_BYTES, GFP_KERNEL);
 	if (edid_buf && kms &&
-	    nv_kms.get_edid(kms, nv_conn->info.dpy_id,
+	    nv_kms.get_edid(kms, nv_rs_conn_detected_info(nv_conn)->dpy_id,
 			    edid_buf, NV_RS_KMS_EDID_MAX_BYTES, &edid_len) == 0 &&
 	    edid_len >= 128) {
 #ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
@@ -6509,11 +6541,22 @@ static enum drm_connector_status nv_rs_conn_detect_kms(struct drm_connector *con
 				else
 					chosen = alt;
 
-				if (chosen)
-					nv_conn->info = *chosen;
+				if (chosen) {
+					if (chosen->dpy_id == nv_conn->info.dpy_id) {
+						nv_conn->info = *chosen;
+						nv_conn->has_pending_route = false;
+					} else {
+						/* Preserve the programmed scanout route until
+						 * an atomic modeset switches siblings. */
+						nv_conn->info.connected = chosen->connected;
+						nv_conn->pending_info = *chosen;
+						nv_conn->has_pending_route = true;
+					}
 				/* A full snapshot may have more displays than fit in conns. */
-				else if (count < NV_RS_KMS_MAX_CONNECTORS)
+				} else if (count < NV_RS_KMS_MAX_CONNECTORS) {
 					nv_conn->info.connected = 0;
+					nv_conn->has_pending_route = false;
+				}
 			}
 			kfree(conns);
 		}
@@ -6562,8 +6605,11 @@ static enum drm_mode_status nv_rs_conn_mode_valid_kms(
 		struct nv_rs_kms_mode_timings tm;
 
 		nv_rs_drm_mode_to_kms_timings(mode, &tm);
-		if (nv_kms.validate_mode(kms, nv_conn->info.dpy_id,
-					 nv_conn->info.type, nv_conn->info.sor_index,
+		const struct nv_rs_kms_connector_info *ci_info =
+			nv_rs_conn_detected_info(nv_conn);
+
+		if (nv_kms.validate_mode(kms, ci_info->dpy_id,
+					 ci_info->type, ci_info->sor_index,
 					 &tm, 0U) != 0)
 			return MODE_CLOCK_HIGH;
 	}

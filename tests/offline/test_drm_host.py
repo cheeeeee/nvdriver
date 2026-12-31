@@ -3629,24 +3629,85 @@ TEST_HARNESS_C = textwrap.dedent(
         M.last_get_edid_dpy_id = 0u;
         assert(c1->helper_private->get_modes(c1) >= 1 && M.last_get_edid_dpy_id == 0x400u);
 
-        /* Hotplug passive DP++ adapter on TMDS sibling 0x200 -> switches active dpy_id */
+        /* Verify both sibling display IDs resolve to the same grouped connector via ioctl 0x11 */
+        struct drm_driver *drv = M.captured_driver;
+        struct file f1 = { .refs = 1 };
+        struct drm_file fp;
+        memset(&fp, 0, sizeof(fp));
+        fp.filp = &f1;
+        assert(drv->open(dev, &fp) == 0);
+        struct uapi_conn_for_dpy q = { .dpyId = 0x100u };
+        assert(find_ioctl(drv, 0x11)(dev, &q, &fp) == 0 && q.connectorId == c0->base.id);
+        q = (struct uapi_conn_for_dpy){ .dpyId = 0x200u };
+        assert(find_ioctl(drv, 0x11)(dev, &q, &fp) == 0 && q.connectorId == c0->base.id);
+        q = (struct uapi_conn_for_dpy){ .dpyId = 0x400u };
+        assert(find_ioctl(drv, 0x11)(dev, &q, &fp) == 0 && q.connectorId == c1->base.id);
+        q = (struct uapi_conn_for_dpy){ .dpyId = 0x800u };
+        assert(find_ioctl(drv, 0x11)(dev, &q, &fp) == 0 && q.connectorId == c1->base.id);
+
+        /* Set up CRTC flush harness on c0 to distinguish ordinary flips vs atomic modesets */
+        struct drm_crtc *crtc = list_first_entry(&dev->mode_config.crtc_list, struct drm_crtc, head);
+        struct drm_crtc_state cs;
+        struct drm_connector_state conn_st;
+        struct drm_atomic_state st;
+        memset(&cs, 0, sizeof(cs));
+        memset(&conn_st, 0, sizeof(conn_st));
+        memset(&st, 0, sizeof(st));
+        cs.enable = true;
+        cs.active = true;
+        cs.adjusted_mode = (struct drm_display_mode){ .clock = 148500, .hdisplay = 1920, .vdisplay = 1080 };
+        st.num_crtcs = 1;
+        st.crtcs[0] = crtc;
+        st.new_crtc_states[0] = &cs;
+        conn_st.connector = c0;
+        conn_st.crtc = crtc;
+        struct drm_connector_state *saved_conn_st = c0->state;
+        struct drm_crtc_state *saved_crtc_st = crtc->state;
+        c0->state = &conn_st;
+        crtc->state = &cs;
+
+        /* Hotplug passive DP++ adapter on TMDS sibling 0x200:
+         * - get_modes() sees 0x200
+         * - ordinary page flip keeps programmed route 0x100
+         * - atomic modeset promotes and commits 0x200 */
         M.conn_connected[0] = 1u;
         assert(c0->funcs->detect(c0, true) == connector_status_connected);
         M.last_get_edid_dpy_id = 0u;
         assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x200u);
+        M.commit_head_calls = 0;
+        M.last_commit_dpy_id = 0u;
+        cs.mode_changed = false;
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.commit_head_calls == 1 && M.last_commit_dpy_id == 0x100u);
+        cs.mode_changed = true;
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.commit_head_calls == 2 && M.last_commit_dpy_id == 0x200u);
+        /* Both sibling IDs still resolve to c0 after promotion */
+        q = (struct uapi_conn_for_dpy){ .dpyId = 0x100u };
+        assert(find_ioctl(drv, 0x11)(dev, &q, &fp) == 0 && q.connectorId == c0->base.id);
 
-        /* Switch to native DP on primary sibling 0x100 */
+        /* Switch to native DP on primary sibling 0x100: ordinary flip stays on 0x200 until modeset */
         M.conn_connected[0] = 0u;
         M.conn_connected[1] = 1u;
         assert(c0->funcs->detect(c0, true) == connector_status_connected);
         M.last_get_edid_dpy_id = 0u;
         assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x100u);
+        cs.mode_changed = false;
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.commit_head_calls == 3 && M.last_commit_dpy_id == 0x200u);
+        cs.mode_changed = true;
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.commit_head_calls == 4 && M.last_commit_dpy_id == 0x100u);
 
         /* Unplug both -> disconnected, back on primary DP dpy_id */
         M.conn_connected[1] = 0u;
         assert(c0->funcs->detect(c0, true) == connector_status_disconnected);
         M.last_get_edid_dpy_id = 0u;
         assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x100u);
+
+        c0->state = saved_conn_st;
+        crtc->state = saved_crtc_st;
+        drv->postclose(dev, &fp);
         mock_drm_module_exit();
         mock_drm_assert_clean();
 
