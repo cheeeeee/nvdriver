@@ -2800,8 +2800,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             && matches!(
                 base,
                 Some(ActiveShareList::Resource(src_slot))
-                    if self.resources[src_slot]
-                        .is_some_and(|r| r.strip_grants_on_unsuspend || r.pending_policy_reset)
+                    if self.resources[src_slot].is_some_and(|r| {
+                        r.strip_grants_on_unsuspend || (suspended && r.pending_policy_reset)
+                    })
             );
         if !modified {
             if let Some(list) = base {

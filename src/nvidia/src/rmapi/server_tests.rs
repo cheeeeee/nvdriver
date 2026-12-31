@@ -6846,6 +6846,55 @@ fn compose_require_on_child_copies_strip_grants_from_pending_reset_parent() {
             lookup(&parents, cl, obj)
         })
     );
+
+    // Unsuspended control: when neither `p2` nor `c2` is suspended, `pending_policy_reset`
+    // (waiting on live child `x2`) must NOT mark `c2`'s new COMPOSE grant as strip-on-unsuspend.
+    let (mut p2, mut x2, mut c2, mut other) = (0x651u32, 0x652u32, 0x653u32, 0x654u32);
+    server
+        .import_resource(&owner, root, root, &mut p2, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, p2, &mut x2, 0x2, 0x2, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, root, &mut other, 0x2, 0x2, false)
+        .unwrap();
+    parents.extend([(root, p2, root), (root, x2, p2), (root, other, root)]);
+    assert_eq!(
+        server.share_resource_with(&owner, root, p2, 0, 1, 0, ACCESS_DUP_OBJECT, |cl, obj| {
+            lookup(&parents, cl, obj)
+        }),
+        status::OK
+    );
+    server.reset_confirmed_share_policy_with(root, root, p2, |cl, obj| lookup(&parents, cl, obj));
+    assert!(!server.strip_grants_on_unsuspend_for_test(root, p2));
+
+    server
+        .import_resource(&owner, root, p2, &mut c2, 0x2, 0x2, false)
+        .unwrap();
+    parents.push((root, c2, p2));
+    assert_eq!(
+        server.share_resource_with(
+            &owner,
+            root,
+            c2,
+            0,
+            crate::rmapi::client::SHARE_TYPE_ALL,
+            u16::from(crate::rmapi::client::SHARE_ACTION_COMPOSE),
+            ACCESS_DUP_OBJECT,
+            |cl, obj| lookup(&parents, cl, obj),
+        ),
+        status::OK
+    );
+    assert!(!server.strip_grants_on_unsuspend_for_test(root, c2));
+
+    // A client-wide retry triggered by an unrelated handle must keep `c2`'s grant live.
+    server.clear_share_suspended_with(root, other, |cl, obj| lookup(&parents, cl, obj));
+    assert!(
+        server.may_dup_from_device_with_parent(&stranger, 0, root, c2, false, |cl, obj| {
+            lookup(&parents, cl, obj)
+        })
+    );
 }
 
 /// 0x100 is `RMCTRL_FLAGS_API_LOCK_READONLY`, 0x40 `ROUTE_TO_PHYSICAL`, 0x40_0000 `NO_API_LOCK`.
