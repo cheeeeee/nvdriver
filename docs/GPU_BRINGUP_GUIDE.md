@@ -277,6 +277,22 @@ for line in sys.stdin:
 " "$DMESG_START_TS"
 }
 
+# nvidia_rs.ko imports symbols from this helper module, and insmod resolves no dependencies.
+# A helper from an earlier build stays loaded. srcversion can match after a rebuild with other flags, so compare the
+# GNU build-id as well. If the two differ, or the build-id cannot be read, stop. `sudo rmmod nvidia_rs_dma_retention`
+# is safe only while nvidia_rs is not loaded. If the helper is in use, do not force it: it still holds DMA memory of
+# a GPU, until that GPU is unplugged or the host reboots.
+if [ -d /sys/module/nvidia_rs_dma_retention ]; then
+  note_dir=$(mktemp -d) || exit 1
+  note_ok=no
+  objcopy -O binary --only-section=.note.gnu.build-id kernel-open/nvidia_rs_dma_retention.ko "$note_dir/dma_retention.note" &&
+    sudo cmp -s "$note_dir/dma_retention.note" /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id && note_ok=yes
+  rm -rf "$note_dir"
+  [ "$note_ok" = yes ] ||
+    { echo "nvidia_rs_dma_retention build-id differs from the new build or cannot be read: see the comment above" >&2; exit 1; }
+else
+  sudo insmod kernel-open/nvidia_rs_dma_retention.ko
+fi
 sudo insmod kernel-open/nvidia_rs.ko \
   "pci_target=$BDF" \
   driver_version=580.178.04 \
@@ -361,6 +377,22 @@ stage3b_fail() {
   exit 1
 }
 
+# nvidia_rs.ko imports symbols from this helper module, and insmod resolves no dependencies.
+# A helper from an earlier build stays loaded. srcversion can match after a rebuild with other flags, so compare the
+# GNU build-id as well. If the two differ, or the build-id cannot be read, stop. `rmmod nvidia_rs_dma_retention`
+# is safe only while nvidia_rs is not loaded. If the helper is in use, do not force it: it still holds DMA memory of
+# a GPU, until that GPU is unplugged or the host reboots.
+if [ -d /sys/module/nvidia_rs_dma_retention ]; then
+  note_dir=$(mktemp -d) || exit 1
+  note_ok=no
+  objcopy -O binary --only-section=.note.gnu.build-id kernel-open/nvidia_rs_dma_retention.ko "$note_dir/dma_retention.note" &&
+    cmp -s "$note_dir/dma_retention.note" /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id && note_ok=yes
+  rm -rf "$note_dir"
+  [ "$note_ok" = yes ] ||
+    { echo "nvidia_rs_dma_retention build-id differs from the new build or cannot be read: see the comment above" >&2; exit 1; }
+else
+  insmod kernel-open/nvidia_rs_dma_retention.ko
+fi
 insmod kernel-open/nvidia_rs.ko \
   "pci_target=$BDF" \
   driver_version=580.178.04 \

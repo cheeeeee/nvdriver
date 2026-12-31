@@ -28,6 +28,7 @@ use super::status;
 use super::system::Gpu;
 use super::vaspace::{self, VaSpace};
 use crate::fifo::{self, RamfcParameters, RamfcServices, RunlistChannel};
+use crate::gpu::cilp_preempt::ComputePreemptMode;
 use crate::gpu::sm_errors::SmError;
 use crate::mmu::{ramin::Aperture, vram};
 use nv_rs_abi::{CardInfo, NvStatus, PciInfo};
@@ -129,6 +130,8 @@ pub(super) struct RecordingEngine {
     pub p2p_link: Option<[(u32, u32, u8); 2]>,
     /// `channel::restarts()` when a channel was last switched on.
     pub restarts: u64,
+    /// The signed Pascal runtime owns the compute-preemption path on this engine.
+    pub pascal_runtime_ramfc: bool,
 }
 
 impl Default for RecordingEngine {
@@ -188,6 +191,7 @@ impl Default for RecordingEngine {
             peer_ids: None,
             p2p_link: None,
             restarts: 0,
+            pascal_runtime_ramfc: false,
         }
     }
 }
@@ -241,6 +245,16 @@ impl Engine for RecordingEngine {
     }
     fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
         self.policy
+    }
+    fn uses_pascal_runtime_ramfc(&self, _: u32) -> bool {
+        self.pascal_runtime_ramfc
+    }
+    fn gp107_has_gr_main(&self, _: u32, _: u32) -> Result<bool, NvStatus> {
+        if self.pascal_runtime_ramfc {
+            Ok(false)
+        } else {
+            Err(status::NOT_SUPPORTED)
+        }
     }
     fn timestamp(&mut self, _: u32) -> [u32; 2] {
         [(self.time >> 32) as u32, self.time as u32]
@@ -12647,4 +12661,44 @@ fn a_debugger_reads_and_clears_the_sm_errors_of_its_context() {
         assert_eq!(read(&mut world, 0, sms, 0), (0, Vec::new()));
         assert_eq!(clear(&mut world, 0, sms), 0);
     }
+}
+
+#[test]
+fn pascal_runtime_routes_set_ctxsw_preemption_mode() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let mut params = [0u8; 32];
+    put(&mut params, 0, 1);
+    put(&mut params, 4, 0xdead_0001);
+    put(&mut params, 12, 1);
+
+    // Without the Pascal runtime predicate the legacy stub answers, as before.
+    let (st, _) = world.control(SUBDEVICE, gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE, &params);
+    assert_eq!(st, status::OK.0);
+
+    // With the signed/Pascal runtime predicate the handler resolves the handle and records
+    // the group's mode.
+    world.engine.pascal_runtime_ramfc = true;
+    let (st, _) = world.control(SUBDEVICE, gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE, &params);
+    assert_eq!(st, status::OBJECT_NOT_FOUND.0);
+    put(&mut params, 4, TSG);
+    let (st, _) = world.control(SUBDEVICE, gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE, &params);
+    assert_eq!(st, status::OK.0);
+    let group = world
+        .node
+        .classes
+        .channels
+        .group(world.client, TSG)
+        .unwrap();
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .gp107_compute_preemption(GPU, group.id),
+        Some(ComputePreemptMode::Cta)
+    );
+    put(&mut params, 12, 3);
+    let (st, _) = world.control(SUBDEVICE, gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE, &params);
+    assert_eq!(st, status::INVALID_ARGUMENT.0);
 }

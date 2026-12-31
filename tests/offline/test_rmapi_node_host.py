@@ -2288,6 +2288,12 @@ MOCK_SUPPORT_C = textwrap.dedent(
     void nv_rs_gpu_owner_put(struct nv_rs_gpu_owner *o) { if (o && o->refs > 0) o->refs--; }
     int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *o) { if (o) o->starts++; return 0; }
     int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *o) { if (o) o->stops++; return 0; }
+    int nv_rs_gpu_owner_read_client_vram(const struct nv_rs_gpu_owner *owner,
+                                        struct nv_rs_client_vram_snapshot *out) {
+        (void)owner;
+        (void)out;
+        return -ENODATA;
+    }
     struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *o) {
         if (!o)
             return NULL;
@@ -2715,7 +2721,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
     u32 nv_rs_gpu_events(void *n, u32 g, u32 m) { (void)n; (void)g; (void)m; return 0; }
     u32 nv_rs_gpu_events_retry(void *n, void *out, u32 cap) { (void)n; (void)out; (void)cap; return 0; }
     void nv_rs_gpu_events_dispatch_modeset(const void *items, u32 count) { (void)items; (void)count; }
-    void nv_rs_gpu_dispatch_pending_kcbs(void) {}
+    u32 nv_rs_gpu_acquire_pending_kcb_refs(u32 start_slot) { (void)start_slot; return 0; }
+    void nv_rs_gpu_dispatch_pending_kcbs(u32 slot_mask) { (void)slot_mask; }
+    void nv_rs_ga10x_take_pending_kcb_joins(void *out) { if (out) memset(out, 0, 36); }
+    void nv_rs_ga10x_finish_pending_kcb_joins(const void *batch) { (void)batch; }
 
     /* ---- Rust RMAPI FFI mocks ---- */
     void nv_rs_rmapi_rollback_os_desc(void *n, u32 c, u32 h, u64 id) { (void)n; (void)c; (void)h; (void)id; }
@@ -2918,6 +2927,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     void *nv_rs_sysmem_pool_pop_for_trim(u64 retain) { (void)retain; return NULL; }
     u64 nv_rs_sysmem_pool_len(void) { return 0; }
     void nv_rs_sysmem_pool_release_storage(void) {}
+    void nv_rs_rmapi_commit_client_vram(void) {}
     bool nv_rs_rmapi_memory_report(u32 g, u32 p, void *o) { (void)g; (void)p; memset(o, 0, 48); return true; }
     u32 nv_rs_rmapi_reg_ext_user_pages(u32 c, u32 d, u32 h, u32 g, u64 t, u64 b) {
         (void)c; (void)d; (void)h; (void)g; (void)t; (void)b; M.reg_ext_user_pages_calls++; return 0;

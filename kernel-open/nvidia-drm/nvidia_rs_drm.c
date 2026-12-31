@@ -5053,14 +5053,16 @@ static struct drm_framebuffer *nv_rs_fb_create(
 	}
 
 	num_planes = fmt_info->num_planes;
-	for (i = 0; i < num_planes; i++) {
-		planes[i].width = mode_cmd->width / (i ? fmt_info->hsub : 1U);
-		planes[i].height = mode_cmd->height / (i ? fmt_info->vsub : 1U);
+	if (num_planes > 1 && (!fmt_info->hsub || !fmt_info->vsub ||
+			       mode_cmd->height < fmt_info->vsub))
+		return ERR_PTR(-EINVAL);
 
-		if (planes[i].width == 0 || planes[i].height == 0) {
-			ret = -EINVAL;
-			goto err_put_objs;
-		}
+	for (i = 0; i < num_planes; i++) {
+		/* Size whole chroma samples and rows (stock divergence SD-3323).
+		 * Subtract first to avoid rounding overflow. */
+		planes[i].width = i ? 1U + (mode_cmd->width - 1U) / fmt_info->hsub : mode_cmd->width;
+		planes[i].height = i ? 1U + (mode_cmd->height - 1U) / fmt_info->vsub : mode_cmd->height;
+
 		planes[i].min_pitch = drm_format_info_min_pitch(fmt_info, i, planes[i].width);
 		if (planes[i].min_pitch == 0 ||
 		    (u64)mode_cmd->pitches[i] < planes[i].min_pitch) {

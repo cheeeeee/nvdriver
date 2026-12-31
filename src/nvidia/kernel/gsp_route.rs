@@ -12,6 +12,7 @@
 //! answer is used. Frees and file closes are mirrored. All entry points run under the RM API node's lock.
 use crate::ga10x::{self, is_ga10x_ambiguous_staged, Ga10xGpu};
 use crate::ga10x_objects::{self as objs, rm_free_confirmed};
+use crate::gsp_retire::{PendingRootTable, RetiredTree, pending_root_free_confirmed};
 use crate::rmapi_node::Node;
 use nv_rs_core::gpu::cpu_rm_info;
 use nv_rs_core::gpu::fb_heap_gmc;
@@ -71,7 +72,7 @@ unsafe extern "C" {
     #[cfg(not(test))]
     fn nv_rs_disable_cuda_p2() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_rmapi_nonstall_fast_invalidate();
+    fn nv_rs_rmapi_nonstall_fast_invalidate(off: bool);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_nonstall_fast_sync(
         entries: *const FastNonstallEntry,
@@ -1143,6 +1144,10 @@ struct Mirror {
     default_vaspace_set: bool,
     /// The clock boosts a subdevice holds in GSP-RM.
     perf_boosts: PerfBoosts,
+    /// The retired tree of a device whose GSP-RM FREE is unconfirmed, on that device and every
+    /// mirror below it: hidden from live lookups and kept, with the device's identity, for the
+    /// FREE's retry. Also used on a `CLASS_ROOT` mirror when `PENDING_ROOTS` is full.
+    retired: Option<RetiredTree>,
     /// Intrusive hash-chain next slot (`0` = end, else `slot_index + 1`) for `class != CLASS_ROOT`.
     next: u16,
 }
@@ -1194,6 +1199,7 @@ const EMPTY: Mirror = Mirror {
     cuda_limit_inflight: false,
     default_vaspace_set: false,
     perf_boosts: PerfBoosts::NONE,
+    retired: None,
     next: 0,
 };
 
@@ -1566,6 +1572,12 @@ fn table() -> &'static mut [Mirror; MAX_MIRRORS] {
     unsafe { &mut *core::ptr::addr_of_mut!(MIRRORS) }
 }
 
+fn mirrors() -> &'static [Mirror; MAX_MIRRORS] {
+    // SAFETY: all callers hold the RM API node lock and do not hold a mutable borrow of
+    // `MIRRORS` across this shared view.
+    unsafe { &*core::ptr::addr_of!(MIRRORS) }
+}
+
 fn roots_table() -> &'static mut [RootSlot; MAX_ROOTS] {
     unsafe { &mut *core::ptr::addr_of_mut!(ROOTS) }
 }
@@ -1692,8 +1704,9 @@ fn clear_mirror_slot(idx: usize) {
     t[idx].used = false;
     t[idx].zbc_mutated = false;
     t[idx].cuda_limit_inflight = false;
+    t[idx].retired = None;
     t[idx].next = 0;
-    if e.class == 0x80 || e.class == 0x2080 {
+    if e.retired.is_none() && (e.class == 0x80 || e.class == 0x2080) {
         clear_inflight_owed_for_object(e.gpu, e.client, e.object);
     }
     let mut hi = mirror_hi();
@@ -2041,13 +2054,45 @@ pub(crate) fn is_live_subdevice(client: u32, gpu: u32, handle: u32) -> bool {
     handle != 0 && find(client, handle).is_some_and(|m| m.class == 0x2080 && m.gpu == gpu)
 }
 
-/// Slot index of a mirrored object (not a client root) via O(1) hash lookup.
-fn find_slot(client: u32, object: u32) -> Option<usize> {
-    find_slot_of(table(), client, object, |m| m.class != CLASS_ROOT)
+/// Every mirror a scan may answer with. Retired trees (a device whose FREE is unconfirmed, and its
+/// subtree) are kept only for that FREE's retry and its release, which find them by their identity.
+fn live_mirrors() -> impl Iterator<Item = &'static Mirror> + Clone {
+    mirrors()[..mirror_hi()]
+        .iter()
+        .filter(|m| m.used && m.retired.is_none())
 }
 
-/// Search past mirrors with the same handles but a different class, owner or GPU.
-/// The caller passes [`table`] because it may already hold a borrow of it.
+/// Every mirror (not a client root) of `object` of `client`, live and retired, with its slot:
+/// its hash bucket alone.
+fn mirrors_of(client: u32, object: u32) -> impl Iterator<Item = (usize, Mirror)> {
+    let t = mirrors();
+    // SAFETY: all callers hold the RM API node lock; `MIRROR_BUCKETS` is read-only across iteration.
+    let mut cur = unsafe { (*core::ptr::addr_of!(MIRROR_BUCKETS))[mirror_bucket_idx(client, object)] };
+    core::iter::from_fn(move || {
+        let idx = usize::from(cur.checked_sub(1)?);
+        cur = t[idx].next;
+        Some((idx, t[idx]))
+    })
+    .filter(move |(_, m)| {
+        m.used && m.client == client && m.object == object && m.class != CLASS_ROOT
+    })
+}
+
+/// Slot index of a mirrored object (not a client root) that is live (`tree` `None`) or in retired
+/// tree `tree`. A handle names at most one live mirror, and at most one in each retired tree.
+fn slot_of(client: u32, object: u32, tree: Option<RetiredTree>) -> Option<usize> {
+    mirrors_of(client, object)
+        .find(|(_, m)| m.retired == tree)
+        .map(|(idx, _)| idx)
+}
+
+/// Slot index of a live mirrored object (not a client root, not retired) via O(1) hash lookup.
+fn find_slot(client: u32, object: u32) -> Option<usize> {
+    slot_of(client, object, None)
+}
+
+/// Search past live mirrors with the same handles but a different class, owner or GPU.
+/// The caller passes [`mirrors`] because it may already hold a borrow of it.
 fn find_slot_of(
     t: &[Mirror; MAX_MIRRORS],
     client: u32,
@@ -2058,7 +2103,12 @@ fn find_slot_of(
     while cur != 0 {
         let idx = (cur - 1) as usize;
         let m = &t[idx];
-        if m.used && m.client == client && m.object == object && wanted(m) {
+        if m.used
+            && m.retired.is_none()
+            && m.client == client
+            && m.object == object
+            && wanted(m)
+        {
             return Some(idx);
         }
         cur = m.next;
@@ -2068,7 +2118,7 @@ fn find_slot_of(
 
 /// A mirrored object (not a client root) via O(1) hash lookup.
 fn find(client: u32, object: u32) -> Option<Mirror> {
-    find_slot(client, object).map(|idx| table()[idx])
+    find_slot(client, object).map(|idx| mirrors()[idx])
 }
 
 /// The mirror of `parent` that `object` may be made under in GSP-RM: the caller's own (`owner`) and on the GPU the RM
@@ -2083,7 +2133,28 @@ fn find_parent(node: &Node, client: u32, parent: u32, object: u32, owner: u64) -
 fn find_root(gpu: u32, client: u32) -> Option<Mirror> {
     let i = find_root_slot(gpu, client)?;
     let r = active_roots()[i];
-    Some(table()[r.mirror_idx as usize])
+    let m = mirrors()[r.mirror_idx as usize];
+    (m.used && m.class == CLASS_ROOT && m.retired.is_none()).then_some(m)
+}
+
+fn find_retired_root(gpu: u32, client: u32) -> Option<usize> {
+    mirrors()[..mirror_hi()].iter().position(|m| {
+        m.used
+            && m.class == CLASS_ROOT
+            && m.retired.is_some()
+            && m.gpu == gpu
+            && m.client == client
+    })
+}
+
+fn has_retired_trees_of(gpu: u32, client: u32) -> bool {
+    mirrors()[..mirror_hi()].iter().any(|m| {
+        m.used
+            && m.gpu == gpu
+            && m.client == client
+            && m.retired.is_some()
+            && m.is_device()
+    })
 }
 
 fn has_mirror_capacity_for_owner(owner: u64) -> bool {
@@ -2107,7 +2178,7 @@ fn add(m: Mirror) -> bool {
     if !has_mirror_capacity_for_owner(m.owner) {
         return false;
     }
-    let root_slot = if m.class == CLASS_ROOT {
+    let root_slot = if m.class == CLASS_ROOT && m.retired.is_none() {
         let Some(ri) = roots_table().iter().position(|r| !r.used) else {
             return false;
         };
@@ -2169,6 +2240,21 @@ fn record(g: &mut Ga10xGpu, m: Mirror) -> Result<(), u32> {
 #[inline]
 fn drop_mirror_slot(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    mut g: Option<&mut Ga10xGpu>,
+    release_fw: bool,
+    slot: usize,
+    client: u32,
+    e: Mirror,
+) {
+    if e.retired.is_none() {
+        forget_host_state(gpu_nice, g.as_deref_mut(), client, &e);
+    }
+    end_mirror_slot(g, release_fw, slot, client, e);
+}
+
+/// Clears mirror `slot` of `client`; its kernel-side state goes when GSP-RM freed the object
+/// (`release_fw`), and its VA spaces are kept for recovery otherwise.
+fn end_mirror_slot(
     g: Option<&mut Ga10xGpu>,
     release_fw: bool,
     slot: usize,
@@ -2176,12 +2262,6 @@ fn drop_mirror_slot(
     e: Mirror,
 ) {
     clear_mirror_slot(slot);
-    if e.class == 0xa06c || is_gsp_channel_class(e.class) || e.class == 0x2080 {
-        gpu_nice.remove_object(client, e.object);
-    }
-    if e.class == 0x2080 || is_nvdisp_api_class(e.class) {
-        clear_nonstall_actions(|a| a.client == client && a.gpu == e.gpu && a.source == e.object);
-    }
     let mut unconfirmed_zbc_fallback = false;
     if e.class == 0x9096 && e.zbc_mutated {
         if release_fw {
@@ -2191,29 +2271,55 @@ fn drop_mirror_slot(
         }
     }
     if let Some(g) = g {
-        if e.class == 0x2080 {
-            g.clear_nvenc_overflow_object(client, e.object);
-            if g.compute_mode_res_client == client {
-                g.compute_mode_res_client = 0;
-            }
-        } else if e.class == 0x9096 && (e.zbc_mutated || g.zbc_mutated) {
-            g.rm_ctrl_cache.invalidate_keyed(0x9096_0107);
-        }
         if unconfirmed_zbc_fallback {
             g.zbc_mutated = true;
         }
-        // An event GSP-RM posted before its free must not wake a later event of the client with the same handle
-        // (posts match by `(client, hEvent)`; a handle names one object of a client, so only an event's can match).
-        g.purge_gsp_posted_events(client, Some(e.object));
-        if release_fw {
-            objs::obj_free(g, client, e.object);
-        } else {
-            objs::mark_vas_retained(g, client, e.object);
-            if is_gsp_channel_class(e.class) {
-                objs::retire_channels_host(g, client, Some(e.object));
+        let reused_live = e.retired.is_some()
+            && mirrors_of(client, e.object).any(|(_, m)| m.gpu == e.gpu && m.retired.is_none());
+        if !reused_live {
+            if release_fw {
+                g.purge_gsp_posted_events(client, Some(e.object));
+                objs::obj_free(g, client, e.object);
+            } else {
+                objs::mark_vas_retained(g, client, e.object);
+                if is_gsp_channel_class(e.class) {
+                    objs::retire_channels_host(g, client, Some(e.object));
+                }
             }
         }
     }
+}
+
+/// Drops the host-only state of `e` of `client`, which GSP-RM never uses and which is keyed by
+/// handle: scheduling records, non-stall actions, NVENC overflow slots, compute-mode reservation,
+/// ZBC cache, and queued GSP-posted events.
+fn forget_host_state(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    g: Option<&mut Ga10xGpu>,
+    client: u32,
+    e: &Mirror,
+) {
+    if e.class == 0xa06c || is_gsp_channel_class(e.class) || e.class == 0x2080 {
+        gpu_nice.remove_object(client, e.object);
+    }
+    if e.class == 0x80 || e.class == 0x2080 {
+        clear_inflight_owed_for_object(e.gpu, client, e.object);
+    }
+    if e.class == 0x2080 || is_nvdisp_api_class(e.class) {
+        clear_nonstall_actions(|a| a.client == client && a.gpu == e.gpu && a.source == e.object);
+    }
+    let Some(g) = g else { return };
+    if e.class == 0x2080 {
+        g.clear_nvenc_overflow_object(client, e.object);
+        if g.compute_mode_res_client == client {
+            g.compute_mode_res_client = 0;
+        }
+    } else if e.class == 0x9096 && (e.zbc_mutated || g.zbc_mutated) {
+        g.rm_ctrl_cache.invalidate_keyed(0x9096_0107);
+    }
+    // An event GSP-RM posted before its free must not wake a later event of the client with the same handle
+    // (posts match by `(client, hEvent)`; a handle names one object of a client, so only an event's can match).
+    g.purge_gsp_posted_events(client, Some(e.object));
 }
 
 #[inline]
@@ -2319,11 +2425,10 @@ fn sync_hwmon_after_power_limit_set(
     }
 }
 
-/// Drops `object` of `client` on `gpu` and every mirror below it (repeated passes: no temporaries).
-/// Host-side NVENC overflow entries for dropped `0x2080` mirrors are always cleared when `g` is
-/// present; firmware-owned kernel-side state goes via `objs::obj_free` only when `release_fw` is
-/// `true` (GSP-RM confirmed the free).
-#[inline(never)]
+/// Drops live `object` of `client` on `gpu` and every live mirror below it, and nothing else of
+/// the client. Host-side state for dropped mirrors is always cleared when `g` is present;
+/// firmware-owned kernel-side state goes via `objs::obj_free` only when `release_fw` is `true`
+/// (GSP-RM confirmed the free).
 fn drop_subtree(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     g: Option<&mut Ga10xGpu>,
@@ -2332,41 +2437,215 @@ fn drop_subtree(
     client: u32,
     object: u32,
 ) {
+    drop_tree(
+        gpu_nice,
+        g,
+        release_fw,
+        Mirror {
+            gpu,
+            client,
+            object,
+            ..EMPTY
+        },
+    );
+}
+
+/// [`drop_subtree`] of `top` within its own tree: live, or the retired tree it belongs to.
+#[inline(never)]
+fn drop_tree(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    g: Option<&mut Ga10xGpu>,
+    release_fw: bool,
+    top: Mirror,
+) {
     let mut g = g;
-    let hi = mirror_hi();
-    for i in 0..hi {
-        let e = table()[i];
-        if e.used
-            && e.gpu == gpu
-            && e.client == client
-            && e.object == object
-            && e.class != CLASS_ROOT
-        {
-            drop_mirror_slot(gpu_nice, g.as_deref_mut(), release_fw, i, client, e);
-        }
-    }
-    loop {
-        let mut changed = false;
-        let hi = mirror_hi();
-        for i in 0..hi {
-            let e = table()[i];
-            if !e.used || e.gpu != gpu || e.client != client || e.class == CLASS_ROOT {
-                continue;
+    each_deepest_first(top, |i, e| {
+        drop_mirror_slot(gpu_nice, g.as_deref_mut(), release_fw, i, top.client, e);
+    });
+    if top.retired.is_none() {
+        // Reap any remaining same-(gpu, client) live non-root orphans whose parent is missing
+        // (e.g. parent == 0, already absent, or deeper than MAX_SUBTREE_DEPTH) until fixed point.
+        let has_live_root = find_root(top.gpu, top.client).is_some();
+        loop {
+            let mut reaped = false;
+            for i in 0..mirror_hi() {
+                let e = table()[i];
+                if e.used
+                    && e.gpu == top.gpu
+                    && e.client == top.client
+                    && e.class != CLASS_ROOT
+                    && e.retired.is_none()
+                    && !(has_live_root && e.parent == top.client)
+                    && !mirrors_of(top.client, e.parent)
+                        .any(|(_, m)| m.gpu == top.gpu && m.retired.is_none())
+                {
+                    drop_mirror_slot(gpu_nice, g.as_deref_mut(), release_fw, i, top.client, e);
+                    reaped = true;
+                }
             }
-            let parent_present = (e.parent == client && find_root(gpu, client).is_some())
-                || find(client, e.parent).is_some_and(|p| p.gpu == gpu);
-            if !parent_present {
-                drop_mirror_slot(gpu_nice, g.as_deref_mut(), release_fw, i, client, e);
-                changed = true;
+            if !reaped {
+                break;
             }
-        }
-        if !changed {
-            break;
         }
     }
 }
 
+/// Deeper than any RM object hierarchy (client, device, subdevice, channel group, channel, engine
+/// object, event).
+const MAX_SUBTREE_DEPTH: usize = 16;
+
+/// How many parent links lead from `e` up to `object`, when `e` is below it. Each parent is
+/// resolved on `e.gpu` in `e`'s own tree, so a handle reused on another GPU or in another tree
+/// never joins the chain.
+fn depth_below(client: u32, object: u32, e: &Mirror) -> Option<usize> {
+    let mut parent = e.parent;
+    for depth in 1..=MAX_SUBTREE_DEPTH {
+        if parent == object {
+            return Some(depth);
+        }
+        parent = mirrors_of(client, parent)
+            .find(|(_, m)| m.gpu == e.gpu && m.retired == e.retired)?
+            .1
+            .parent;
+    }
+    None
+}
+
+/// Calls `f` on every mirror below `top` in `top`'s own tree (live, or its retired tree), deepest
+/// first, and then on `top`. A call may change the slot it is given: each mirror's parent links
+/// are read before any mirror above it.
+fn each_deepest_first(top: Mirror, mut f: impl FnMut(usize, Mirror)) {
+    let below = |e: &Mirror| {
+        e.used
+            && e.gpu == top.gpu
+            && e.client == top.client
+            && e.class != CLASS_ROOT
+            && e.retired == top.retired
+    };
+    let deepest = mirrors()[..mirror_hi()]
+        .iter()
+        .filter(|e| below(e))
+        .filter_map(|e| depth_below(top.client, top.object, e))
+        .max()
+        .unwrap_or(0);
+    for depth in (1..=deepest).rev() {
+        for i in 0..mirror_hi() {
+            let e = table()[i];
+            if below(&e) && depth_below(top.client, top.object, &e) == Some(depth) {
+                f(i, e);
+            }
+        }
+    }
+    for i in 0..mirror_hi() {
+        let e = table()[i];
+        if below(&e) && e.object == top.object {
+            f(i, e);
+        }
+    }
+}
+
+/// Live device `m`'s first FREE reached GSP-RM without a confirmed answer: the device and every
+/// live mirror below it become one new retired tree. Their native objects are gone, so their
+/// host-only state goes now, while their handles still name them alone.
+#[cfg_attr(not(test), allow(dead_code))]
+fn mark_retiring(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    g: Option<&mut Ga10xGpu>,
+    m: Mirror,
+) {
+    if m.retired.is_some()
+        || !mirrors_of(m.client, m.object).any(|(_, e)| e.gpu == m.gpu && e.retired.is_none())
+    {
+        return;
+    }
+    let tree = Some(RetiredTree::next(m.gpu));
+    let mut g = g;
+    each_deepest_first(m, |i, e| {
+        forget_host_state(gpu_nice, g.as_deref_mut(), m.client, &e);
+        table()[i].retired = tree;
+    });
+}
+
+/// A client whose GSP-RM FREE was not confirmed: every remaining live device tree is marked
+/// retiring, and every other live mirror of `(gpu, client)` is dropped. When `keep_retired_root`
+/// is `true` (`PENDING_ROOTS` was full), `CLASS_ROOT` is marked retired in place (and removed from
+/// `ROOTS`) so it stays out of `find_root` while remaining reachable via `find_retired_root`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn drop_client_keeping_retiring(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    g: Option<&mut Ga10xGpu>,
+    gpu: u32,
+    client: u32,
+    keep_retired_root: bool,
+) {
+    let mut g = g;
+    for i in 0..mirror_hi() {
+        let dev = mirrors()[i];
+        if dev.used
+            && dev.gpu == gpu
+            && dev.client == client
+            && dev.is_device()
+            && dev.retired.is_none()
+        {
+            mark_retiring(gpu_nice, g.as_deref_mut(), dev);
+        }
+    }
+    for i in 0..mirror_hi() {
+        let e = table()[i];
+        if e.used && e.gpu == gpu && e.client == client && e.retired.is_none() {
+            if e.class == CLASS_ROOT {
+                remove_root_slot(i);
+                if keep_retired_root {
+                    table()[i].retired = Some(RetiredTree::next(gpu));
+                } else {
+                    clear_mirror_slot(i);
+                }
+            } else {
+                drop_mirror_slot(gpu_nice, g.as_deref_mut(), false, i, client, e);
+            }
+        }
+    }
+}
+
+static mut PENDING_ROOTS: PendingRootTable = PendingRootTable::new();
+
+fn pending_roots() -> &'static mut PendingRootTable {
+    // SAFETY: all callers hold the RM API node lock (`nv_rs_rmapi_lock`), which serializes
+    // access to `PENDING_ROOTS`, and no nested borrow overlaps this call.
+    unsafe { &mut *core::ptr::addr_of_mut!(PENDING_ROOTS) }
+}
+
+fn find_pending_root(gpu: u32, client: u32) -> Option<usize> {
+    pending_roots().find(gpu, client)
+}
+
+fn record_pending_root(gpu: u32, client: u32, owner: u64, from_free: bool) -> bool {
+    if pending_roots().record(gpu, client, owner, from_free) {
+        return true;
+    }
+    trace(
+        b"pending root table full: root untracked (gpu, client, from_free)\0",
+        gpu,
+        client,
+        from_free as u32,
+        0,
+    );
+    false
+}
+
+pub(crate) fn clear_pending_root_for(gpu: u32, client: u32) {
+    let _ = pending_roots().clear_for(gpu, client);
+    while let Some(slot) = find_retired_root(gpu, client) {
+        clear_mirror_slot(slot);
+    }
+}
+
+fn clear_pending_roots_gpu(gpu: u32) {
+    pending_roots().clear_gpu(gpu);
+}
+
 fn drop_client(gpu: u32, client: u32) {
+    clear_pending_root_for(gpu, client);
     let hi = mirror_hi();
     for i in 0..hi {
         let e = table()[i];
@@ -2386,6 +2665,7 @@ pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::G
     kcb_track_remove_all_gpu(gpu);
     disp_bind_track_remove_gpu(gpu);
     purge_route_caches_gpu(gpu);
+    clear_pending_roots_gpu(gpu);
     clear_inflight_owed_for_gpu(gpu);
     let mm_hi = mem_mappers_hi();
     for i in 0..mm_hi {
@@ -2540,6 +2820,38 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64, process_id: u32) -> 
         // Only the owner that the mirror records may continue it.
         return root.owner == owner;
     }
+    if let Some(idx) = find_pending_root(g.gpu_id, client) {
+        if let Some(&pr) = pending_roots().get(idx) {
+            if !pr.orphaned && pr.owner != owner {
+                return false;
+            }
+            if !pr.from_free && has_retired_trees_of(g.gpu_id, client) {
+                return false;
+            }
+            let free_r = g.rm_free(client, 0, client);
+            if !pending_root_free_confirmed(free_r) {
+                return false;
+            }
+            g.purge_gsp_posted_events(client, None);
+            objs::client_free(g, client);
+            if pr.from_free {
+                drop_client(g.gpu_id, client);
+            } else {
+                pending_roots().clear(idx);
+            }
+        }
+    } else if let Some(slot) = find_retired_root(g.gpu_id, client) {
+        if mirrors()[slot].owner != owner {
+            return false;
+        }
+        let free_r = g.rm_free(client, 0, client);
+        if !pending_root_free_confirmed(free_r) {
+            return false;
+        }
+        g.purge_gsp_posted_events(client, None);
+        objs::client_free(g, client);
+        drop_client(g.gpu_id, client);
+    }
     // Check per-owner quota, global mirror capacity, and root-slot capacity before
     // allocating the firmware root so a rejected mirror can never orphan an untracked
     // root on GSP-RM.
@@ -2568,6 +2880,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64, process_id: u32) -> 
         release_pid(pid_ref);
         return false;
     }
+    clear_pending_root_for(g.gpu_id, client);
     let root = Mirror {
         used: true,
         zbc_mutated: false,
@@ -2584,6 +2897,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64, process_id: u32) -> 
         cuda_limit_inflight: false,
         default_vaspace_set: false,
         perf_boosts: PerfBoosts::NONE,
+        retired: None,
         next: 0,
     };
     if add(root) {
@@ -2594,7 +2908,15 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64, process_id: u32) -> 
         }
     }
     release_pid(pid_ref);
-    let _ = g.rm_free(client, 0, client);
+    let free_r = g.rm_free(client, 0, client);
+    if !pending_root_free_confirmed(free_r)
+        && !record_pending_root(g.gpu_id, client, owner, false)
+    {
+        let _ = add(Mirror {
+            retired: Some(RetiredTree::next(g.gpu_id)),
+            ..root
+        });
+    }
     false
 }
 
@@ -6903,18 +7225,21 @@ fn get_pids(node: &mut Node, gpu: u32, params: &mut [u8]) -> u32 {
         Ok(q) => q,
         Err(st) => return st.0,
     };
-    let mirrors = &*table();
-    for m in &mirrors[..mirror_hi()] {
-        if !m.used || m.gpu != gpu {
+    let all = mirrors();
+    for m in live_mirrors() {
+        if m.gpu != gpu {
             continue;
         }
         let holds = match query {
             pi::PidQuery::Subdevice => m.class == 0x2080,
             pi::PidQuery::ChannelObject(class) => {
                 m.class == class
-                    && find_slot_of(mirrors, m.client, m.parent, |parent| {
-                        parent.owner == m.owner && parent.gpu == gpu && is_gsp_channel_class(parent.class)
-                    }).is_some()
+                    && find_slot_of(all, m.client, m.parent, |parent| {
+                        parent.owner == m.owner
+                            && parent.gpu == gpu
+                            && is_gsp_channel_class(parent.class)
+                    })
+                    .is_some()
             }
             pi::PidQuery::MpsCompute => m.is_device() && node.classes.client_has_mps_compute(m.client),
             pi::PidQuery::Nothing => false,
@@ -7600,6 +7925,7 @@ fn post_dup_object(
         // a duplicate of a device whose default space was set keeps GSP-RM's answer as its source does
         default_vaspace_set: src_m.default_vaspace_set,
         perf_boosts: PerfBoosts::NONE,
+        retired: None,
         next: 0,
     };
     if let Err(st) = record(g, m) {
@@ -9537,6 +9863,7 @@ fn post_alloc(
         cuda_limit_inflight: false,
         default_vaspace_set: false,
         perf_boosts: PerfBoosts::NONE,
+        retired: None,
         next: 0,
     };
     match class {
@@ -10099,15 +10426,14 @@ fn rm_free_object(
     drop_on_failure: bool,
 ) -> Option<Result<u32, i32>> {
     // Cancel any queued or in-flight `0x78`/`0x7e` callbacks for this object before
-    // returning to the caller.
+    // returning to the caller, including on `ENDING`/`QUARANTINED` slots that still
+    // retain `Ga10xGpu` for live callback ownership.
     crate::ga10x_events::SEMSURF_KCB.cancel(root, object);
     if kcb_may_exist(root, object) {
         purge_deferred_kcbs(root, object);
-        ga10x::each_active(|g| {
-            g.events().cancel_kernel_cb(root, object);
-        });
         kcb_track_remove(root, object);
     }
+    ga10x::cancel_kernel_cb_all(root, object);
     // host-side state keyed by `object`: `NV01_CONTEXT_DMA` (`0x0002`) and `NV_MEMORY_MAPPER` (`0x00fe`) live
     // host-side in 580.196.07
     drop_mem_mapper(root, object);
@@ -10766,11 +11092,23 @@ fn clear_nonstall_actions(gone: impl Fn(&NonstallAction) -> bool) {
     }
 }
 
-/// Marks the C hardirq nonstall fast-post snapshot temporarily not-ready while Rust
-/// event/action/async-waiter state is about to be mutated under `nv_rs_rmapi_lock`.
+/// Rust event/action/async-waiter state is about to be mutated under `nv_rs_rmapi_lock`: until
+/// [`sync_fast_nonstall_table`] the hard interrupt keeps posting the previous snapshot table and starts the thread as
+/// well (stock divergence SD-4349).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline]
 pub(crate) fn invalidate_fast_nonstall_table() {
+    begin_fast_nonstall_change(false);
+}
+
+/// The node goes: the hard interrupt posts nothing any more.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn stop_fast_nonstall_table() {
+    begin_fast_nonstall_change(true);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn begin_fast_nonstall_change(off: bool) {
     // Mark RM async waiters active BEFORE RM lowers any monitored-fence threshold and
     // wait out any in-flight fast threshold raise so `update_fast_semsurf_threshold()`
     // can never clobber an RM waiter's threshold with `u64::MAX` during registration.
@@ -10781,7 +11119,8 @@ pub(crate) fn invalidate_fast_nonstall_table() {
         crate::ga10x_events::spin_then_sleep_pause(&mut spins);
     }
     LAST_FAST_EV_GEN.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
-    unsafe { nv_rs_rmapi_nonstall_fast_invalidate() };
+    // SAFETY: takes a spinlock and sets two flags.
+    unsafe { nv_rs_rmapi_nonstall_fast_invalidate(off) };
 }
 
 fn is_tesla_p4_gpu(node: &Node, gpu_id: u32) -> bool {
@@ -10827,7 +11166,9 @@ fn has_async_waiters(node: &Node) -> bool {
     if !rm_semsurf {
         FAST_SEMSURF_WAITERS_OVERFLOWED.store(false, core::sync::atomic::Ordering::Release);
     }
-    let rm_async = rm_semsurf || mem_mappers()[..mem_mappers_hi()].iter().any(MemMapper::has_work);
+    let rm_async = rm_semsurf
+        || node.classes.has_pending_semsurf_thresholds()
+        || mem_mappers()[..mem_mappers_hi()].iter().any(MemMapper::has_work);
     HAS_RM_SEMSURF_OR_MM_WAITERS.store(rm_async, core::sync::atomic::Ordering::Release);
     rm_async || FAST_SEMSURF_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0
 }
@@ -11066,6 +11407,7 @@ impl KcbTracker {
         false
     }
 
+    #[cfg(test)]
     #[inline]
     fn may_exist_gpu(&self, gpu: u32, client: u32, handle: u32) -> bool {
         if self.overflow {
@@ -11263,6 +11605,7 @@ fn kcb_may_exist(client: u32, handle: u32) -> bool {
     unsafe { (*core::ptr::addr_of!(KCB_TRACK)).may_exist(client, handle) }
 }
 
+#[cfg(test)]
 #[inline]
 fn kcb_may_exist_gpu(gpu: u32, client: u32, handle: u32) -> bool {
     let _guard = FastSemSurfLockGuard::acquire();
@@ -11685,12 +12028,21 @@ fn set_disp_channel_pushbuf(
             } else {
                 0
             };
+            // `kdispSetPushBufferParamsToPhysical_IMPL` asks for the channel number before the context DMA. Which
+            // windows the board has is not known here (stock divergence SD-4771).
+            use nv_rs_core::gpu::display::display_channels::{nvdisp_v0300_channel_num, DispChannelClass};
+            if let Err(st) = DispChannelClass::from_rm_class(class)
+                .and_then(|dc| nvdisp_v0300_channel_num(dc, ch_inst, 0xff, 0xffff_ffff))
+            {
+                return st;
+            }
             let ctx_entry = node.classes.find(client, h_ctxdma);
-            let h_mem = ctx_entry.map_or(0, |e| e.instance);
+            // As for an image: only the memory the context DMA was made over.
+            let h_mem = node.classes.context_dma_memory(client, h_ctxdma);
             let ctx_offset = ctx_entry.map_or(0, |e| e.ctxdma_offset);
             let ctx_limit = ctx_entry.map_or(0, |e| e.ctxdma_limit);
             let pb_desc: Option<(u32, u64, u64, u32)> =
-                if let Some(mem) = node.classes.memory.find(client, h_mem) {
+                if let Some(mem) = h_mem.and_then(|h| node.classes.memory.find(client, h)) {
                     match mem.backing {
                         nv_rs_core::rmapi::memory::Backing::System {
                             pages, contiguous, ..
@@ -11751,9 +12103,17 @@ fn set_disp_channel_pushbuf(
                         Some((1u32, phys_addr, limit, 1u32))
                     }
                 } else {
-                    None
+                    // A DMA channel without its context DMA gets the status of `ctxdmaGetByHandle`. One whose memory
+                    // is gone, or a copy bound to none (stock divergence SD-66), is refused as an image bind is.
+                    return match ctx_entry {
+                        // the root and other objects only the server knows are objects too, and no context DMA
+                        None if node.server.object(client, h_ctxdma).is_some() => ST_INVALID_OBJECT_HANDLE,
+                        None => ST_OBJECT_NOT_FOUND,
+                        Some(e) if e.kind != nv_rs_core::rmapi::gpu::Kind::ContextDma => ST_INVALID_OBJECT_HANDLE,
+                        Some(_) => ST_INVALID_ARGUMENT,
+                    };
                 };
-            (pb_size, subdev_id, pb_desc, h_ctxdma, h_mem)
+            (pb_size, subdev_id, pb_desc, h_ctxdma, h_mem.unwrap_or(0))
         } else {
             (0, 0, None, 0, 0)
         };
@@ -12241,9 +12601,8 @@ fn disp_instmem_update(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32, params: &[u
 }
 
 fn subdevice_of(client: u32, gpu: u32) -> Option<u32> {
-    table()
-        .iter()
-        .find(|m| m.used && m.client == client && m.class == 0x2080 && m.gpu == gpu)
+    live_mirrors()
+        .find(|m| m.client == client && m.class == 0x2080 && m.gpu == gpu)
         .map(|m| m.object)
 }
 
@@ -12262,16 +12621,11 @@ pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
     } else {
         crate::ga10x_events::SEMSURF_KCB.cancel(client, handle);
     }
-    if !kcb_may_exist(client, handle) {
-        return;
+    if kcb_may_exist(client, handle) {
+        purge_deferred_kcbs(client, handle);
+        kcb_track_remove(client, handle);
     }
-    purge_deferred_kcbs(client, handle);
-    ga10x::each_active(|g| {
-        if kcb_may_exist_gpu(g.gpu_id, client, handle) {
-            g.events().cancel_kernel_cb(client, handle);
-        }
-    });
-    kcb_track_remove(client, handle);
+    ga10x::cancel_kernel_cb_all(client, handle);
 }
 #[inline(never)]
 /// Forgets every root mirror of `client` under `owner` without touching the firmware.
@@ -12321,11 +12675,11 @@ fn free_client(
     if kcb_may_exist(client, 0) {
         purge_deferred_kcbs_scoped(client, 0, Some(authorized));
         for &gpu in authorized {
-            if let Some(g) = ga10x::get(gpu) {
-                g.events().cancel_kernel_cb(client, 0);
-            }
             kcb_track_remove_gpu(gpu, client, 0);
         }
+    }
+    for &gpu in authorized {
+        ga10x::cancel_kernel_cb_for_gpu(gpu, client, 0);
     }
     drop_mem_mapper_client(client, owner);
     clear_nonstall_actions_client(client, authorized);
@@ -12360,7 +12714,7 @@ fn free_client(
                 err(r),
                 0,
             );
-            if rm_free_confirmed(r) {
+            if pending_root_free_confirmed(r) {
                 // Preserve any unsent disable obligations before dropping this client's mirrors so
                 // a retryable disable error (`BUSY_RETRY` / pre-publish failure) followed by a
                 // confirmed `RM_FREE(client)` never leaks GSP-RM's GPU-global CUDA limit refcount.
@@ -12628,6 +12982,7 @@ pub(crate) fn test_seed_client_root_and_action(
         cuda_limit_inflight: false,
         default_vaspace_set: false,
         perf_boosts: PerfBoosts::NONE,
+        retired: None,
         next: 0,
     }));
     set_nonstall_action(client, gpu, source, ev_idx, action);
@@ -12695,8 +13050,7 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
     let Some(g) = ga10x::get(gpu) else { return };
     let mut detached_any = false;
     loop {
-        let gone = table()
-            .iter()
+        let gone = live_mirrors()
             .find(|m| m.is_device_of(gpu) && node.classes.find(m.client, m.object).is_none())
             .copied();
         let Some(m) = gone else { break };
@@ -12871,6 +13225,11 @@ static TEST_RM_ENGINE_EVENTS_KICKS: core::sync::atomic::AtomicU32 =
 static TEST_QUEUED_KCBS: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 #[cfg(test)]
+std::thread_local! {
+    /// Acquisitions of `FAST_SEMSURF_LOCK` on this test thread.
+    static TEST_FAST_SEMSURF_LOCKS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+#[cfg(test)]
 static TEST_FORCE_KCB_FULL: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 static mut FAST_SEMSURFS: [FastSemSurf; MAX_FAST_SEMSURFS] =
@@ -12900,6 +13259,8 @@ impl FastSemSurfLockGuard {
             {
                 core::hint::spin_loop();
             }
+            #[cfg(test)]
+            TEST_FAST_SEMSURF_LOCKS.with(|n| n.set(n.get() + 1));
         }
         Self
     }
@@ -13352,7 +13713,7 @@ pub(crate) fn end_rm_semsurf_callbacks(node: &mut Node, gpu: u32, os: &mut dyn n
     // the slot first: a waiter that was taken must not find the ring filled by the fast table
     node.classes.end_semsurf_callbacks(gpu, &|| ring.try_reserve(0), &mut queue, os);
     // the callbacks, and the normal poll for those that stay
-    if queued || node.classes.has_semsurf_waiters() {
+    if queued || node.classes.has_pending_semsurf_work() {
         schedule_engine_events_now();
     }
 }
@@ -13794,6 +14155,32 @@ fn clear_fast_semsurf_threshold_pending(slot: usize, slot_order: u64) {
     }
 }
 
+/// Under `FAST_SEMSURF_LOCK`, find the next matching non-firing slot or the table size.
+/// Report skipped matching firing waiters so threshold re-arm can request a retry.
+fn next_fast_semsurf_waiter(
+    waiters: &[FastSemWaiter; MAX_FAST_SEMSURF_WAITERS],
+    from: usize,
+    gpu_filter: Option<u32>,
+    sid_filter: Option<u32>,
+) -> (usize, bool) {
+    let mut i = from;
+    let mut saw_firing = false;
+    while i < MAX_FAST_SEMSURF_WAITERS {
+        let w = &waiters[i];
+        if w.active
+            && gpu_filter.is_none_or(|g| g == w.gpu)
+            && sid_filter.is_none_or(|sid| sid == w.semsurf_id)
+        {
+            if !w.firing {
+                break;
+            }
+            saw_firing = true;
+        }
+        i += 1;
+    }
+    (i, saw_firing)
+}
+
 /// Re-lowers monitored-fence thresholds for active fast waiters after RM's own
 /// `update_semsurf_threshold` may have raised a slot to `u64::MAX`.
 ///
@@ -13812,14 +14199,15 @@ fn rearm_fast_semsurf_thresholds(gpu_filter: Option<u32>, os: &mut dyn FastSemSu
     while i < MAX_FAST_SEMSURF_WAITERS {
         let (pin, slot_order, was_thresh_pend) = {
             let _guard = FastSemSurfLockGuard::acquire();
-            // SAFETY: `FAST_SEMSURF_WAITERS` is synchronized by `FastSemSurfLockGuard` and `i < MAX_FAST_SEMSURF_WAITERS`.
-            let w = unsafe { &(*core::ptr::addr_of!(FAST_SEMSURF_WAITERS))[i] };
-            if !w.active || gpu_filter.is_some_and(|g| g != w.gpu) {
-                (None, 0, false)
-            } else if w.firing {
-                needs_retry = true;
+            // SAFETY: `_guard` holds `FAST_SEMSURF_LOCK`, so no one mutates the table during this borrow.
+            let waiters = unsafe { &*core::ptr::addr_of!(FAST_SEMSURF_WAITERS) };
+            let (next, firing) = next_fast_semsurf_waiter(waiters, i, gpu_filter, None);
+            i = next;
+            needs_retry |= firing;
+            if i == MAX_FAST_SEMSURF_WAITERS {
                 (None, 0, false)
             } else {
+                let w = &waiters[i];
                 if w.satisfied {
                     needs_retry = true;
                 }
@@ -14155,15 +14543,13 @@ fn pump_fast_semsurf_waiters_with_retry(
         while i < MAX_FAST_SEMSURF_WAITERS {
             let cand = {
                 let _guard = FastSemSurfLockGuard::acquire();
+                // SAFETY: the guard gives this thread exclusive access to the waiter table.
                 let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
-                let w = &mut waiters[i];
-                if !w.active
-                    || w.firing
-                    || gpu_filter.is_some_and(|g| g != w.gpu)
-                    || sid_filter.is_some_and(|sid| sid != w.semsurf_id)
-                {
+                i = next_fast_semsurf_waiter(waiters, i, gpu_filter, sid_filter).0;
+                if i == MAX_FAST_SEMSURF_WAITERS {
                     None
                 } else {
+                    let w = &mut waiters[i];
                     let s_idx = w.surf_slot as usize;
                     let surfs = unsafe { &*core::ptr::addr_of!(FAST_SEMSURFS) };
                     if s_idx < MAX_FAST_SEMSURFS
@@ -14883,16 +15269,20 @@ fn poll_semsurf_waiters_and_queue(
             }
         }
         loop {
-            let cap = crate::ga10x_events::SEMSURF_KCB.free_slots().min(8);
-            if cap == 0 {
-                break;
-            }
             let mut batch = [nv_rs_core::rmapi::gpu::FiredSemWaiter::default(); 8];
-            let (n, rm_wrote) = node.classes.poll_semsurf_waiters_with_writes(
-                scan_filter,
-                &mut crate::rmapi_node::memory_os::KernelOs,
-                &mut batch[..cap],
-            );
+            let mut reservations = [None, None, None, None, None, None, None, None];
+            let (n, rm_wrote) = node
+                .classes
+                .poll_ready_semsurf_waiters_with_callback_reservations(
+                    scan_filter,
+                    &mut crate::rmapi_node::memory_os::KernelOs,
+                    batch.len(),
+                    |_gpu| crate::ga10x_events::SEMSURF_KCB.reserve_slot(),
+                    |idx, fired, res| {
+                        batch[idx] = fired;
+                        reservations[idx] = res;
+                    },
+                );
             if rm_wrote {
                 // An RM waiter (including a silent value-only waiter with notify_handle == 0)
                 // wrote to backing memory that may be shared across GPUs; force another
@@ -14906,16 +15296,27 @@ fn poll_semsurf_waiters_and_queue(
             }
             fired_any = true;
             pass_fired = true;
-            for f in &batch[..n] {
+            for i in 0..n {
+                let f = batch[i];
                 if f.callback_fn != 0 {
-                    let cb = semsurf_waiter_cb(f.gpu, f.client, f.handle, (f.callback_fn, f.callback_arg), 0);
-                    let _ = crate::ga10x_events::SEMSURF_KCB.queue(cb);
+                    let cb = semsurf_waiter_cb(
+                        f.gpu,
+                        f.client,
+                        f.handle,
+                        (f.callback_fn, f.callback_arg),
+                        0,
+                    );
+                    if let Some(res) = reservations[i].take() {
+                        let _ = res.commit(cb);
+                    } else {
+                        let _ = crate::ga10x_events::SEMSURF_KCB.queue(cb);
+                    }
                 } else if f.os_file != 0 {
                     // SAFETY: `f.os_file` is a registered OS-event file handle owned by RM under the node lock.
                     unsafe { nv_rs_rmapi_file_post(f.os_file) };
                 }
             }
-            if n < cap {
+            if n < batch.len() {
                 break;
             }
         }
@@ -14932,7 +15333,7 @@ fn poll_semsurf_waiters_and_queue(
     fast_retry |= rearm_fast_semsurf_thresholds(scan_filter, &mut AllocLockedSemMem);
     (
         fired_any,
-        node.classes.has_semsurf_waiters()
+        node.classes.has_pending_semsurf_work()
             || fast_retry
             || mm_pending
             || loop_capped
@@ -15043,19 +15444,33 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
     count
 }
 
-/// Dispatches any deferred `0x78`/`0x7e` kernel callbacks queued while holding `nv_rs_rmapi_lock`
-/// (e.g. immediately satisfied `NV_SEMAPHORE_SURFACE` waiters).
+/// Acquires a per-GPU lifetime reference for the first active GA10x GPU at or after `start_slot`
+/// that has deferred `0x78`/`0x7e` kernel callbacks pending. Returns a single-bit mask of the
+/// acquired slot index (or `0` if none) that MUST be passed to [`nv_rs_gpu_dispatch_pending_kcbs`]
+/// after releasing `nv_rs_rmapi_lock`.
 ///
 /// # Safety
-/// Caller MUST NOT hold `nv_rs_rmapi_lock`, `nv_rs_rm_api_lock`, or `nvidia-modeset.ko` locks.
+/// Caller MUST hold `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_gpu_dispatch_pending_kcbs() {
-    ga10x::each_active(|g| {
-        if g.events().has_pending_kcb() {
-            g.events().dispatch_kernel_cbs();
-        }
-    });
-    if crate::ga10x_events::SEMSURF_KCB.has_pending() {
+pub unsafe extern "C" fn nv_rs_gpu_acquire_pending_kcb_refs(start_slot: u32) -> u32 {
+    ga10x::acquire_pending_kcb_slot(start_slot)
+}
+
+/// Dispatches any deferred `0x78`/`0x7e` kernel callbacks for the GPU slots in `slot_mask` and
+/// releases the GPU lifetime references acquired by [`nv_rs_gpu_acquire_pending_kcb_refs`].
+/// When `slot_mask == 0`, drains the global `SEMSURF_KCB` queue once after all pinned GPU slots
+/// have finished dispatching.
+///
+/// # Safety
+/// Every set bit in `slot_mask` MUST have been returned by [`nv_rs_gpu_acquire_pending_kcb_refs`]
+/// and MUST be consumed at most once. Caller MUST NOT hold `nv_rs_rmapi_lock`, `nv_rs_rm_api_lock`,
+/// or `nvidia-modeset.ko` locks.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_dispatch_pending_kcbs(slot_mask: u32) {
+    if slot_mask != 0 {
+        // SAFETY: Caller upholds the single-consumption ownership contract for `slot_mask`.
+        unsafe { ga10x::dispatch_pending_kcb_slots(slot_mask) };
+    } else if crate::ga10x_events::SEMSURF_KCB.has_pending() {
         crate::ga10x_events::SEMSURF_KCB.dispatch();
     }
 }
@@ -16208,8 +16623,9 @@ fn purge_and_unbind_modeset(g: Option<&mut Ga10xGpu>, client: u32, object: u32) 
 fn find_root_by_client(client: u32) -> Option<Mirror> {
     active_roots()
         .iter()
-        .find(|r| r.used && r.client == client)
-        .map(|r| table()[r.mirror_idx as usize])
+        .filter(|r| r.used && r.client == client)
+        .map(|r| mirrors()[r.mirror_idx as usize])
+        .find(|m| m.used && m.retired.is_none())
 }
 
 /// The root mirror that `client`'s number still has for `owner`, on whichever GPU holds it.
@@ -16221,8 +16637,9 @@ fn find_root_by_client(client: u32) -> Option<Mirror> {
 fn find_owned_root_any(client: u32, owner: u64) -> Option<Mirror> {
     active_roots()
         .iter()
-        .find(|r| r.used && r.client == client && r.owner == owner)
-        .map(|r| table()[r.mirror_idx as usize])
+        .filter(|r| r.used && r.client == client && r.owner == owner)
+        .map(|r| mirrors()[r.mirror_idx as usize])
+        .find(|m| m.used && m.retired.is_none())
 }
 
 /// Drops the display bookkeeping of `client` on `gpu` only.  Scoping it to the GPU is what keeps a close
@@ -16409,6 +16826,7 @@ pub(crate) fn modeset_gsp_register_mem(
             cuda_limit_inflight: false,
             default_vaspace_set: false,
             perf_boosts: PerfBoosts::NONE,
+            retired: None,
             next: 0,
         },
     )
@@ -22282,14 +22700,38 @@ mod tests {
         node.classes.events.events.insert(Event { handle: 0x13, ..fifo }).unwrap();
         assert_eq!(nonstall_action(gpu, 1, 0x2080, 0x23), 0);
         let fast = post(&node);
+        assert_eq!((disabled, enabled, fast), (1, 1, 1));
+
+        // 6) An interrupt during another program's allocation or free: its file is posted at once, the thread runs as
+        //    well (a waiter may be new) and does not post it again.
+        let posted = || {
+            // SAFETY: `_lock` (`lock_test_engine_pool`) serializes all accesses to the C test fixture.
+            unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) }
+        };
+        let run_gpu_events = |node: &mut Node, mask: u32| {
+            // SAFETY: `_lock` (`lock_test_engine_pool`) serializes the C test fixture, and `node` refers to the
+            // exclusively held, initialized local `Node` for the duration of this synchronous call.
+            unsafe { nv_rs_gpu_events(core::ptr::from_mut(node).cast(), gpu, mask) };
+        };
+        // SAFETY: `_lock` (`lock_test_engine_pool`) serializes all accesses to the C test fixture.
         unsafe { nv_rs_test_fast_nonstall_clear_posts() };
         invalidate_fast_nonstall_table();
         let rem = crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit);
-        assert_eq!(rem, ce0_bit);
+        assert_eq!((rem, posted()), (ce0_bit, 1));
         sync_fast_nonstall_table(&node);
-        unsafe { nv_rs_gpu_events((&raw mut node).cast(), gpu, rem) };
-        let threaded = unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) };
-        assert_eq!((disabled, enabled, fast, threaded), (1, 1, 1, 1));
+        run_gpu_events(&mut node, rem);
+        assert_eq!(posted(), 1);
+        // the change has ended: no thread for this slot any more, although no event has changed
+        assert_eq!(crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit), 0);
+        assert_eq!(posted(), 2);
+
+        // 7) Switched off, the hard interrupt posts nothing. What it missed is posted once.
+        stop_fast_nonstall_table();
+        let rem = crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit);
+        assert_eq!((rem, posted()), (ce0_bit, 2));
+        sync_fast_nonstall_table(&node);
+        run_gpu_events(&mut node, rem);
+        assert_eq!(posted(), 3);
     }
 
     struct MockSemOs {
@@ -23956,6 +24398,116 @@ mod tests {
             None
         );
         assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), MAX_FAST_SEMSURF_WAITERS as u32);
+    }
+
+    #[test]
+    fn fast_semsurf_scans_skip_empty_slots_under_one_lock_hold() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+
+        let _serial = FastSemSurfTestGuard::acquire();
+        static FIRED: AtomicU64 = AtomicU64::new(0);
+        extern "C" fn record_cb(
+            arg: *mut core::ffi::c_void,
+            _ev: *mut core::ffi::c_void,
+            _h: u32,
+            _d: u32,
+            _st: u32,
+        ) {
+            FIRED.store(
+                FIRED.load(Ordering::Acquire) * 10 + arg as u64,
+                Ordering::Release,
+            );
+        }
+        let mut os = MockSemOs::new();
+        assert!(publish_fast_semsurf_entry(&FastSemSurf {
+            active: true,
+            is_64bit: true,
+            monitored_fence: true,
+            client: 0xc1d6_0001,
+            handle: 0x000b_0601,
+            gpu: 0x206,
+            semsurf_id: 906,
+            sem_pages: 0x1001,
+            sem_size: 256,
+            slots: 4,
+            ..FastSemSurf::EMPTY
+        }));
+        // (slot, gpu, already firing, callback argument, index, value waited for)
+        let seeds = [
+            (0usize, 0x206u32, false, 1u64, 0u64, 10u64),
+            (63, 0x207, false, 2, 1, 5),
+            (64, 0x206, false, 3, 1, 20),
+            (300, 0x206, true, 4, 2, 5),
+            (511, 0x206, false, 5, 3, 30),
+        ];
+        {
+            let _guard = FastSemSurfLockGuard::acquire();
+            // SAFETY: `_guard` holds `FAST_SEMSURF_LOCK`, which gives this thread the table alone.
+            let table = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
+            for (slot, gpu, firing, arg, index, wait_val) in seeds {
+                table[slot] = FastSemWaiter {
+                    active: true,
+                    firing,
+                    direct_cb: true,
+                    semsurf_id: 906,
+                    gpu,
+                    client: 0xc1d6_0001,
+                    index,
+                    wait_val,
+                    callback_fn: record_cb as *const () as usize as u64,
+                    callback_arg: arg,
+                    order: 10 - arg,
+                    ..FastSemWaiter::EMPTY
+                };
+                FAST_SEMSURF_WAITER_COUNT.fetch_add(1, Ordering::AcqRel);
+            }
+            let next = |from, gpu, sid| next_fast_semsurf_waiter(table, from, gpu, sid);
+            assert_eq!(next(0, Some(0x207), None), (63, false));
+            assert_eq!(next(65, None, Some(906)), (511, true));
+            assert_eq!(next(0, None, Some(907)), (MAX_FAST_SEMSURF_WAITERS, false));
+        }
+
+        let at = |index: usize| index * FAST_SEMSURF_STRIDE as usize;
+        let fence = |index: usize| at(index) + FAST_SEMSURF_MONITORED_FENCE_OFF as usize;
+        for index in 0..4 {
+            os.wr64(0x1001, fence(index), u64::MAX);
+        }
+        TEST_FAST_SEMSURF_LOCKS.set(0);
+        assert!(!rearm_fast_semsurf_thresholds(Some(0x208), &mut os));
+        assert_eq!(TEST_FAST_SEMSURF_LOCKS.get(), 1);
+        // Only the matching firing waiter at 300 requires a retry.
+        assert!(rearm_fast_semsurf_thresholds(Some(0x206), &mut os));
+        let armed = [0, 1, 2, 3].map(|index| os.rd64(0x1001, fence(index)));
+        assert_eq!(armed, [10, 20, u64::MAX, 30]);
+        assert!(TEST_FAST_SEMSURF_LOCKS.get() <= 16);
+
+        for (index, value) in [(0, 10), (1, 20), (3, 30)] {
+            os.wr64(0x1001, at(index), value);
+        }
+        TEST_FAST_SEMSURF_LOCKS.set(0);
+        assert!(pump_fast_semsurf_waiters_inner(
+            Some(0x206),
+            None,
+            true,
+            true,
+            &mut os
+        ));
+        // Slot order, the last slot included, without the other GPU's and the firing waiter.
+        assert_eq!(FIRED.load(Ordering::Acquire), 135);
+        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 2);
+        assert!(TEST_FAST_SEMSURF_LOCKS.get() <= 32);
+
+        // A firing waiter still requests a retry when the scan reaches the end without a candidate.
+        TEST_FAST_SEMSURF_LOCKS.set(0);
+        assert!(rearm_fast_semsurf_thresholds(Some(0x206), &mut os));
+        assert_eq!(TEST_FAST_SEMSURF_LOCKS.get(), 1);
+
+        // The other GPU's waiter is due, but not on the surface asked for: one scan, nothing fires.
+        TEST_FAST_SEMSURF_LOCKS.set(0);
+        assert!(!pump_fast_semsurf_waiters_inner(Some(0x207), Some(907), true, true, &mut os));
+        assert_eq!(FIRED.load(Ordering::Acquire), 135);
+        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 2);
+        assert_eq!(TEST_FAST_SEMSURF_LOCKS.get(), 1);
     }
 
     #[test]
@@ -35412,6 +35964,147 @@ mod tests {
         let _ = &mut node;
     }
 
+    /// A display channel's push buffer is read through its context DMA like an image (`disp_channel.c:816-835`): the
+    /// memory the context DMA was made over. Without one, nothing is sent.
+    #[test]
+    fn a_display_push_buffer_needs_its_context_dma_and_that_ones_memory() {
+        use nv_rs_core::rmapi::gpu::Kind;
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+        use nv_rs_core::rmapi::server::{Alloc, Caller, NoObjects, Objects};
+        use nv_rs_abi::NvStatus;
+        use nv_rs_core::resources::ResourceDescriptor;
+        use nv_rs_core::rmapi::control_table::ControlMethod;
+        use nv_rs_core::rmapi::server::{ObjectRef, Scope};
+        struct Constructs;
+        impl Objects for Constructs {
+            fn construct(&mut self, _: &ObjectRef, _: &'static ResourceDescriptor, _: &mut [u8], _: &Scope) -> NvStatus {
+                NvStatus(0)
+            }
+            fn destruct(&mut self, _: &ObjectRef) {}
+            fn control(&mut self, _: &Caller, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+                NvStatus(0x56)
+            }
+        }
+        const H: usize = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        const PAGES: u64 = 0x7_0000_0000;
+        const VIDEO: u64 = 0x1200_0000;
+        let (gpu, client, memory, ctxdma) = (0xd09, 0xc1d0_0090, 0x5c00_0e01, 0x5c00_0e02);
+        let server_only = 0x5c00_0e04;
+        let caller = Caller { owner: 0x9998, pid: 0, admin: false, gpu_access: 1, pinned: false };
+        let mut params = [0u8; 40];
+        (wr(&mut params, 4, ctxdma), wr(&mut params, 0x1c, 0x1000), wr(&mut params, 0x20, 1));
+        let mut reply = std::vec![0u8; H + 56];
+        wr(&mut reply, 8, 0x2080_0a58);
+        let object = |handle, gpu, backing| Object {
+            client,
+            handle,
+            gpu,
+            size: 0x2000,
+            backing,
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        };
+        let system = Backing::System {
+            pages: PAGES,
+            contiguous: true,
+            cache: 0,
+            gpu_cacheable: false,
+            kernel_mapped: false,
+            shared: false,
+            pte_kind: 0,
+            spilled: false,
+        };
+        // what a failed VA reserve leaves with the client: a record under handle 0 (`gvaspaceAlloc_IMPL`)
+        let orphan = Backing::Virtual {
+            space: 0x5c00_0e03,
+            range: None,
+            pte_kind: 0,
+            page_size: 0x1000,
+            sparse: false,
+        };
+        // the status, and the valid flag and address sent; `sends`: whether GSP-RM is asked at all
+        let attach_as = |class, inst, handle, orphaned: bool, modeset: bool, sends: bool, build: &dyn Fn(&mut Node)| {
+            let mut params = params;
+            (wr(&mut params, 0, inst), wr(&mut params, 4, handle));
+            let mut node = Node::new();
+            // a root and a child of it that only the server knows
+            let mut root = Alloc { root: client, parent: 0, new: client, class: 0x41, flags: 0 };
+            assert_eq!(node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects).0, 0);
+            let mut child = Alloc { root: client, parent: client, new: server_only, class: 0x80, flags: 0 };
+            assert_eq!(node.server.alloc(&caller, &mut child, true, &mut [0; 56], &mut Constructs).0, 0);
+            assert!(node.classes.find(client, server_only).is_none());
+            if orphaned {
+                node.classes.memory.insert(object(0, gpu, orphan)).unwrap();
+            }
+            build(&mut node);
+            let replies = [(fw::function::GSP_RM_CONTROL, reply.as_slice())];
+            crate::ga10x_gsp::with_test_rm_replies(&replies[..usize::from(sends)], |gsp| {
+                let st = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    if modeset {
+                        assert!(record_modeset_mem(gpu, client, 0x8000_0001, memory, true, VIDEO, 0x1000, 0));
+                        assert!(record_modeset_ctx(gpu, client, 0x8000_0001, ctxdma, memory, 0, 0, 0xfff));
+                    }
+                    let st =
+                        set_disp_channel_pushbuf(ga10x::get(gpu).unwrap(), &node, gpu, client, class, &params);
+                    purge_modeset_client(gpu, client);
+                    st
+                });
+                assert_eq!(gsp.test_cmdq_writes() != 0, sends, "a refusal sends nothing");
+                let sent = gsp.test_cmdq_payload(0, H + 56);
+                (st, sent[H + 0x24], rd64(&sent[H..], 0x08))
+            })
+        };
+        let attach = |orphaned, modeset, sends, build: &dyn Fn(&mut Node)| {
+            attach_as(0xc57d, 0, ctxdma, orphaned, modeset, sends, build)
+        };
+        // a context DMA over memory of `mem_gpu`
+        let bound = |mem_gpu, reused| {
+            move |node: &mut Node| {
+                node.classes.memory.insert(object(memory, mem_gpu, system)).unwrap();
+                insert_test_entry(&mut node.classes, client, gpu, ctxdma, Kind::ContextDma, memory);
+                node.classes.rebind_copied_context_dma(client, ctxdma);
+                if reused {
+                    let old = node.classes.memory.remove(client, memory).unwrap();
+                    node.classes.memory.insert(old).unwrap();
+                }
+            }
+        };
+        let refused = |st| (st, 0, 0);
+        for orphaned in [false, true] {
+            // also for another device's system memory: stock has no device check here either
+            for mem_gpu in [gpu, gpu + 1] {
+                assert_eq!(attach(orphaned, false, true, &bound(mem_gpu, false)), (0, 1, PAGES));
+            }
+            // other memory under the old handle
+            assert_eq!(attach(orphaned, false, false, &bound(gpu, true)), refused(ST_INVALID_ARGUMENT));
+            // `ctxdmaGetByHandle`: no object, and an object that is no context DMA
+            assert_eq!(attach(orphaned, false, false, &|_| ()), refused(ST_OBJECT_NOT_FOUND));
+            let subdevice = |node: &mut Node| {
+                insert_test_entry(&mut node.classes, client, gpu, ctxdma, Kind::Subdevice, 0);
+            };
+            assert_eq!(attach(orphaned, false, false, &subdevice), refused(ST_INVALID_OBJECT_HANDLE));
+            // a copy whose client has no memory under the handle is bound to none (SD-66)
+            let copy = |node: &mut Node| {
+                insert_test_entry(&mut node.classes, client, gpu, ctxdma, Kind::ContextDma, memory);
+            };
+            assert_eq!(attach(orphaned, false, false, &copy), refused(ST_INVALID_ARGUMENT));
+            // the channel number is asked for first: window 32 does not exist
+            for class in [0xc57e, 0xc57b] {
+                let window = |inst| attach_as(class, inst, ctxdma, orphaned, false, false, &|_| ());
+                // 31 is in range; whether the board has it is not known here (SD-4771)
+                assert_eq!((window(32), window(31)), (refused(ST_INVALID_ARGUMENT), refused(ST_OBJECT_NOT_FOUND)));
+            }
+            // the client's own root, and an object only the server knows, under the handle
+            for handle in [client, server_only] {
+                let st = attach_as(0xc57d, 0, handle, orphaned, false, false, &|_| ());
+                assert_eq!(st, refused(ST_INVALID_OBJECT_HANDLE));
+            }
+            // the kernel modeset client's context DMA is in its own table, not among the node's objects
+            assert_eq!(attach(orphaned, true, true, &|_| ()), (0, 1, VIDEO));
+        }
+    }
+
     #[test]
     fn gp104_nonstall_slots_preserve_fifo_and_nvenc0_bits() {
         let ev = |nidx, nonstall| nv_rs_core::rmapi::event::Event {
@@ -35497,5 +36190,116 @@ mod tests {
         assert_eq!((ec, gc, ov), (1, 0, false));
         assert_eq!(entries[0].gpu_id, 1);
         assert_eq!(entries[0].slot_mask, (1 << 11) | (1 << 12));
+    }
+
+    #[test]
+    fn retired_tree_hides_from_live_lookups_and_isolates_reused_handles() {
+        let (gpu, owner, client, dev, sub, ch) = (5, 0x9101, 0xc1d0_9101, 0x80_9101, 0x2080_9101, 0xc56f_9101);
+        let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+        add_test_device_tree(gpu, owner, client, dev, sub);
+        assert!(add(Mirror { gpu, owner, client, parent: dev, object: ch, class: 0xc56f, ..EMPTY }));
+        let dev_m = find(client, dev).unwrap();
+        mark_retiring(&mut gpu_nice, None, dev_m);
+        assert!(find(client, dev).is_none() && find(client, sub).is_none() && find(client, ch).is_none());
+        assert!(subdevice_of(client, gpu).is_none() && has_retired_trees_of(gpu, client));
+        let tree = mirrors_of(client, dev).next().unwrap().1.retired.unwrap();
+        assert_eq!(mirrors()[slot_of(client, sub, Some(tree)).unwrap()].retired, Some(tree));
+        assert_eq!(mirrors()[slot_of(client, ch, Some(tree)).unwrap()].retired, Some(tree));
+        // Reuse the same (client, dev, sub, ch) handles for a fresh live tree and verify drop
+        // isolation (including GPU-backed confirmed retirement not clobbering live replacement state).
+        for (parent, object, class) in [(client, dev, 0x80), (dev, sub, 0x2080), (dev, ch, 0xc56f)]
+        {
+            assert!(add(Mirror { gpu, owner, client, parent, object, class, ..EMPTY }));
+        }
+        assert_eq!(subdevice_of(client, gpu), Some(sub));
+        let retired_dev = mirrors()[slot_of(client, dev, Some(tree)).unwrap()];
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                objs::seed_test_channel(g, client, ch, 0x3000_0001, 0);
+                drop_tree(&mut gpu_nice, Some(g), true, retired_dev);
+                assert_eq!(g.objs.test_count_chan(client, ch), 1);
+                objs::obj_free(g, client, ch);
+            });
+        });
+        assert!(!has_retired_trees_of(gpu, client) && slot_of(client, ch, Some(tree)).is_none());
+        // Orphaned non-root mirror with missing parent is reaped by live drop_subtree.
+        assert!(add(Mirror { gpu, owner, client, parent: 0xdead_beef, object: 0x9999, class: 0xc56f, ..EMPTY }));
+        drop_subtree(&mut gpu_nice, None, false, gpu, client, dev);
+        assert!(find(client, dev).is_none() && find(client, 0x9999).is_none());
+        drop_client(gpu, client);
+    }
+
+    #[test]
+    fn drop_client_keeping_retiring_and_pending_roots_cleanup() {
+        let (gpu_a, gpu_b, owner) = (6, 7, 0x9102);
+        let (c1, c2, dev, sub) = (0xc1d0_9102, 0xc1d0_9103, 0x80_9102, 0x2080_9102);
+        let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+        add_test_device_tree(gpu_a, owner, c1, dev, sub);
+        drop_client_keeping_retiring(&mut gpu_nice, None, gpu_a, c1, true);
+        assert!(find_root(gpu_a, c1).is_none() && find_root_by_client(c1).is_none());
+        assert!(find_owned_root_any(c1, owner).is_none() && find_retired_root(gpu_a, c1).is_some());
+        assert!(has_retired_trees_of(gpu_a, c1));
+        assert!(record_pending_root(gpu_a, c1, owner, true));
+        assert!(record_pending_root(gpu_a, c2, owner, false));
+        assert!(record_pending_root(gpu_b, c1, owner, false));
+        // keep_retired_root == false removes ROOTS entry and cleans non-device live mirrors.
+        add_test_device_tree(gpu_a, owner, c2, dev + 1, sub + 1);
+        assert!(add(Mirror { gpu: gpu_a, owner, client: c2, parent: c2, object: 0x7777, class: 0xc56f, ..EMPTY }));
+        drop_client_keeping_retiring(&mut gpu_nice, None, gpu_a, c2, false);
+        assert!(find_root(gpu_a, c2).is_none() && find_retired_root(gpu_a, c2).is_none() && find(c2, 0x7777).is_none());
+        drop_client(gpu_a, c1);
+        assert!(find_pending_root(gpu_a, c1).is_none() && find_retired_root(gpu_a, c1).is_none());
+        assert!(!has_retired_trees_of(gpu_a, c1));
+        assert!(find_pending_root(gpu_a, c2).is_some() && find_pending_root(gpu_b, c1).is_some());
+        forget_gpu(gpu_a, Some(&mut gpu_nice));
+        assert!(find_pending_root(gpu_a, c2).is_none() && find_pending_root(gpu_b, c1).is_some());
+        clear_pending_roots_gpu(gpu_b);
+    }
+
+    #[test]
+    fn free_client_confirms_invalid_client_and_clears_pending_root() {
+        let (gpu, owner, client, dev, sub) = (0, 0x9104, 0xc1d0_9104, 0x80_9104, 0x2080_9104);
+        let mut node = Node::new();
+        let mut reply = [0u8; 20];
+        wr(&mut reply, 12, nv_rs_core::rmapi::status::INVALID_CLIENT.0);
+        let st = crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::FREE, &reply)], |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                add_test_device_tree(gpu, owner, client, dev, sub);
+                assert!(record_pending_root(gpu, client, owner, true));
+                let st = free_client(&mut node.gpu_nice, client, owner);
+                assert!(find_root(gpu, client).is_none() && find_pending_root(gpu, client).is_none());
+                st
+            })
+        });
+        assert_eq!(st, 0);
+        // Retired-root fallback (when PENDING_ROOTS is full) is retried by ensure_client and
+        // never shadows a future live root in ROOTS.
+        let alloc_ok = [0u8; 120];
+        let mut free_ok = [0u8; 20];
+        wr(&mut free_ok, 16, 0);
+        assert!(add(Mirror {
+            used: true,
+            gpu,
+            owner,
+            client,
+            object: client,
+            class: CLASS_ROOT,
+            retired: Some(RetiredTree::next(gpu)),
+            ..EMPTY
+        }));
+        assert!(find_root(gpu, client).is_none() && find_retired_root(gpu, client).is_some());
+        crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::FREE, &free_ok), (fw::function::GSP_RM_ALLOC, &alloc_ok)],
+            |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).unwrap();
+                    assert!(!ensure_client(g, client, owner + 1, 1));
+                    assert!(ensure_client(g, client, owner, 1));
+                    assert!(find_root(gpu, client).is_some() && find_retired_root(gpu, client).is_none());
+                    drop_client(gpu, client);
+                });
+            },
+        );
     }
 }

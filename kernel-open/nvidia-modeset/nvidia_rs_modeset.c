@@ -5072,6 +5072,10 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 
 	if (!dev || size == 0)
 		return NULL;
+	/* A program that imports the buffer could never free it again (stock divergence SD-182), and a compositor
+	 * asks for new ones until the memory is full. */
+	if (nv_rs_modeset_gpu_quarantined(dev->gpu_id))
+		return NULL;
 
 	/* All three paths below allocate uncompressed memory; callers read back
 	 * entry->mem.compressible == 0 (DRM GEM_ALLOC_NVKMS_MEMORY IN/OUT). */
@@ -5708,6 +5712,11 @@ static int kms_export_dmabuf_sgt_fd(struct nv_rs_kms_device *dev,
 
 	if (!dev || !dev->h_client || !sgt || size == 0 || (size & (PAGE_SIZE - 1))) {
 		ret = -EINVAL;
+		goto err_release;
+	}
+	/* as in kms_alloc_memory(): the import would keep the buffer for good */
+	if (nv_rs_modeset_gpu_quarantined(dev->gpu_id)) {
+		ret = -ENODEV;
 		goto err_release;
 	}
 

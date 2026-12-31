@@ -155,6 +155,15 @@ def compare_records(original, rust):
     return cases
 
 
+def read_unambiguous_capture(path, data):
+    from evidence_json import loads
+
+    try:
+        return loads(data.decode("utf-8"))
+    except ValueError as error:
+        raise SystemExit(f"{path}: {error}") from None
+
+
 def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--original", type=Path, default=R / "reports/software-controls-replay-original.json")
@@ -162,8 +171,8 @@ def main(argv=None):
     p.add_argument("--out", type=Path, default=R / "reports/software-controls-live-comparison.json")
     a = p.parse_args(argv)
     captures = {path: path.read_bytes() for path in dict.fromkeys((a.original, a.rust))}
-    original = json.loads(captures[a.original].decode("utf-8"))
-    rust = json.loads(captures[a.rust].decode("utf-8"))
+    original = read_unambiguous_capture(a.original, captures[a.original])
+    rust = read_unambiguous_capture(a.rust, captures[a.rust])
     cases = compare_records(original, rust)
     report = {
         "passed": all(c["passed"] for c in cases),

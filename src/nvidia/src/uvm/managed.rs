@@ -203,6 +203,36 @@ impl PageMask {
         Some(BlockRegion::new(first, outer))
     }
 
+    /// Like [`Self::next_contiguous_run`], joining consecutive set runs whenever every intervening
+    /// zero page is set in `may_bridge` (stock divergence SD-4354, helper-only — no production caller yet).
+    ///
+    /// Caller obligation: `may_bridge` may contain ONLY live pages that are not mapped on the CPU
+    /// (i.e. inside `live_mask` and outside `cpu_mapped`), so coalescing alternating runs into one
+    /// `unmap_mapping_range` never crosses a closed hole (which could belong to another mapping of
+    /// the file and SIGBUS) or a kept CPU PTE.
+    pub fn next_coalesced_run(
+        &self,
+        from_page: usize,
+        may_bridge: &PageMask,
+    ) -> Option<BlockRegion> {
+        // stock divergence SD-4354: spans unset pages permitted by `may_bridge` instead of emitting
+        // one run per contiguous set subregion.
+        let first_run = self.next_contiguous_run(from_page)?;
+        let first = usize::from(first_run.first);
+        let mut outer = usize::from(first_run.outer);
+        while outer < PAGES_PER_BLOCK {
+            let Some(next_run) = self.next_contiguous_run(outer) else {
+                break;
+            };
+            let gap = BlockRegion::new(outer, usize::from(next_run.first));
+            if may_bridge.region_weight(gap) != gap.num_pages() as u32 {
+                break;
+            }
+            outer = usize::from(next_run.outer);
+        }
+        Some(BlockRegion::new(first, outer))
+    }
+
     /// `uvm_page_mask_region_weight`.
     pub fn region_weight(&self, region: BlockRegion) -> u32 {
         region.pages().filter(|p| self.test(*p)).count() as u32
@@ -2564,6 +2594,29 @@ impl MigrationPlan {
 
     pub const fn outcome(&self) -> PlanOutcome {
         self.outcome
+    }
+
+    /// Number of video-memory pages populated by the copy engine in [`PlanStep::CePopulateAndWait`]
+    /// steps (`zero_count + copy_count`).
+    ///
+    /// Counts only [`PlanStep::CePopulateAndWait`] and explicitly excludes cross-owner eviction
+    /// scrubs ([`PlanStep::RecycleOrReleaseVramChunk`] with `scrub_full_chunk: true`) and
+    /// VRAM-to-sysmem copies ([`PlanStep::CeCopyToCpuAndWait`]). Returns `0` for already
+    /// GPU-resident blocks, [`PlanOutcome::PoolEmptySysmemFallback`] plans (where
+    /// `PlanMasks::zero_pages` is zeroed by the CPU), CPU migrations, evictions, and no-ops.
+    pub fn ce_populate_pages(&self) -> u32 {
+        let mut total = 0u32;
+        for step in self.steps() {
+            if let PlanStep::CePopulateAndWait {
+                zero_count,
+                copy_count,
+                ..
+            } = *step
+            {
+                total += u32::from(zero_count) + u32::from(copy_count);
+            }
+        }
+        total
     }
 }
 

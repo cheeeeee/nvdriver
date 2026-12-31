@@ -3005,10 +3005,21 @@ impl System {
         pages: OsToken,
         size: u64,
     ) -> Result<DynVec<u64, A>, NvStatus> {
+        /// 16 MiB: the OS holds a lock for each part.
+        const PART: usize = 4096;
+        let count = size / 4096;
         let mut dma = DynVec::new();
-        for i in 0..size / 4096 {
-            if !dma.try_push(os.page_dma(gpu, pages, i)?) {
-                return Err(status::INSUFFICIENT_RESOURCES);
+        if !dma.reserve_total(count as usize) || !(0..count).all(|_| dma.try_push(0)) {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        for (part, out) in dma.as_mut_slice().chunks_mut(PART).enumerate() {
+            let first = (part * PART) as u64;
+            // Alone: if the pages have no mapping, this makes it and charges its scatterlist, which a batch leaves out.
+            out[0] = os.page_dma(gpu, pages, first)?;
+            if os.page_dma_batch(gpu, pages, first, out).is_err() {
+                for (page, dma) in (first..).zip(out) {
+                    *dma = os.page_dma(gpu, pages, page)?;
+                }
             }
         }
         if !os.gtt_coherent(gpu, pages) {
@@ -4008,6 +4019,16 @@ pub trait OsMemory {
     /// Resolves (and lazily DMA-maps for `gpu`) the 4 KiB-aligned GPU-visible address of
     /// `page_index` inside a system-memory allocation (`nv_rs_rmapi_os_page_dma`).
     fn page_dma(&mut self, _gpu: u32, _pages: OsToken, _page_index: u64) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// [`Self::page_dma`] of the pages from `first` on in one call. It can fail where single calls do not.
+    fn page_dma_batch(
+        &mut self,
+        _gpu: u32,
+        _pages: OsToken,
+        _first: u64,
+        _out: &mut [u64],
+    ) -> Result<(), NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
     /// Number of 4 KiB pages of a system-memory allocation, at most `max`; stores their `struct page *` at the

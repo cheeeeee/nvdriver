@@ -261,7 +261,7 @@ impl GpuProperties {
     /// Returns the streaming DMA address limit in bits (`40` for `GV11B`, `47` otherwise).
     pub const fn dma_bits_for_arch(arch: u32) -> u8 {
         match arch {
-            0x150 => 40,
+            0x110 | 0x120 | 0x150 => 40,
             _ => 47,
         }
     }
@@ -293,6 +293,10 @@ impl GpuProperties {
         let mut props = Self::volta(id, uuid);
         match arch {
             0x110 | 0x120 => {
+                props.va_bits = 40;
+                props.max_channel_va = 1 << 40;
+                // Big pages are 128 KiB on GM10x, 64 KiB on GM20x.
+                props.page_sizes = 0x1000 | if arch == 0x110 { 0x2_0000 } else { 0x1_0000 };
                 props.scoped_atomics_supported = false;
                 props.replayable_faults_supported = false;
             }

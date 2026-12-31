@@ -772,6 +772,7 @@ MOCK_HEADERS: dict[str, str] = {
         void __free_pages(struct page *page, unsigned int order);
         void __free_page(struct page *page);
         void free_page(unsigned long addr);
+        void free_pages(unsigned long addr, unsigned int order);
         void *page_address(const struct page *page);
         u64 page_to_pfn(const struct page *page);
         struct page *virt_to_page(const void *addr);
@@ -1238,6 +1239,12 @@ MOCK_SUPPORT_C = textwrap.dedent(
         if (!addr)
             return;
         __free_page(virt_to_page((const void *)(uintptr_t)addr));
+    }
+    void free_pages(unsigned long addr, unsigned int order)
+    {
+        if (!addr)
+            return;
+        __free_pages(virt_to_page((const void *)(uintptr_t)addr), order);
     }
     void *page_address(const struct page *page) { return page->addr; }
     u64 page_to_pfn(const struct page *page) { return page->pfn; }
@@ -2366,6 +2373,20 @@ TEST_HARNESS_C = textwrap.dedent(
     extern void nv_rs_uvm_dev_put(void *dev_ptr);
     extern int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out, bool *coherent_out);
     extern void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr, bool coherent);
+    extern void nv_rs_uvm_sync_pt_block_for_cpu(void *dev_ptr, u64 dma_addr, bool coherent,
+                                                u32 table_bytes, u32 offset, u32 bytes);
+    extern int nv_rs_uvm_alloc_pt_block_for_dev(void *dev_ptr, u32 bytes, u64 *dma_out,
+                                                void **cpu_out, bool *coherent_out);
+    extern void nv_rs_uvm_free_pt_block_for_dev(void *dev_ptr, u32 bytes, void *cpu_ptr,
+                                                u64 dma_addr, bool coherent);
+    extern bool nv_rs_uvm_write64_block_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                                                bool coherent, u32 table_bytes, u32 offset, u64 val);
+    extern bool nv_rs_uvm_write64_batch_block_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                                                      bool coherent, u32 table_bytes,
+                                                      u32 first_offset, const u64 *vals, u32 count);
+    extern bool nv_rs_uvm_zero64_batch_block_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                                                     bool coherent, u32 table_bytes,
+                                                     u32 first_offset, u32 count);
     extern int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out);
     extern void nv_rs_uvm_free_pt_page(void *cpu_ptr);
     extern int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u32 entries, u64 *dma_out, void **cpu_out, void **dev_out);
@@ -2376,14 +2397,14 @@ TEST_HARNESS_C = textwrap.dedent(
     extern void nv_rs_uvm_fault_poll_start(void);
     extern void nv_rs_uvm_fault_poll_stop(void);
     extern void nv_rs_uvm_fault_poll_r620(bool on);
-    extern void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+    extern bool nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                           bool coherent, u32 offset, u64 val);
     extern void nv_rs_uvm_sync_pt_for_cpu(void *dev_ptr, u64 dma_addr, bool coherent,
                                           u32 offset, u32 bytes);
-    extern void nv_rs_uvm_write64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+    extern bool nv_rs_uvm_write64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                                 bool coherent, u32 first_offset,
                                                 const u64 *vals, u32 count);
-    extern void nv_rs_uvm_zero64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+    extern bool nv_rs_uvm_zero64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                                bool coherent, u32 first_offset, u32 count);
     extern void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val);
     extern int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
@@ -2542,6 +2563,123 @@ TEST_HARNESS_C = textwrap.dedent(
         mock_assert_clean_refs();
     }
 
+    /* Tables larger than a page (Maxwell): the same direction and the same syncs over their whole size. */
+    static void test_pt_blocks_dma(void)
+    {
+        const u32 bytes = 256 * 1024;
+        const u32 last = bytes - sizeof(u64);
+        struct device dev;
+        u64 dma = 0, batch[2] = { 0xaaaULL, 0xbbbULL };
+        void *cpu = NULL;
+        bool coherent = true;
+
+        mock_reset();
+        memset(&dev, 0, sizeof(dev));
+        dev.dma_mask = DMA_BIT_MASK(40);
+        dev.is_pci = true;
+
+        assert(nv_rs_uvm_alloc_pt_block_for_dev(&dev, bytes, &dma, &cpu, &coherent) == 0);
+        assert(!coherent && cpu != NULL && M.dma_map_calls == 1);
+        assert(M.dma_last_map_dir == DMA_BIDIRECTIONAL);
+        /* All of it is allocated and mapped, not its first page */
+        assert(virt_to_page(cpu)->order == get_order(bytes));
+        assert(M.stream_maps[0].used && M.stream_maps[0].addr == dma && M.stream_maps[0].size == bytes);
+
+        /* Past the first 4 KiB, up to the last entry */
+        assert(nv_rs_uvm_write64_block_for_dev(&dev, cpu, dma, false, bytes, last, 0x1122ULL));
+        assert(*(u64 *)((u8 *)cpu + last) == 0x1122ULL);
+        assert(M.dma_sync_cpu_calls == 1 && M.dma_sync_dev_calls == 1);
+        assert(M.dma_sync_cpu_last_addr == dma + last && M.dma_sync_cpu_last_size == sizeof(u64) &&
+               M.dma_sync_cpu_last_dir == DMA_BIDIRECTIONAL);
+        assert(M.dma_sync_dev_last_addr == dma + last && M.dma_sync_dev_last_size == sizeof(u64) &&
+               M.dma_sync_dev_last_dir == DMA_BIDIRECTIONAL);
+
+        /* A batch across a 4 KiB boundary */
+        assert(nv_rs_uvm_write64_batch_block_for_dev(&dev, cpu, dma, false, bytes, PAGE_SIZE - 8, batch, 2));
+        assert(*(u64 *)((u8 *)cpu + PAGE_SIZE) == 0xbbbULL);
+        assert(M.dma_sync_cpu_calls == 2 && M.dma_sync_dev_calls == 2);
+        assert(M.dma_sync_cpu_last_addr == dma + PAGE_SIZE - 8 && M.dma_sync_cpu_last_size == 16);
+        assert(M.dma_sync_dev_last_addr == dma + PAGE_SIZE - 8 && M.dma_sync_dev_last_size == 16);
+        M.dma_sync_cpu_last_size = M.dma_sync_dev_last_size = 0;
+        M.dma_sync_cpu_last_addr = M.dma_sync_dev_last_addr = 0;
+        assert(nv_rs_uvm_zero64_batch_block_for_dev(&dev, cpu, dma, false, bytes, PAGE_SIZE - 8, 2));
+        assert(*(u64 *)((u8 *)cpu + PAGE_SIZE) == 0);
+        assert(M.dma_sync_cpu_calls == 3 && M.dma_sync_dev_calls == 3);
+        assert(M.dma_sync_cpu_last_addr == dma + PAGE_SIZE - 8 && M.dma_sync_cpu_last_size == 16);
+        assert(M.dma_sync_dev_last_addr == dma + PAGE_SIZE - 8 && M.dma_sync_dev_last_size == 16);
+
+        /* No table, past the end, or misaligned: nothing is stored or synced, and the caller is told */
+        assert(!nv_rs_uvm_write64_block_for_dev(&dev, NULL, dma, false, bytes, 0, 1));
+        assert(!nv_rs_uvm_write64_block_for_dev(&dev, cpu, dma, false, bytes, bytes, 1));
+        assert(!nv_rs_uvm_write64_block_for_dev(&dev, cpu, dma, false, bytes, 4, 1));
+        assert(!nv_rs_uvm_write64_block_for_dev(&dev, cpu, dma, false, 4, 0, 1));
+        assert(!nv_rs_uvm_write64_batch_block_for_dev(&dev, NULL, dma, false, bytes, 0, batch, 2));
+        assert(!nv_rs_uvm_write64_batch_block_for_dev(&dev, cpu, dma, false, bytes, 0, NULL, 2));
+        assert(!nv_rs_uvm_write64_batch_block_for_dev(&dev, cpu, dma, false, bytes, last, batch, 2));
+        assert(!nv_rs_uvm_zero64_batch_block_for_dev(&dev, NULL, dma, false, bytes, 0, 2));
+        assert(!nv_rs_uvm_zero64_batch_block_for_dev(&dev, cpu, dma, false, bytes, last, 2));
+        assert(!nv_rs_uvm_zero64_batch_block_for_dev(&dev, cpu, dma, false, bytes, 4, 1));
+        assert(*(u64 *)cpu == 0 && *(u64 *)((u8 *)cpu + last) == 0x1122ULL);
+        assert(M.dma_sync_cpu_calls == 3 && M.dma_sync_dev_calls == 3);
+
+        /* Before the CPU reads what a GPU wrote: past the first 4 KiB, up to the last entry, and not past the end */
+        M.dma_sync_cpu_last_dir = -1;
+        nv_rs_uvm_sync_pt_block_for_cpu(&dev, dma, false, bytes, PAGE_SIZE, 2 * PAGE_SIZE);
+        assert(M.dma_sync_cpu_calls == 4 && M.dma_sync_cpu_last_dev == &dev);
+        assert(M.dma_sync_cpu_last_addr == dma + PAGE_SIZE && M.dma_sync_cpu_last_size == 2 * PAGE_SIZE &&
+               M.dma_sync_cpu_last_dir == DMA_BIDIRECTIONAL);
+        nv_rs_uvm_sync_pt_block_for_cpu(&dev, dma, false, bytes, last, sizeof(u64));
+        assert(M.dma_sync_cpu_calls == 5);
+        assert(M.dma_sync_cpu_last_addr == dma + last && M.dma_sync_cpu_last_size == sizeof(u64));
+        nv_rs_uvm_sync_pt_block_for_cpu(&dev, dma, false, bytes, last, 2 * sizeof(u64));
+        nv_rs_uvm_sync_pt_block_for_cpu(&dev, dma, false, bytes, bytes, sizeof(u64));
+        nv_rs_uvm_sync_pt_block_for_cpu(&dev, dma, true, bytes, PAGE_SIZE, sizeof(u64));
+        nv_rs_uvm_sync_pt_block_for_cpu(NULL, dma, false, bytes, PAGE_SIZE, sizeof(u64));
+        assert(M.dma_sync_cpu_calls == 5 && M.dma_sync_dev_calls == 3);
+
+        nv_rs_uvm_free_pt_block_for_dev(&dev, bytes, cpu, dma, false);
+        assert(M.dma_unmap_calls == 1 && M.dma_last_unmap_dir == DMA_BIDIRECTIONAL);
+
+        /* The address the mapping returns is checked, not the physical one: a block that ends at the device's limit
+         * stays, one that runs past it is unmapped whole and a coherent block takes its place */
+        const u64 limits[2][2] = { { DMA_BIT_MASK(40), 0 }, { DMA_BIT_MASK(47), DMA_BIT_MASK(40) } };
+        for (u32 i = 0; i < 2; i++) {
+            for (u32 size = PAGE_SIZE; size <= bytes; size = size == PAGE_SIZE ? bytes : 2 * bytes) {
+                int unmaps = M.dma_unmap_calls, coherents = M.dma_coherent_allocs;
+
+                dev.dma_mask = limits[i][0];
+                dev.bus_dma_limit = limits[i][1];
+                M.next_dma_addr = (1ULL << 40) - size;
+                assert(nv_rs_uvm_alloc_pt_block_for_dev(&dev, size, &dma, &cpu, &coherent) == 0);
+                assert(!coherent && dma == (1ULL << 40) - size);
+                nv_rs_uvm_free_pt_block_for_dev(&dev, size, cpu, dma, false);
+                assert(M.dma_unmap_calls == unmaps + 1 && M.dma_coherent_allocs == coherents);
+
+                M.next_dma_addr = (1ULL << 40) - size + PAGE_SIZE;
+                assert(nv_rs_uvm_alloc_pt_block_for_dev(&dev, size, &dma, &cpu, &coherent) == 0);
+                assert(coherent && M.dma_coherent_allocs == coherents + 1);
+                assert(M.dma_unmap_calls == unmaps + 2 && M.live_dma_maps == 0);
+                nv_rs_uvm_free_pt_block_for_dev(&dev, size, cpu, dma, true);
+            }
+        }
+        dev.dma_mask = DMA_BIT_MASK(40);
+        dev.bus_dma_limit = 0;
+        M.dma_coherent_allocs = M.dma_coherent_frees = 0;
+
+        /* Bounced: one coherent block; and without a device: plain pages */
+        dev.swiotlb_force = true;
+        assert(nv_rs_uvm_alloc_pt_block_for_dev(&dev, bytes, &dma, &cpu, &coherent) == 0);
+        assert(coherent && M.dma_coherent_allocs == 1);
+        nv_rs_uvm_write64_block_for_dev(&dev, cpu, dma, true, bytes, last, 1);
+        assert(M.dma_sync_cpu_calls == 5 && M.dma_sync_dev_calls == 3);
+        nv_rs_uvm_free_pt_block_for_dev(&dev, bytes, cpu, dma, true);
+        assert(M.dma_coherent_frees == 1);
+        assert(nv_rs_uvm_alloc_pt_block_for_dev(NULL, bytes, &dma, &cpu, &coherent) == 0);
+        assert(!coherent && cpu != NULL && virt_to_page(cpu)->order == get_order(bytes));
+        nv_rs_uvm_free_pt_block_for_dev(NULL, bytes, cpu, dma, false);
+        mock_assert_clean_refs();
+    }
+
     static void test_pt_pages_dma_and_fault_ring(void)
     {
         mock_reset();
@@ -2595,10 +2733,10 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(M.dma_sync_dev_last_dev == &dev && M.dma_sync_dev_last_addr == dma + 64 &&
                M.dma_sync_dev_last_size == 3 * sizeof(u64) && M.dma_sync_dev_last_dir == DMA_BIDIRECTIONAL);
 
-        /* Unaligned / OOB / NULL vals are ignored without syncing */
-        nv_rs_uvm_write64_batch_for_dev(&dev, cpu, dma, false, 68, batch, 1);
-        nv_rs_uvm_write64_batch_for_dev(&dev, cpu, dma, false, 0, NULL, 1);
-        nv_rs_uvm_write64_for_dev(&dev, cpu, dma, false, PAGE_SIZE, 1);
+        /* Unaligned / OOB / NULL vals are refused without syncing */
+        assert(!nv_rs_uvm_write64_batch_for_dev(&dev, cpu, dma, false, 68, batch, 1));
+        assert(!nv_rs_uvm_write64_batch_for_dev(&dev, cpu, dma, false, 0, NULL, 1));
+        assert(!nv_rs_uvm_write64_for_dev(&dev, cpu, dma, false, PAGE_SIZE, 1));
         assert(M.dma_sync_cpu_calls == 2 && M.dma_sync_dev_calls == 2);
 
         M.dma_sync_cpu_last_dir = -1;
@@ -3367,6 +3505,8 @@ TEST_HARNESS_C = textwrap.dedent(
             test_fault_poll_and_worker();
         else if (strcmp(name, "pt_dma") == 0)
             test_pt_pages_dma_and_fault_ring();
+        else if (strcmp(name, "pt_block") == 0)
+            test_pt_blocks_dma();
         else if (strcmp(name, "ioctl_mm") == 0)
             test_open_ioctl_mm_and_export_dmabuf();
         else if (strcmp(name, "mmap_vma") == 0)
@@ -3458,6 +3598,9 @@ class UvmNodeHostTests(unittest.TestCase):
 
     def test_pt_pages_dma_and_fault_ring(self) -> None:
         self._run_case("pt_dma")
+
+    def test_pt_blocks_dma(self) -> None:
+        self._run_case("pt_block")
 
     def test_pt_pages_use_bidirectional_dma_and_expose_cpu_sync(self) -> None:
         src = (REPO_ROOT / "kernel-open" / "nvidia" / "uvm_node.c").read_text(encoding="utf-8")

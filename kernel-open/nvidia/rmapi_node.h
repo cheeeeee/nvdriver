@@ -96,6 +96,17 @@ int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner);
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot);
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
+struct nv_rs_client_vram_snapshot {
+    u64 revision;
+    u64 effective_total;
+    u64 heap_total;
+    u64 heap_free;
+    u64 largest_free;
+};
+/* Reads saved counts only. Call with a pinned PCI owner and validate the same
+ * ready runtime around the read. No wake, RM mutex, or cleanup on this path. */
+int nv_rs_rmapi_read_client_vram(u32 minor, u64 pci_generation,
+                                struct nv_rs_client_vram_snapshot *out);
 u64 nv_rs_rmapi_bar1_sample_begin(const struct nv_rs_gpu_owner *owner);
 /* A NULL value retires the ticket. A value of zero is a verified empty prefix. */
 void nv_rs_rmapi_bar1_sample_update(u64 ticket, const u64 *verified_bytes);
@@ -179,6 +190,7 @@ void nv_rs_rmapi_set_laptop_tgp_status(u32 gpu_id, u8 state, u32 applied_mw, u32
 void nv_rs_rmapi_set_tensor_fp32_rate(u32 gpu_id, u8 rate);
 void nv_rs_rmapi_set_gcx_support(u32 gpu_id, bool gc6, bool gcoff);
 void nv_rs_rmapi_set_rtd3_enabled(u32 gpu_id, bool enabled);
+void nv_rs_rmapi_hwmon_registered(u32 gpu_id);
 u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code);
 void nv_rs_gv100_irq_diag_log(u32 gpu_id, u32 kind, u32 a, u32 b, u32 c, u32 d);
 u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor);

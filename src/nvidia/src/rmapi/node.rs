@@ -122,6 +122,9 @@ pub const ATTACH_REGISTERS: [u32; 47] = [
     0x2_2408, // NVENC strap bits (`_nv031120rm` Pascal / `_nv031121rm` GV100)
 ];
 
+/// The FBPA ECC control register's index in [`ATTACH_REGISTERS`]. GP102 substitutes
+/// `0x9a_0470` (`GpuFacts::ecc_control_register`, `_nv044321rm`).
+pub const ATTACH_ECC_CONTROL: usize = 22;
 /// The temperature sensor's index in [`ATTACH_REGISTERS`]. Each chip reads one register
 /// there, the sensor stock reads for it (`thermal_power::temperature_register`).
 pub const ATTACH_TEMPERATURE: usize = 29;
@@ -8301,6 +8304,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             crate::gpu::thermal_power::temperature_register(
                 crate::gpu::thermal_power::DieSensor::for_pmc_boot0(facts.boot0),
             )
+        } else if index == ATTACH_ECC_CONTROL {
+            facts.ecc_control_register()
         } else {
             register
         })

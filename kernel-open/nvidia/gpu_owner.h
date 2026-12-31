@@ -3,6 +3,7 @@
 #define NV_RS_GPU_OWNER_H
 #include "gpu_bridge.h"
 struct nv_rs_gpu_owner;
+struct nv_rs_client_vram_snapshot;
 /* Open/remove path tracing (bring-up diagnostics, issue #24). */
 int nv_rs_open_trace_enabled(void);
 void nv_rs_open_trace(const char *where);
@@ -151,6 +152,11 @@ bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigne
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 /* Snapshot of the dedicated worker lifecycle. The caller holds the owner alive. */
 const char *nv_rs_gpu_owner_worker_state(const struct nv_rs_gpu_owner *owner);
+/* Set by PCI probe after RM registration and before binding sysfs is installed. */
+void nv_rs_gpu_owner_set_rm_minor(struct nv_rs_gpu_owner *owner, int minor);
+/* The caller pins the PCI owner. Reads saved state and one published tuple. */
+int nv_rs_gpu_owner_read_client_vram(const struct nv_rs_gpu_owner *owner,
+                                    struct nv_rs_client_vram_snapshot *out);
 /* Only the runtime worker can acquire a ticket. Zero bytes is a valid sample. */
 u64 nv_rs_runtime_bar1_sample_begin(struct nv_rs_pci *pci);
 void nv_rs_runtime_bar1_sample_publish(u64 ticket, u64 bytes);
@@ -192,6 +198,13 @@ size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap);
 u32 nv_rs_pci_upstream_max_gen(struct nv_rs_pci *pci);
 int nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci);
 int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen);
+int nv_rs_pci_upstream_identity(struct nv_rs_pci *pci, u64 *bdf_key_out,
+                                u32 *vid_did_out, u64 *dsn_out);
+int nv_rs_pci_bridge_identity_present(u32 expected_vid_did, u64 expected_dsn);
+int nv_rs_pci_upstream_restore_target_gen(struct nv_rs_pci *pci, u32 target_gen,
+                                          u64 expected_bdf_key,
+                                          u32 expected_vid_did,
+                                          u64 expected_dsn);
 u32 nv_rs_gddr5x_timing_profile(void);
 u32 nv_rs_gm107_cg(void);
 u32 nv_rs_gm107_gddr5_profile(void);

@@ -377,5 +377,7 @@ u16 nv_rs_device_file_initial_mode(void);
 /* True while the core module still records that the last teardown of this GPU confirmed the
  * firmware stopped and has not yet settled its parked buffers with that verdict. */
 bool nv_rs_modeset_dma_gpu_stop_confirmed(u32 gpu_id);
+/* True while a GPU counts as ended without a confirmed stop of its firmware. */
+bool nv_rs_modeset_gpu_quarantined(u32 gpu_id);
 
 #endif /* _NV_RS_KMS_ABI_H_ */

@@ -91,7 +91,8 @@ static void nv_rs_pci_free_claim(struct nv_rs_pci_claim *claim)
     if (claim->bar1_wc) iounmap(claim->bar1_wc);
     if (claim->bar1) pci_iounmap(pdev, claim->bar1);
     pci_iounmap(pdev, claim->bar0);
-    pci_disable_device(pdev);
+    if (pci_is_enabled(pdev))
+        pci_disable_device(pdev);
     pci_release_region(pdev, 0);
     if (claim->devinit_dma_retained)
         dev_info(&pdev->dev, "Devinit DMA cleanup complete; BAR0 released\n");

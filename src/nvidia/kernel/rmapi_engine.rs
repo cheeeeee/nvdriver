@@ -12481,7 +12481,7 @@ impl LiveEngine {
         const PFIFO_INTR: u32 = 0x2100;
         use mmu_v2_pascal::Bar1VramSpan as Span;
 
-        if !matches!(chip, ChipId::Gp100 | ChipId::Gp104) {
+        if !matches!(chip, ChipId::Gp100 | ChipId::Gp104 | ChipId::Gp107) {
             return Ok(());
         }
         let pmc = self.read_pri_register(PMC_ENABLE).ok_or(-5)?;
@@ -15063,7 +15063,7 @@ impl Engine for LiveEngine {
     }
 
     fn pascal_userd_slot(&self, _gpu: u32, channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {
-        if !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104)) {
+        if !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104 | ChipId::Gp107)) {
             return Ok(None);
         }
         let binding = self.live_pascal_userd().ok_or(status::NOT_SUPPORTED)?;
@@ -20809,7 +20809,7 @@ mod tests {
         /// For each listener: its slots in the high half, the GPU in the low half, and its file.
         #[allow(clashing_extern_declarations)]
         fn nv_rs_rmapi_nonstall_fast_sync(of: *const [u64; 2], n: u32, gpus: *const c_void, m: u32, waiters: bool, full: bool);
-        fn nv_rs_rmapi_nonstall_fast_invalidate();
+        fn nv_rs_rmapi_nonstall_fast_invalidate(off: bool);
         fn nv_rs_test_fast_nonstall_posted_count(owner: u64) -> u32;
         fn nv_rs_test_fast_nonstall_reset();
     }
@@ -20937,10 +20937,10 @@ mod tests {
             assert_eq!((irq.top(), irq.acknowledged()), ((crate::irq::HANDLED, [1, 1, 0]), None), "{word:#x}");
         }
         assert_eq!(irq.top(), (crate::irq::HANDLED, [2, 2, 0]));
-        // While the list of listeners is not ready, the interrupt thread has to post.
+        // While the list of listeners is switched off, the interrupt thread has to post.
         irq.pfifo(|p| p.pending = 0x8000_0000);
         // SAFETY: a call into the fixture.
-        unsafe { nv_rs_rmapi_nonstall_fast_invalidate() };
+        unsafe { nv_rs_rmapi_nonstall_fast_invalidate(true) };
         assert_eq!(irq.top(), (WAKE_THREAD, [2, 2, 0]));
         // It gives the RM node the HOST engine's slot (28), once, and leaves nothing for a retry.
         let handed_over = || {
@@ -20979,7 +20979,7 @@ mod tests {
         // SAFETY: calls into the fixture: the list of listeners is not ready, and the lock of the node is taken.
         unsafe {
             fixture_gp102_engine_events_set(-16);
-            nv_rs_rmapi_nonstall_fast_invalidate();
+            nv_rs_rmapi_nonstall_fast_invalidate(true);
         }
         assert_eq!(irq.top().0, WAKE_THREAD);
         // SAFETY: `new` bound the interrupt.
@@ -21234,7 +21234,7 @@ mod tests {
                     irq.pfifo(|p| (p.pending, p.stays) = (channel, channel));
                     for _ in 1..sticky { irq.top(); }
                     // SAFETY: the fixture owns the listeners. Save the last HOST event for the thread.
-                    unsafe { nv_rs_rmapi_nonstall_fast_invalidate() };
+                    unsafe { nv_rs_rmapi_nonstall_fast_invalidate(true) };
                     assert_eq!(irq.top().0, WAKE_THREAD);
                     assert_eq!(irq.acknowledged(), Some(channel));
                 }
@@ -37932,6 +37932,54 @@ mod tests {
         );
         mock.with(|m| m.fail_bus_flush_after = None);
         assert_eq!(eng.userd_clear(0, userd_addr, 512), status::OK);
+    }
+
+    /// `GP107` binds its USERD in BAR1 like `GP100` and `GP104`, so the gate of the BAR1 USERD
+    /// initialization must admit it: a chip the gate rejects returns from it without ever
+    /// reading `NV_PMC_ENABLE`, while an admitted one reports `-ENODEV` when PFIFO is off.
+    #[test]
+    fn pascal_userd_bar1_init_gate_admits_every_bar1_userd_chip() {
+        for (chip, admitted) in [
+            (ChipId::Gp100, true),
+            (ChipId::Gp104, true),
+            (ChipId::Gp107, true),
+            (ChipId::Gp106, false),
+            (ChipId::Gp108, false),
+        ] {
+            let mock = MockPraminGuard::install();
+            let mut eng = LiveEngine::new();
+            (eng.active, eng.gpu_id, eng.pci, eng.arch_mode) =
+                (true, 4, mock.pci(), EngineArchMode::Pascal(chip));
+            assert_eq!(
+                eng.init_pascal_userd_bar1(chip),
+                if admitted { Err(-95) } else { Ok(()) },
+                "{chip:?}"
+            );
+            assert!(!eng.has_pascal_userd_bar1(), "{chip:?}");
+            assert_eq!(eng.vram_cursor, eng.vram_cursor_init, "{chip:?}");
+        }
+    }
+
+    /// The same gate on the other side of the pool: only a chip whose USERD lives in BAR1 is
+    /// asked for a slot, so an admitted one reaches the binding lookup and reports that no
+    /// binding is live, while a rejected one answers that it needs no slot at all.
+    #[test]
+    fn pascal_userd_slot_gate_admits_every_bar1_userd_chip() {
+        for (chip, admitted) in [
+            (ChipId::Gp100, true),
+            (ChipId::Gp104, true),
+            (ChipId::Gp107, true),
+            (ChipId::Gp106, false),
+            (ChipId::Gp108, false),
+        ] {
+            let mut eng = LiveEngine::new();
+            (eng.active, eng.gpu_id, eng.arch_mode) = (true, 4, EngineArchMode::Pascal(chip));
+            assert_eq!(
+                eng.pascal_userd_slot(4, 0),
+                if admitted { Err(status::NOT_SUPPORTED) } else { Ok(None) },
+                "{chip:?}"
+            );
+        }
     }
 
     /// Every object the channel constructors of the context-switch timeout test ask for.

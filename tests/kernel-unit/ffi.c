@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -26,6 +27,15 @@ int nv_rs_pci_upstream_set_target_gen(void *pci, u32 gen)
 static uint8_t fixture_pci_bus, fixture_pci_dev, fixture_pci_func;
 void fixture_pci_bdf_set(uint8_t bus, uint8_t dev, uint8_t func)
 { fixture_pci_bus = bus; fixture_pci_dev = dev; fixture_pci_func = func; }
+int nv_rs_pci_upstream_restore_target_gen(void *pci, u32 gen, u64 expected_bdf_key,
+                                          u32 expected_vid_did, u64 expected_dsn)
+{
+    (void)pci; (void)gen;
+    if (!expected_bdf_key || !expected_vid_did || expected_vid_did == ~0U ||
+        expected_dsn == ~0ULL)
+        return -22;
+    return 0;
+}
 bool nv_rs_pci_bdf(void *pci, uint16_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func)
 {
     (void)pci; *domain = 0; *bus = fixture_pci_bus; *dev = fixture_pci_dev; *func = fixture_pci_func; return true;
@@ -353,11 +363,33 @@ u32 nv_rs_test_uvm_frees_of(const void *cpu)
     return found;
 }
 bool nv_rs_uvm_pt_location_vid(void) { return true; }
-void nv_rs_uvm_write64_for_dev(void *dev, void *cpu, u64 dma, bool coherent, u32 offset, u64 val)
+int nv_rs_uvm_alloc_pt_block_for_dev(void *dev, u32 bytes, uint64_t *dma, void **cpu, bool *coherent)
 {
-    if (dev || dma != (uintptr_t)cpu || coherent || offset > 4096 - sizeof(val))
+    void *ptr = NULL;
+    if (dev || bytes < 4096 || bytes > (256 * 1024) || (bytes & (bytes - 1)) != 0)
         abort();
+    *coherent = false;
+    if (posix_memalign(&ptr, 4096, bytes) != 0 || !ptr)
+        return -ENOMEM;
+    memset(ptr, 0, bytes);
+    *cpu = ptr;
+    *dma = (uintptr_t)ptr;
+    return 0;
+}
+/* While set, this thread's page-table writes store nothing and say so. */
+static _Thread_local bool test_uvm_refuse_pt_stores;
+void nv_rs_test_uvm_refuse_pt_stores(bool refuse) { test_uvm_refuse_pt_stores = refuse; }
+bool nv_rs_uvm_write64_block_for_dev(void *dev, void *cpu, u64 dma, bool coherent,
+                                     u32 table_bytes, u32 offset, u64 val)
+{
+    if (dev || !cpu || dma != (uintptr_t)cpu || coherent ||
+        table_bytes < sizeof(val) || offset > table_bytes - sizeof(val) ||
+        (offset & (sizeof(val) - 1)) != 0)
+        abort();
+    if (test_uvm_refuse_pt_stores)
+        return false;
     *(u64 *)((unsigned char *)cpu + offset) = val;
+    return true;
 }
 void nv_rs_uvm_sync_pt_for_cpu(void *dev, u64 dma, bool coherent, u32 offset, u32 bytes)
 {
@@ -366,33 +398,56 @@ void nv_rs_uvm_sync_pt_for_cpu(void *dev, u64 dma, bool coherent, u32 offset, u3
     if (dev || offset > 4096 || bytes > 4096 - offset)
         abort();
 }
-static void nv_rs_uvm_store64_batch_for_dev(void *dev, void *cpu, u64 dma, bool coherent,
-                                            u32 first_offset, const u64 *vals, u32 count)
+bool nv_rs_uvm_write64_for_dev(void *dev, void *cpu, u64 dma, bool coherent, u32 offset, u64 val)
+{
+    return nv_rs_uvm_write64_block_for_dev(dev, cpu, dma, coherent, 4096, offset, val);
+}
+static bool nv_rs_uvm_store64_batch_block_for_dev(void *dev, void *cpu, u64 dma, bool coherent,
+                                                  u32 table_bytes, u32 first_offset,
+                                                  const u64 *vals, u32 count)
 {
     size_t bytes;
     u64 *dst;
     u32 i;
     if (dev || !cpu || dma != (uintptr_t)cpu || coherent ||
-        count == 0 || count > 4096 / sizeof(u64))
+        count == 0 || count > table_bytes / sizeof(u64))
         abort();
     bytes = (size_t)count * sizeof(u64);
-    if (first_offset > 4096 - bytes || (first_offset & (sizeof(u64) - 1)) != 0)
+    if (first_offset > table_bytes - bytes || (first_offset & (sizeof(u64) - 1)) != 0)
         abort();
+    if (test_uvm_refuse_pt_stores)
+        return false;
     dst = (u64 *)((unsigned char *)cpu + first_offset);
     for (i = 0; i < count; i++)
         dst[i] = vals ? vals[i] : 0;
+    return true;
 }
-void nv_rs_uvm_write64_batch_for_dev(void *dev, void *cpu, u64 dma, bool coherent,
-                                     u32 first_offset, const u64 *vals, u32 count)
+bool nv_rs_uvm_write64_batch_block_for_dev(void *dev, void *cpu, u64 dma, bool coherent,
+                                           u32 table_bytes, u32 first_offset,
+                                           const u64 *vals, u32 count)
 {
     if (!vals)
         abort();
-    nv_rs_uvm_store64_batch_for_dev(dev, cpu, dma, coherent, first_offset, vals, count);
+    return nv_rs_uvm_store64_batch_block_for_dev(dev, cpu, dma, coherent, table_bytes,
+                                                 first_offset, vals, count);
 }
-void nv_rs_uvm_zero64_batch_for_dev(void *dev, void *cpu, u64 dma, bool coherent,
+bool nv_rs_uvm_zero64_batch_block_for_dev(void *dev, void *cpu, u64 dma, bool coherent,
+                                          u32 table_bytes, u32 first_offset, u32 count)
+{
+    return nv_rs_uvm_store64_batch_block_for_dev(dev, cpu, dma, coherent, table_bytes,
+                                                 first_offset, NULL, count);
+}
+bool nv_rs_uvm_write64_batch_for_dev(void *dev, void *cpu, u64 dma, bool coherent,
+                                     u32 first_offset, const u64 *vals, u32 count)
+{
+    return nv_rs_uvm_write64_batch_block_for_dev(dev, cpu, dma, coherent, 4096,
+                                                 first_offset, vals, count);
+}
+bool nv_rs_uvm_zero64_batch_for_dev(void *dev, void *cpu, u64 dma, bool coherent,
                                     u32 first_offset, u32 count)
 {
-    nv_rs_uvm_store64_batch_for_dev(dev, cpu, dma, coherent, first_offset, NULL, count);
+    return nv_rs_uvm_zero64_batch_block_for_dev(dev, cpu, dma, coherent, 4096,
+                                                first_offset, count);
 }
 void nv_rs_uvm_free_pt_page_for_dev(void *dev, void *cpu, uint64_t dma, bool coherent)
 {
@@ -400,6 +455,11 @@ void nv_rs_uvm_free_pt_page_for_dev(void *dev, void *cpu, uint64_t dma, bool coh
     (void)dma;
     (void)coherent;
     nv_rs_uvm_free_pt_page(cpu);
+}
+void nv_rs_uvm_free_pt_block_for_dev(void *dev, u32 bytes, void *cpu, uint64_t dma, bool coherent)
+{
+    (void)bytes;
+    nv_rs_uvm_free_pt_page_for_dev(dev, cpu, dma, coherent);
 }
 /* While set, every allocation of the RM tables fails, as kvzalloc does without memory. */
 static bool rmapi_alloc_fails;
@@ -1047,11 +1107,13 @@ void nv_rs_rmapi_nonstall_fast_sync(const struct nv_rs_fast_nonstall_entry *entr
         abort();
 }
 
-void nv_rs_rmapi_nonstall_fast_invalidate(void)
+void nv_rs_rmapi_nonstall_fast_invalidate(bool off)
 {
     if (pthread_mutex_lock(&fast_nonstall_lock))
         abort();
-    fast_nonstall_ready = false;
+    fast_nonstall_has_async = true;
+    if (off)
+        fast_nonstall_ready = false;
     if (pthread_mutex_unlock(&fast_nonstall_lock))
         abort();
 }
@@ -1325,6 +1387,7 @@ void nv_rs_test_set_current_task(
 /* This fixture grants no acquisitions, including for power samples and halt invalidations. */
 UNEXPECTED_KERNEL_CALL(void, nv_rs_hwmon_worker_update, u32, u32, u64, u64, bool, int64_t)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_dev_put, void *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_nvlink_link_log, u32, u32, u32, u32, u32, u32)
 CURRENT_TASK_STUB(u32, nv_rs_current_tgid, tgid)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_bug_check, void *, u32, const uint8_t *, u32)
 CURRENT_TASK_STUB(u64, nv_rs_current_start_time, start_time)
@@ -1463,7 +1526,8 @@ int nv_rs_runtime_request_gr_reset(void *pci)
 }
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
-/* Armed: a port without PCIe link registers. Every word reads 0, which the callers take as "not known". */
+/* Armed: a port without PCIe link registers. Every word reads 0, which the callers take as "not known".
+ * A test that runs the end of a GPU start arms it too: that start asks for the port, the BAR and the DMA bits. */
 static bool test_link_caps_armed = false;
 void nv_rs_test_link_caps_arm(bool armed) { test_link_caps_armed = armed; }
 void nv_rs_ga10x_link_caps(void *pci, u32 *gpu, u32 *root, u32 *gpu_ctrl_status, u32 *root_ctrl_status, u32 *irq)
@@ -2474,6 +2538,15 @@ static _Thread_local u64 test_uvm_dma_translations;
 static _Thread_local bool test_fail_next_cpu_dma;
 u64 nv_rs_test_uvm_dma_translations(void) { return test_uvm_dma_translations; }
 void nv_rs_test_fail_next_cpu_dma(void) { test_fail_next_cpu_dma = true; }
+/* A host pointer has more bits than an older GPU can address. */
+/* This thread's DMA address of a page: its host pointer, cut to `mask`, with the bits of `set` on. */
+static _Thread_local u64 test_uvm_cpu_dma_mask = ~0ULL;
+static _Thread_local u64 test_uvm_cpu_dma_set;
+void nv_rs_test_uvm_cpu_dma_bits(u64 mask, u64 set)
+{
+    test_uvm_cpu_dma_mask = mask;
+    test_uvm_cpu_dma_set = set;
+}
 u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu)
 {
     (void)gpu_id;
@@ -2482,7 +2555,7 @@ u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu)
         test_fail_next_cpu_dma = false;
         return 0;
     }
-    return (uintptr_t)cpu;
+    return ((uintptr_t)cpu & test_uvm_cpu_dma_mask) | test_uvm_cpu_dma_set;
 }
 static _Thread_local u32 test_uvm_cached_dma_prefix_cap;
 void nv_rs_test_uvm_cached_dma_prefix_cap(u32 cap) { test_uvm_cached_dma_prefix_cap = cap; }
@@ -2685,9 +2758,9 @@ void nv_rs_legacy_fw_log(void *, const uint8_t *what, int err)
 }
 void nv_rs_legacy_no_compute_log(void *, u32, int, u32) {}
 /* Only a start that activates its engines gets to these, and no kernel-unit test does. */
-void *nv_rs_pci_pdev(void *) { abort(); }
-int nv_rs_pci_bar0_info(void *, u64 *, u64 *, u64 *) { abort(); }
-u32 nv_rs_rmapi_gpu_dma_bits(u32) { abort(); }
+void *nv_rs_pci_pdev(void *) { if (!test_link_caps_armed) abort(); return 0; }
+int nv_rs_pci_bar0_info(void *, u64 *, u64 *, u64 *) { if (!test_link_caps_armed) abort(); return -1; }
+u32 nv_rs_rmapi_gpu_dma_bits(u32) { if (!test_link_caps_armed) abort(); return 47; }
 void nv_rs_rmapi_runtime_userd_ready(u32, bool) { abort(); }
 int nv_rs_runtime_park_wait(void *) { abort(); }
 void nv_rs_runtime_gr_reset_complete(void *, int) { abort(); }
