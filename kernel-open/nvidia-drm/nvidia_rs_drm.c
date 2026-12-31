@@ -447,6 +447,17 @@ struct nv_rs_drm_crtc {
 	u32 hw_cursor_fb_id;
 };
 
+struct nv_rs_drm_crtc_state {
+	struct drm_crtc_state base;
+	/* Route snapshot captured during atomic_check so nonblocking flushes
+	 * always program the route that check validated, while keeping any
+	 * sibling detected afterward pending for a later modeset. */
+	bool has_route_snapshot;
+	bool promote_pending_route;
+	u32 route_conn_idx;
+	struct nv_rs_kms_connector_info route_info;
+};
+
 struct nv_rs_drm_connector {
 	struct drm_connector base;
 	struct drm_encoder encoder;
@@ -675,6 +686,12 @@ static void nv_rs_gem_track(struct nv_rs_gem_object *nv_gem)
 static inline struct nv_rs_drm_crtc *to_nv_crtc(struct drm_crtc *crtc)
 {
 	return container_of(crtc, struct nv_rs_drm_crtc, base);
+}
+
+static inline struct nv_rs_drm_crtc_state *
+to_nv_crtc_state(struct drm_crtc_state *state)
+{
+	return container_of(state, struct nv_rs_drm_crtc_state, base);
 }
 
 static inline struct nv_rs_drm_connector *to_nv_conn(struct drm_connector *conn)
@@ -4755,17 +4772,27 @@ out_exit:
 	return ret;
 }
 
+static void nv_rs_conn_snapshot_route(struct nv_rs_drm_connector *nv_conn,
+				      bool prefer_pending,
+				      struct nv_rs_kms_connector_info *out,
+				      bool *used_pending)
+{
+	unsigned long flags;
+	bool take_pending;
+
+	spin_lock_irqsave(&nv_conn->route_lock, flags);
+	take_pending = prefer_pending && nv_conn->has_pending_route;
+	*out = take_pending ? nv_conn->pending_info : nv_conn->info;
+	spin_unlock_irqrestore(&nv_conn->route_lock, flags);
+	if (used_pending)
+		*used_pending = take_pending;
+}
+
 static void nv_rs_conn_get_route_info(struct nv_rs_drm_connector *nv_conn,
 				      bool prefer_pending,
 				      struct nv_rs_kms_connector_info *out)
 {
-	unsigned long flags;
-
-	spin_lock_irqsave(&nv_conn->route_lock, flags);
-	*out = (prefer_pending && nv_conn->has_pending_route)
-		       ? nv_conn->pending_info
-		       : nv_conn->info;
-	spin_unlock_irqrestore(&nv_conn->route_lock, flags);
+	nv_rs_conn_snapshot_route(nv_conn, prefer_pending, out, NULL);
 }
 
 static bool nv_rs_conn_has_pending_route(struct nv_rs_drm_connector *nv_conn)
@@ -5577,47 +5604,31 @@ static int nv_rs_drm_atomic_check(struct drm_device *dev,
 	int ret;
 
 	/* An identical-mode modeset (same mode, active, and binding) does not
-	 * set DRM's needs_modeset flags on its own. When userspace allows a
-	 * modeset on an active CRTC whose connector has a staged DP++ sibling,
-	 * mark mode_changed before drm_atomic_helper_check() so check and
-	 * flush agree and promote the route on this commit (ordinary page
-	 * flips leave allow_modeset clear and keep the programmed route). */
-	if (state->allow_modeset) {
-		bool any_pending = false;
+	 * set DRM's needs_modeset flags on its own. Legacy cursor and SETPLANE
+	 * updates also leave allow_modeset true, so require that the commit
+	 * carries an attached new connector state (SETCRTC, in-kernel restore,
+	 * and atomic modesets do; plane-only updates do not) and is not a
+	 * legacy cursor update before marking mode_changed. */
+	if (state->allow_modeset && !state->legacy_cursor_update) {
+		for (i = 0; i < nv_dev->num_heads; i++) {
+			struct drm_crtc *crtc = &nv_dev->crtcs[i].base;
+			struct drm_crtc_state *cs =
+				drm_atomic_get_new_crtc_state(state, crtc);
+			u32 ci;
 
-		for (i = 0; i < nv_dev->num_connectors; i++) {
-			if (nv_rs_conn_has_pending_route(&nv_dev->connectors[i])) {
-				any_pending = true;
-				break;
-			}
-		}
-		if (any_pending) {
-			ret = drm_modeset_lock(&dev->mode_config.connection_mutex,
-					       state->acquire_ctx);
-			if (ret)
-				return ret;
-			for (i = 0; i < nv_dev->num_heads; i++) {
-				struct drm_crtc *crtc = &nv_dev->crtcs[i].base;
-				struct drm_crtc_state *cs =
-					drm_atomic_get_new_crtc_state(state, crtc);
-				u32 ci;
+			if (!cs || !cs->enable || !cs->active || cs->async_flip)
+				continue;
+			for (ci = 0; ci < nv_dev->num_connectors; ci++) {
+				struct nv_rs_drm_connector *nv_conn =
+					&nv_dev->connectors[ci];
+				struct drm_connector_state *conn_st =
+					drm_atomic_get_new_connector_state(
+						state, &nv_conn->base);
 
-				if (!cs || !cs->enable || !cs->active || cs->async_flip)
-					continue;
-				for (ci = 0; ci < nv_dev->num_connectors; ci++) {
-					struct nv_rs_drm_connector *nv_conn =
-						&nv_dev->connectors[ci];
-					struct drm_connector_state *conn_st =
-						drm_atomic_get_new_connector_state(
-							state, &nv_conn->base);
-
-					if (!conn_st)
-						conn_st = nv_conn->base.state;
-					if (conn_st && conn_st->crtc == crtc &&
-					    nv_rs_conn_has_pending_route(nv_conn)) {
-						cs->mode_changed = true;
-						break;
-					}
+				if (conn_st && conn_st->crtc == crtc &&
+				    nv_rs_conn_has_pending_route(nv_conn)) {
+					cs->mode_changed = true;
+					break;
 				}
 			}
 		}
@@ -6021,9 +6032,13 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 				       struct nv_rs_kms_device *kms)
 {
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+	struct nv_rs_drm_crtc_state *nv_cs;
 
 	if (!crtc_state)
 		return 0;
+	nv_cs = to_nv_crtc_state(crtc_state);
+	nv_cs->has_route_snapshot = false;
+	nv_cs->promote_pending_route = false;
 	if (crtc_state->async_flip && drm_atomic_crtc_needs_modeset(crtc_state))
 		return -EINVAL;
 	if (!crtc_state->enable)
@@ -6052,9 +6067,29 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 			if (!nv_rs_async_flip_fb_programmable(nv_dev, aps))
 				return -EINVAL;
 		}
+		bool will_promote = drm_atomic_crtc_needs_modeset(crtc_state);
+		u32 ci;
+
+		for (ci = 0; ci < nv_dev->num_connectors; ci++) {
+			struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[ci];
+			struct drm_connector_state *cs =
+				drm_atomic_get_new_connector_state(state, &nv_conn->base);
+
+			if (!cs)
+				cs = nv_conn->base.state;
+			if (cs && cs->crtc == crtc) {
+				bool promoted = false;
+
+				nv_rs_conn_snapshot_route(nv_conn, will_promote,
+							  &nv_cs->route_info, &promoted);
+				nv_cs->has_route_snapshot = true;
+				nv_cs->promote_pending_route = promoted;
+				nv_cs->route_conn_idx = ci;
+				break;
+			}
+		}
 		if (kms && nv_kms.validate_mode) {
 			u32 fb_format = 0U, old_fb_format = 0U;
-			bool will_promote = drm_atomic_crtc_needs_modeset(crtc_state);
 			bool need_validate = will_promote;
 
 			if (crtc->primary) {
@@ -6076,28 +6111,16 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 			}
 			if (need_validate) {
 				struct nv_rs_kms_mode_timings tm;
-				u32 dpy_id = 0U, conn_type = 0U, sor_index = 0U, ci;
+				u32 dpy_id = nv_cs->has_route_snapshot
+						     ? nv_cs->route_info.dpy_id
+						     : 0U;
+				u32 conn_type = nv_cs->has_route_snapshot
+							? nv_cs->route_info.type
+							: 0U;
+				u32 sor_index = nv_cs->has_route_snapshot
+							? nv_cs->route_info.sor_index
+							: 0U;
 
-				for (ci = 0; ci < nv_dev->num_connectors; ci++) {
-					struct nv_rs_drm_connector *nv_conn =
-						&nv_dev->connectors[ci];
-					struct drm_connector_state *cs =
-						drm_atomic_get_new_connector_state(
-							state, &nv_conn->base);
-
-					if (!cs)
-						cs = nv_conn->base.state;
-					if (cs && cs->crtc == crtc) {
-						struct nv_rs_kms_connector_info route_info;
-
-						nv_rs_conn_get_route_info(nv_conn, will_promote,
-									  &route_info);
-						dpy_id = route_info.dpy_id;
-						conn_type = route_info.type;
-						sor_index = route_info.sor_index;
-						break;
-					}
-				}
 				nv_rs_drm_mode_to_kms_timings(&crtc_state->adjusted_mode, &tm);
 				if (nv_kms.validate_mode(kms, dpy_id, conn_type,
 							 sor_index, &tm, fb_format) != 0)
@@ -6286,31 +6309,80 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 		commit.enable = 1;
 		commit.tearing = crtc_state->async_flip ? 1 : 0;
 
-		/* Resolve active connector's dpy_id, signal type, and SOR index. */
-		for (ci = 0; ci < nv_dev->num_connectors; ci++) {
-			struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[ci];
+		/* Resolve active connector's dpy_id, signal type, and SOR index.
+		 * Prefer the snapshot captured during atomic_check so nonblocking
+		 * flushes always program the validated route. */
+		{
+			struct nv_rs_drm_crtc_state *nv_cs = to_nv_crtc_state(crtc_state);
 
-			if (nv_conn->base.state && nv_conn->base.state->crtc == crtc) {
-				struct nv_rs_kms_connector_info conn_info;
+			if (nv_cs->has_route_snapshot &&
+			    nv_cs->route_conn_idx < nv_dev->num_connectors) {
+				struct nv_rs_drm_connector *nv_conn =
+					&nv_dev->connectors[nv_cs->route_conn_idx];
+				struct nv_rs_kms_connector_info conn_info = nv_cs->route_info;
 				unsigned long route_flags;
-				bool promote = drm_atomic_crtc_needs_modeset(crtc_state);
 
-				spin_lock_irqsave(&nv_conn->route_lock, route_flags);
-				if (promote && nv_conn->has_pending_route) {
-					u8 connected = nv_conn->info.connected;
+				if (nv_cs->promote_pending_route) {
+					spin_lock_irqsave(&nv_conn->route_lock, route_flags);
+					{
+						u8 connected = nv_conn->info.connected;
 
-					nv_conn->info = nv_conn->pending_info;
-					nv_conn->info.connected = connected;
-					nv_conn->has_pending_route = false;
+						if (nv_conn->has_pending_route &&
+						    nv_conn->pending_info.dpy_id == conn_info.dpy_id) {
+							nv_conn->info = conn_info;
+							nv_conn->info.connected = connected;
+							nv_conn->has_pending_route = false;
+						} else if (!nv_conn->has_pending_route &&
+							   nv_conn->info.dpy_id != conn_info.dpy_id) {
+							/* Forced detect reverted to the prior sibling
+							 * after atomic_check validated conn_info; keep
+							 * that newer sibling pending for the next modeset. */
+							struct nv_rs_kms_connector_info newer = nv_conn->info;
+
+							nv_conn->info = conn_info;
+							nv_conn->info.connected = connected;
+							nv_conn->pending_info = newer;
+							nv_conn->has_pending_route = true;
+						} else {
+							/* Preserve any newer pending sibling staged after check. */
+							nv_conn->info = conn_info;
+							nv_conn->info.connected = connected;
+						}
+					}
+					spin_unlock_irqrestore(&nv_conn->route_lock, route_flags);
 				}
-				conn_info = nv_conn->info;
-				spin_unlock_irqrestore(&nv_conn->route_lock, route_flags);
 
 				commit.dpy_id = conn_info.dpy_id;
 				commit.connector_type = conn_info.type;
 				commit.sor_index = conn_info.sor_index;
 				nv_rs_fill_commit_audio_eld(nv_conn, &conn_info, &commit);
-				break;
+			} else {
+				for (ci = 0; ci < nv_dev->num_connectors; ci++) {
+					struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[ci];
+
+					if (nv_conn->base.state && nv_conn->base.state->crtc == crtc) {
+						struct nv_rs_kms_connector_info conn_info;
+						unsigned long route_flags;
+						bool promote = drm_atomic_crtc_needs_modeset(crtc_state);
+
+						spin_lock_irqsave(&nv_conn->route_lock, route_flags);
+						if (promote && nv_conn->has_pending_route) {
+							u8 connected = nv_conn->info.connected;
+
+							nv_conn->info = nv_conn->pending_info;
+							nv_conn->info.connected = connected;
+							nv_conn->has_pending_route = false;
+						}
+						conn_info = nv_conn->info;
+						spin_unlock_irqrestore(&nv_conn->route_lock, route_flags);
+
+						commit.dpy_id = conn_info.dpy_id;
+						commit.connector_type = conn_info.type;
+						commit.sor_index = conn_info.sor_index;
+						nv_rs_fill_commit_audio_eld(nv_conn, &conn_info, &commit);
+						break;
+					}
+				}
 			}
 		}
 
@@ -6433,17 +6505,66 @@ static const struct drm_crtc_helper_funcs nv_rs_crtc_helper_funcs = {
 	.atomic_flush   = nv_rs_crtc_atomic_flush,
 };
 
+#if defined(NV_RS_HAVE_DRM_ATOMIC_CREATE_STATE)
+static struct drm_crtc_state *nv_rs_crtc_atomic_create_state(struct drm_crtc *crtc)
+{
+	struct nv_rs_drm_crtc_state *nv_cs = kzalloc(sizeof(*nv_cs), GFP_KERNEL);
+
+	if (!nv_cs)
+		return NULL;
+	__drm_atomic_helper_crtc_state_init(&nv_cs->base, crtc);
+	return &nv_cs->base;
+}
+#else
+static void nv_rs_crtc_reset(struct drm_crtc *crtc)
+{
+	struct nv_rs_drm_crtc_state *nv_cs;
+
+	if (crtc->state) {
+		nv_cs = to_nv_crtc_state(crtc->state);
+		__drm_atomic_helper_crtc_destroy_state(&nv_cs->base);
+		kfree(nv_cs);
+		crtc->state = NULL;
+	}
+	nv_cs = kzalloc(sizeof(*nv_cs), GFP_KERNEL);
+	if (nv_cs)
+		__drm_atomic_helper_crtc_reset(crtc, &nv_cs->base);
+}
+#endif
+
+static struct drm_crtc_state *
+nv_rs_crtc_atomic_duplicate_state(struct drm_crtc *crtc)
+{
+	struct nv_rs_drm_crtc_state *nv_cs;
+
+	if (WARN_ON(!crtc->state))
+		return NULL;
+	nv_cs = kzalloc(sizeof(*nv_cs), GFP_KERNEL);
+	if (!nv_cs)
+		return NULL;
+	__drm_atomic_helper_crtc_duplicate_state(crtc, &nv_cs->base);
+	return &nv_cs->base;
+}
+
+static void nv_rs_crtc_atomic_destroy_state(struct drm_crtc *crtc,
+					    struct drm_crtc_state *state)
+{
+	(void)crtc;
+	__drm_atomic_helper_crtc_destroy_state(state);
+	kfree(to_nv_crtc_state(state));
+}
+
 static const struct drm_crtc_funcs nv_rs_crtc_funcs = {
 	.set_config             = drm_atomic_helper_set_config,
 	.page_flip              = drm_atomic_helper_page_flip,
 	.destroy                = drm_crtc_cleanup,
 #if defined(NV_RS_HAVE_DRM_ATOMIC_CREATE_STATE)
-	.atomic_create_state    = drm_atomic_helper_crtc_create_state,
+	.atomic_create_state    = nv_rs_crtc_atomic_create_state,
 #else
-	.reset                  = drm_atomic_helper_crtc_reset,
+	.reset                  = nv_rs_crtc_reset,
 #endif
-	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
-	.atomic_destroy_state   = drm_atomic_helper_crtc_destroy_state,
+	.atomic_duplicate_state = nv_rs_crtc_atomic_duplicate_state,
+	.atomic_destroy_state   = nv_rs_crtc_atomic_destroy_state,
 	.enable_vblank          = nv_rs_crtc_enable_vblank,
 	.disable_vblank         = nv_rs_crtc_disable_vblank,
 };

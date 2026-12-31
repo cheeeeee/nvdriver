@@ -1922,10 +1922,34 @@ struct nv_rs_kms_gpu_caps {
 struct nv_rs_kms_connector_info {
     u32 dpy_id, type, sor_index;
 };
+struct nv_rs_drm_crtc_state {
+    struct drm_crtc_state base;
+    bool has_route_snapshot;
+    bool promote_pending_route;
+    u32 route_conn_idx;
+    struct nv_rs_kms_connector_info route_info;
+};
+static inline struct nv_rs_drm_crtc_state *to_nv_crtc_state(struct drm_crtc_state *s) {
+    return (struct nv_rs_drm_crtc_state *)((char *)s - offsetof(struct nv_rs_drm_crtc_state, base));
+}
 struct nv_rs_drm_connector {
     struct drm_connector base;
     struct nv_rs_kms_connector_info info;
 };
+static void nv_rs_conn_snapshot_route(struct nv_rs_drm_connector *nv_conn,
+                                      bool prefer_pending,
+                                      struct nv_rs_kms_connector_info *out,
+                                      bool *used_pending) {
+    (void)prefer_pending;
+    *out = nv_conn->info;
+    if (used_pending)
+        *used_pending = false;
+}
+static void nv_rs_conn_get_route_info(struct nv_rs_drm_connector *nv_conn,
+                                      bool prefer_pending,
+                                      struct nv_rs_kms_connector_info *out) {
+    nv_rs_conn_snapshot_route(nv_conn, prefer_pending, out, NULL);
+}
 struct nv_rs_drm_device {
     struct nv_rs_kms_gpu_caps caps;
     struct nv_rs_kms_device *kms_dev;
@@ -2007,11 +2031,14 @@ DRM_CLOCK_TEST_MAIN = r"""
 int main(void) {
     struct drm_device ddev = {0};
     struct drm_crtc crtc = { .dev = &ddev };
-    struct drm_crtc_state st = {
-        .enable = true,
-        .active = true,
-        .adjusted_mode = { .hdisplay = 3840, .vdisplay = 2160, .clock = 2331750 },
+    struct nv_rs_drm_crtc_state nv_st = {
+        .base = {
+            .enable = true,
+            .active = true,
+            .adjusted_mode = { .hdisplay = 3840, .vdisplay = 2160, .clock = 2331750 },
+        },
     };
+    #define st nv_st.base
 
     /* Ada (C77D < C97D): 2,331,750 kHz exceeds 31-bit single-head limit -> -EINVAL. */
     mock_nv_dev.caps.display_present = 1;
