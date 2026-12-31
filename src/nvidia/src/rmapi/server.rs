@@ -3267,25 +3267,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.alloc_resource_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
-        let mut res = Resource::new(
-            root,
-            handle,
-            parent_obj.handle,
-            class,
-            descriptor.internal_class,
-            descriptor.free_priority != 0,
+        self.insert_resource_at(
+            slot,
+            Resource::new(
+                root,
+                handle,
+                parent_obj.handle,
+                class,
+                descriptor.internal_class,
+                descriptor.free_priority != 0,
+            ),
+            false,
         );
-        res.gsp_placeholder = true;
-        self.insert_resource_at(slot, res, false);
         status::OK
     }
 
-    pub(crate) fn set_gsp_placeholder_gpu(&mut self, client: u32, handle: u32, gpu_id: u32) {
+    /// Tags a placeholder inserted by `insert_gsp_mirror()` as a GSP-RM-owned object on `gpu_id`
+    /// so GPU retirement sweeps it from both `Server` and `GpuClasses`. CPU-only reservations
+    /// (`reserve_cpu_object()`, e.g. `NV9010_VBLANK_CALLBACK`) intentionally skip this so their
+    /// reservation stays consistent with modeset's active callback table.
+    pub(crate) fn mark_gsp_placeholder(&mut self, client: u32, handle: u32, gpu_id: u32) {
         if let Some(slot) = self.live_resource_slot(client, handle) {
             if let Some(res) = self.resources[slot]
                 .as_mut()
-                .filter(|res| res.gsp_placeholder)
+                .filter(|res| !res.firmware_only_mirror)
             {
+                res.gsp_placeholder = true;
                 res.mirror_gpu_id = gpu_id;
             }
         }

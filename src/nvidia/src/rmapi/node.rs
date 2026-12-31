@@ -1964,7 +1964,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if self.classes.find(client, handle).is_some() {
             return status::INSERT_DUPLICATE_NAME;
         }
-        self.mirror_gsp_placeholder(caller, client, parent, handle, class)
+        self.mirror_gsp_placeholder_inner(caller, client, parent, handle, class, false)
     }
 
     /// Whether `(client, handle)` is a [`Self::reserve_cpu_object`] reservation of `class`.
@@ -2011,6 +2011,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         handle: u32,
         class: u32,
     ) -> NvStatus {
+        self.mirror_gsp_placeholder_inner(caller, client, parent, handle, class, true)
+    }
+
+    fn mirror_gsp_placeholder_inner(
+        &mut self,
+        caller: &Caller,
+        client: u32,
+        parent: u32,
+        handle: u32,
+        class: u32,
+        mark_gsp_owned: bool,
+    ) -> NvStatus {
         if parent != 0 && parent != client {
             if let Err(st) = self.validate_active_firmware_only_mirror_chain(client, parent) {
                 return st;
@@ -2043,7 +2055,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let _ = self.server.free(caller, client, handle, &mut bound);
             return entry_st;
         }
-        self.server.set_gsp_placeholder_gpu(client, handle, gpu_id);
+        if mark_gsp_owned {
+            self.server.mark_gsp_placeholder(client, handle, gpu_id);
+        }
         self.server.clear_policy_only(client, parent);
         self.record_client_object_gpus(client, handle);
         status::OK
@@ -15537,6 +15551,28 @@ mod version_negotiation_tests {
             node.mirror_gsp_placeholder(&src_caller, src_client, tsg_ph, ch_ph, 0xc76f),
             status::OK
         );
+        // Third device mirror holding a CPU-only NV9010_VBLANK_CALLBACK reservation:
+        // teardown must keep both the reservation and its parent chain intact so the
+        // reservation stays consistent with modeset's active callback table.
+        let dev_cb = 0x0080_0692u32;
+        let vblank_cb = 0x9010_0690u32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            dev_cb,
+            src_client,
+            Kind::Device,
+            gpu_id,
+            0,
+        );
+        assert_eq!(
+            node.ensure_server_device_mode(&src_caller, src_client, dev_cb, false),
+            Ok(true)
+        );
+        assert_eq!(
+            node.reserve_cpu_object(&src_caller, src_client, dev_cb, vblank_cb, 0x9010),
+            status::OK
+        );
         let mut native_child = 0x0002_0690u32;
         node.server
             .import_resource(
@@ -15605,6 +15641,9 @@ mod version_negotiation_tests {
         assert!(node.server.object(src_client, dev_ph).is_none());
         assert!(node.server.object(src_client, tsg_ph).is_none());
         assert!(node.server.object(src_client, ch_ph).is_none());
+        assert!(node.classes.find(src_client, vblank_cb).is_some());
+        assert!(node.server.object(src_client, vblank_cb).is_some());
+        assert!(node.server.is_mirror_session_retired(src_client, dev_cb));
         assert!(node.classes.find(src_client, native_child).is_some());
         assert!(node.server.is_mirror_session_retired(src_client, dev));
 
