@@ -8487,7 +8487,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     );
                     return true;
                 }
-                server.is_live_native_resource(entry.client, entry.handle)
+                // Semaphore surfaces lose their class entries on GSP-RM teardown so the next
+                // `close_full` reaps their pages (`reap_semsurfs`), matching `remove_gpu_except`.
+                entry.kind != Kind::SemaphoreSurface
+                    && server.is_live_native_resource(entry.client, entry.handle)
             },
             |entry| {
                 if entry.kind == Kind::Subdevice {
