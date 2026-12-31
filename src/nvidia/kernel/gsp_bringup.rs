@@ -6208,7 +6208,12 @@ mod tests {
             );
             assert_eq!(st, Some(expected_st), "{label}");
             assert_eq!(idx::u32(&dup, 24), expected_st.0, "{label}");
-            assert_eq!(ws.as_mut().legacy_objects.class_of(client, h_diff), None, "{label}");
+            assert!(
+                !ws.as_mut().legacy_objects.entries.iter().any(|e| {
+                    e.state == LEGACY_OBJECT_LIVE && e.client == client && e.object == h_diff
+                }),
+                "{label}"
+            );
             // SAFETY: `forward_with_reply` has returned and the fixture owns `fixture.node` exclusively.
             unsafe {
                 let server = &(*fixture.node).server;
