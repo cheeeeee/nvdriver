@@ -3594,7 +3594,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let object = resource.object();
         if resource.policy_only {
             objects.drop_policy_mirror_class(&object, resource.class_entry_id);
-        } else if !resource.firmware_only_mirror
+        } else if !(resource.firmware_only_mirror || resource.gsp_placeholder)
             || objects.matches_firmware_only_mirror(&object, resource.class_entry_id)
         {
             objects.destruct(&object);
@@ -3611,7 +3611,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             };
             let object = resource.object();
             let real_free = self.is_freed(slot, target);
-            let nested_allowed = !(resource.policy_only || resource.firmware_only_mirror)
+            let nested_allowed = !(resource.policy_only
+                || resource.firmware_only_mirror
+                || resource.gsp_placeholder)
                 || ((!resource.policy_only || real_free)
                     && objects.matches_firmware_only_mirror(&object, resource.class_entry_id));
             let nested = if nested_allowed {

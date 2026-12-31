@@ -780,10 +780,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut policy_handle = src_handle;
         let mut resolved = true;
         if has_server {
-            if is_mirror
-                && self
-                    .server
-                    .is_mirror_session_retired(src_client, src_handle)
+            if self
+                .server
+                .is_mirror_session_retired(src_client, src_handle)
             {
                 return false;
             }
@@ -15716,6 +15715,13 @@ mod version_negotiation_tests {
             tsg_nl,
             false
         ));
+        assert!(!node.may_dup_source_device(
+            &src_caller,
+            Some(src_client),
+            src_client,
+            tsg_nl,
+            false
+        ));
         assert_eq!(
             node.mirror_gsp_placeholder(&src_caller, src_client, tsg_nl, 0x6f04_0690, 0xc76f),
             status::OBJECT_NOT_FOUND
@@ -15818,6 +15824,42 @@ mod version_negotiation_tests {
                 .free(&src_caller, src_client, native_under_tsg, &mut bound)
                 .status,
             status::OK
+        );
+
+        // Replacing a retired GSP placeholder's GpuClasses entry at the same handle: freeing
+        // the stale placeholder must preserve the replacement class entry via class_entry_id.
+        let _ = node
+            .classes
+            .remove_with_engine(src_client, tsg_nl, &mut engine);
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            tsg_nl,
+            dev_nl,
+            Kind::BinaryApi,
+            gpu_id,
+            0xa06c,
+        );
+        let (_, repl_id) = node.classes.find_with_id(src_client, tsg_nl).unwrap();
+        let mut bound = Bound {
+            classes: &mut node.classes,
+            gpus: &mut node.gpus,
+            nice: &mut node.gpu_nice,
+            os: &mut os,
+            engine: &mut engine,
+            nested: &mut [],
+        };
+        assert_eq!(
+            node.server
+                .free(&src_caller, src_client, tsg_nl, &mut bound)
+                .status,
+            status::OK
+        );
+        assert_eq!(
+            node.classes
+                .find_with_id(src_client, tsg_nl)
+                .map(|(_, id)| id),
+            Some(repl_id)
         );
     }
 }
