@@ -418,6 +418,9 @@ struct Resource {
     /// Sticky marker set on policy-only mirrors so promoting them for host-side controls
     /// never makes a firmware-only object eligible for native `dup_object` or FD export.
     firmware_only_mirror: bool,
+    /// Set on lightweight placeholder mirrors inserted by `insert_gsp_mirror()` for objects
+    /// owned by GSP-RM so GPU retirement does not preserve them as host-native resources.
+    gsp_placeholder: bool,
     /// Set when a non-leaf firmware-only mirror is kept purely as a structural parent link
     /// after its GPU session stopped, disabling host share authority from that ended session.
     mirror_session_retired: bool,
@@ -453,6 +456,7 @@ impl Resource {
             share_modified: false,
             policy_only: false,
             firmware_only_mirror: false,
+            gsp_placeholder: false,
             mirror_session_retired: false,
             class_entry_id: 0,
             mirror_gpu_id: 0,
@@ -1868,6 +1872,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             share_modified: false,
             policy_only: false,
             firmware_only_mirror: false,
+            gsp_placeholder: false,
             mirror_session_retired: false,
             class_entry_id: 0,
             mirror_gpu_id: 0,
@@ -2072,7 +2077,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let mut keyed = false;
         if let Some((list, require_only)) = base {
             self.for_each_share_policy(client, list, |p| {
-                if require_only && p.action & client::SHARE_ACTION_REQUIRE == 0 {
+                if !Self::policy_allowed(p, require_only) {
                     return;
                 }
                 len += 1;
@@ -2164,6 +2169,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
     }
 
+    const fn policy_allowed(policy: &SharePolicy, require_only: bool) -> bool {
+        !require_only || policy.action & client::SHARE_ACTION_REQUIRE != 0
+    }
+
     /// `rsShareListCopy`: the policies of `list` (or only its `REQUIRE` policies when
     /// `require_only` is set across a retired mirror) become the share list of the resource in
     /// `slot`, into slots [`Slab::reserve_extra`] set aside. Each is read by index, as the copy
@@ -2175,7 +2184,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         slot: usize,
         require_only: bool,
     ) {
-        let keep = |p: SharePolicy| !require_only || p.action & client::SHARE_ACTION_REQUIRE != 0;
+        let keep = |p: SharePolicy| Self::policy_allowed(&p, require_only);
         match list {
             ActiveShareList::Resource(s) => {
                 for idx in 0..self.share_policies.len() {
@@ -2412,7 +2421,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     pub(crate) fn is_live_native_resource(&self, client: u32, handle: u32) -> bool {
         self.live_resource_slot(client, handle)
             .and_then(|slot| self.resources[slot])
-            .is_some_and(|res| !res.firmware_only_mirror)
+            .is_some_and(|res| !res.firmware_only_mirror && !res.gsp_placeholder)
     }
 
     /// Returns `true` when `(client, handle)` is a retained non-leaf firmware-only mirror
@@ -3256,18 +3265,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.alloc_resource_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
-        self.insert_resource_at(
-            slot,
-            Resource::new(
-                root,
-                handle,
-                parent_obj.handle,
-                class,
-                descriptor.internal_class,
-                descriptor.free_priority != 0,
-            ),
-            false,
+        let mut res = Resource::new(
+            root,
+            handle,
+            parent_obj.handle,
+            class,
+            descriptor.internal_class,
+            descriptor.free_priority != 0,
         );
+        res.gsp_placeholder = true;
+        self.insert_resource_at(slot, res, false);
         status::OK
     }
 
@@ -4344,6 +4351,7 @@ mod dependant_order_tests {
                 share_modified: false,
                 policy_only: false,
                 firmware_only_mirror: false,
+                gsp_placeholder: false,
                 mirror_session_retired: false,
                 class_entry_id: 0,
                 mirror_gpu_id: 0,

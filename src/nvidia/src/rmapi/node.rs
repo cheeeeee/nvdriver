@@ -683,6 +683,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         client: u32,
         handle: u32,
     ) -> Result<(), NvStatus> {
+        self.validate_firmware_only_mirror_chain_mode(client, handle, false)
+    }
+
+    fn validate_active_firmware_only_mirror_chain(
+        &self,
+        client: u32,
+        handle: u32,
+    ) -> Result<(), NvStatus> {
+        self.validate_firmware_only_mirror_chain_mode(client, handle, true)
+    }
+
+    fn validate_firmware_only_mirror_chain_mode(
+        &self,
+        client: u32,
+        handle: u32,
+        reject_retired: bool,
+    ) -> Result<(), NvStatus> {
         let mut cur = handle;
         let mut seen = [0u32; 8];
         for depth in 0..seen.len() {
@@ -702,6 +719,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return Ok(());
             };
             if self.server.is_firmware_only_mirror(client, cur) {
+                if reject_retired && self.server.is_mirror_session_retired(client, cur) {
+                    return Err(mismatch_status);
+                }
                 let Some((entry, entry_id)) = self.classes.find_with_id(client, cur) else {
                     return Err(mismatch_status);
                 };
@@ -1992,7 +2012,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         class: u32,
     ) -> NvStatus {
         if parent != 0 && parent != client {
-            if let Err(st) = self.validate_firmware_only_mirror_chain(client, parent) {
+            if let Err(st) = self.validate_active_firmware_only_mirror_chain(client, parent) {
                 return st;
             }
         }
@@ -2081,9 +2101,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Err(st) = self.validate_firmware_only_mirror_chain(src_client, src_handle) {
             return st;
         }
-        // Reject destination parents whose firmware-only mirror (or ancestor) no longer matches `self.classes`.
+        // Reject destination parents whose firmware-only mirror (or ancestor) is stale or retired.
         if dst_parent != 0 && dst_parent != dst_client {
-            if let Err(st) = self.validate_firmware_only_mirror_chain(dst_client, dst_parent) {
+            if let Err(st) = self.validate_active_firmware_only_mirror_chain(dst_client, dst_parent)
+            {
                 return st;
             }
         }
@@ -6912,7 +6933,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         promote: bool,
     ) -> Result<bool, NvStatus> {
         if self.server.resource_meta(client, device).is_some() {
-            self.validate_firmware_only_mirror_chain(client, device)?;
+            self.validate_active_firmware_only_mirror_chain(client, device)?;
             if promote {
                 self.server.clear_policy_only(client, device);
             }
@@ -15433,5 +15454,159 @@ mod version_negotiation_tests {
                 false
             ));
         }
+    }
+
+    #[test]
+    fn gsp_placeholder_retires_and_retired_device_mirror_rejects_new_children() {
+        let mut node = ControlNode::<0, 0>::new();
+        let mut gpu = ga102_gpu();
+        let gpu_id = gpu.card.gpu_id;
+        gpu.facts = Some(crate::rmapi::gpu::GpuFacts::new(
+            0x1720_00a1,
+            0x2232_10de,
+            0,
+            0xa1,
+        ));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let src_owner = 0x6900u64;
+        let dst_owner = 0x6901u64;
+        let src_client = 0xc1d0_0690u32;
+        let dst_client = 0xc1d0_0691u32;
+        let src_caller = Caller {
+            pid: 69,
+            ..caller_for(src_owner)
+        };
+        let dst_caller = Caller {
+            pid: 70,
+            ..caller_for(dst_owner)
+        };
+        alloc_root(&mut node, src_owner, src_client);
+        alloc_root(&mut node, dst_owner, dst_client);
+
+        let dev = 0x0080_0690u32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            dev,
+            src_client,
+            Kind::Device,
+            gpu_id,
+            0,
+        );
+        assert_eq!(
+            node.ensure_server_device_mode(&src_caller, src_client, dev, false),
+            Ok(true)
+        );
+        let tsg = 0x6c01_0690u32;
+        let ch = 0x6f01_0690u32;
+        assert_eq!(
+            node.mirror_gsp_placeholder(&src_caller, src_client, dev, tsg, 0xa06c),
+            status::OK
+        );
+        assert_eq!(
+            node.mirror_gsp_placeholder(&src_caller, src_client, tsg, ch, 0xc76f),
+            status::OK
+        );
+        let mut native_child = 0x0002_0690u32;
+        node.server
+            .import_resource(
+                &src_caller,
+                src_client,
+                dev,
+                &mut native_child,
+                0x2,
+                0x2,
+                false,
+            )
+            .unwrap();
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            native_child,
+            dev,
+            Kind::BinaryApi,
+            gpu_id,
+            0x2,
+        );
+
+        let mut dup_src = 0x0002_0691u32;
+        node.server
+            .import_resource(
+                &dst_caller,
+                dst_client,
+                dst_client,
+                &mut dup_src,
+                0x2,
+                0x2,
+                false,
+            )
+            .unwrap();
+        insert_test_class_entry(
+            &mut node,
+            dst_client,
+            dup_src,
+            dst_client,
+            Kind::BinaryApi,
+            gpu_id,
+            0x2,
+        );
+        let grant = share_req(
+            dst_client,
+            dup_src,
+            src_client,
+            client::ACCESS_DUP_OBJECT,
+            client::SHARE_TYPE_CLIENT,
+            0,
+        );
+        assert_eq!(node.share_object(&dst_caller, &grant), status::OK);
+
+        node.retire_gsp_gpu_except(gpu_id, |_, _| false);
+
+        // GSP placeholders must be retired from `GpuClasses`; the retained device mirror
+        // stays only as a retired structural parent for the live native child.
+        assert!(node.classes.find(src_client, tsg).is_none());
+        assert!(node.classes.find(src_client, ch).is_none());
+        assert!(node.classes.find(src_client, native_child).is_some());
+        assert!(node.server.is_mirror_session_retired(src_client, dev));
+
+        // Retired device mirrors cannot host new mirrors, placeholders, or duplicates.
+        assert_eq!(
+            node.ensure_server_device_mode(&src_caller, src_client, dev, false),
+            Err(status::OBJECT_NOT_FOUND)
+        );
+        assert_eq!(
+            node.mirror_gsp_placeholder(&src_caller, src_client, dev, 0x6c02_0690, 0xa06c),
+            status::OBJECT_NOT_FOUND
+        );
+        let mut os = NoOs;
+        let mut engine = NoEngine;
+        let mut dup_top = [0u8; 20];
+        dup_top[0..4].copy_from_slice(&src_client.to_le_bytes());
+        dup_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        dup_top[8..12].copy_from_slice(&0x0002_0692u32.to_le_bytes());
+        dup_top[12..16].copy_from_slice(&dst_client.to_le_bytes());
+        dup_top[16..20].copy_from_slice(&dup_src.to_le_bytes());
+        assert_eq!(
+            node.dup_object(&mut os, &mut engine, &src_caller, &mut dup_top),
+            status::OBJECT_NOT_FOUND
+        );
+
+        // Cleanup/free of existing descendants under the retired mirror still succeeds.
+        let mut bound = Bound {
+            classes: &mut node.classes,
+            gpus: &mut node.gpus,
+            nice: &mut node.gpu_nice,
+            os: &mut os,
+            engine: &mut engine,
+            nested: &mut [],
+        };
+        assert_eq!(
+            node.server
+                .free(&src_caller, src_client, native_child, &mut bound)
+                .status,
+            status::OK
+        );
     }
 }
