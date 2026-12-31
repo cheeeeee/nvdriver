@@ -4156,6 +4156,47 @@ pub(crate) unsafe fn reserve_gsp_object_free_suspension(count: usize) -> bool {
     }
 }
 
+/// Resolves the class ID of a live host-tracked GSP object for `NV_ESC_RM_DUP_OBJECT` reuse
+/// validation. Prefers a live `Server` mirror (returning `None` if `Server` has marked the handle
+/// invalidated or classless), then `legacy_class`, then `GpuClasses` entries whose `Kind` uniquely
+/// identifies or stores a class ID.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no active `&mut Node` borrow exists.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn resolve_gsp_object_class(
+    client: u32,
+    object: u32,
+    legacy_class: Option<u32>,
+) -> Option<u32> {
+    if client == 0 || object == 0 {
+        return None;
+    }
+    // SAFETY: Caller holds `nv_rs_rmapi_lock` with no active `&mut Node` borrow, so
+    // `RMAPI_NODE_PTR` (when non-null) is valid for shared access.
+    unsafe {
+        let Some(node) = RMAPI_NODE_PTR.as_ref() else {
+            return legacy_class;
+        };
+        if node.server.resource_meta(client, object).is_some() {
+            return node.server.live_resource_class(client, object);
+        }
+        if let Some(cls) = legacy_class {
+            return Some(cls);
+        }
+        let entry = node.classes.find(client, object)?;
+        use nv_rs_core::rmapi::gpu::{CLASS_SEMAPHORE_SURFACE, Kind};
+        match entry.kind {
+            Kind::Device => Some(0x0080),
+            Kind::Subdevice => Some(0x2080),
+            Kind::ContextDma => Some(0x0002),
+            Kind::SemaphoreSurface => Some(CLASS_SEMAPHORE_SURFACE),
+            Kind::BinaryApi | Kind::SmcSession if entry.instance != 0 => Some(entry.instance),
+            _ => None,
+        }
+    }
+}
+
 /// Updates class-table parent/class state and resets/clears share policy suspension after GSP-RM
 /// confirms allocation of `(client, object)` under `parent`.
 ///
@@ -4168,6 +4209,35 @@ pub(crate) unsafe fn on_gsp_object_alloc_confirmed(
     object: u32,
     class: Option<u32>,
 ) {
+    // SAFETY: Caller guarantees exclusive `nv_rs_rmapi_lock` ownership and no active `Node` borrow.
+    unsafe { on_gsp_object_confirmed_inner(client, parent, object, class, false) }
+}
+
+/// Like [`on_gsp_object_alloc_confirmed`], but for `NV_ESC_RM_DUP_OBJECT` reuse: invalidates any
+/// retained `Server` mirror when the source class is unknown or differs from the retained class
+/// (even if no `GpuClasses` entry exists yet, because `DUP_OBJECT` records `class = 0`).
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and no other `&Node`/`&mut Node` borrow is active.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn on_gsp_object_dup_confirmed(
+    client: u32,
+    parent: u32,
+    object: u32,
+    class: Option<u32>,
+) {
+    // SAFETY: Caller guarantees exclusive `nv_rs_rmapi_lock` ownership and no active `Node` borrow.
+    unsafe { on_gsp_object_confirmed_inner(client, parent, object, class, true) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn on_gsp_object_confirmed_inner(
+    client: u32,
+    parent: u32,
+    object: u32,
+    class: Option<u32>,
+    strict_dup: bool,
+) {
     // SAFETY: Caller holds `nv_rs_rmapi_lock` exclusively with no active `Node` references, so
     // `RMAPI_NODE_PTR` (when non-null) is valid for mutable access.
     unsafe {
@@ -4177,14 +4247,19 @@ pub(crate) unsafe fn on_gsp_object_alloc_confirmed(
             // Refuse any class change when a class-table entry already occupies `(client, object)`
             // so `Server` class metadata and `GpuClasses` `Kind` (e.g. `BinaryApi` vs `Subdevice`
             // or `SmcSession`) can never diverge; mark the retained mirror invalidated instead.
+            // For `DUP_OBJECT`, an unknown source class or any class change also fails closed
+            // because the follow-up `on_gsp_legacy_object_alloc` passes `class = 0`.
             let (effective_class, class_mismatch) = match (
                 class,
                 node.server.resource_meta(client, object),
                 node.classes.find(client, object),
             ) {
-                (Some(new_class), Some((old_class, _, _)), Some(_)) if new_class != old_class => {
+                (Some(new_class), Some((old_class, _, _)), existing)
+                    if new_class != old_class && (existing.is_some() || strict_dup) =>
+                {
                     (None, true)
                 }
+                (None, Some(_), _) if strict_dup => (None, true),
                 (cls, _, _) => (cls, false),
             };
             node.classes.set_entry_parent(client, object, parent);

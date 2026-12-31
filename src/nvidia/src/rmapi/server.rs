@@ -2117,7 +2117,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 return !unmirrored_without_resolver;
             };
             if parent == cur {
-                return false;
+                return true;
             }
             cur = parent;
         }
@@ -2959,6 +2959,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let slot = self.resource_slot(client, handle)?;
         let res = self.resources[slot]?;
         Some((res.class, res.internal_class, res.high_priority))
+    }
+
+    /// Returns the class ID of a live, non-invalidated resource handle when non-zero.
+    pub fn live_resource_class(&self, client: u32, handle: u32) -> Option<u32> {
+        let slot = self.resource_slot(client, handle)?;
+        let res = self.resources[slot]?;
+        (!res.invalidated && res.class != 0).then_some(res.class)
     }
 
     /// Inserts a duplicated resource into `(dst_client, dst_parent, *dst_handle)` from
@@ -4034,8 +4041,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         // A retention-only native fallback edge walks only native children so `destroy_listed`
         // still detaches retained native descendants without reaching unrelated confirmed
         // descendants or invalidating dependants of resources staying alive. Unresolved native
-        // fallbacks that teardown destroys still collect dependants before destruction.
-        let mut pass = if confirmed_edge {
+        // fallbacks that teardown destroys still collect confirmed children and dependants
+        // before destruction.
+        let mut pass = if confirmed_edge || collect_dependants {
             WalkPass::Confirmed
         } else {
             WalkPass::NativeFallback
@@ -4062,8 +4070,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                         res.pending_dependant_hit = true;
                     }
                 } else if pass == WalkPass::NativeFallback {
-                    if let Some(res) = self.resources[child_slot].as_mut() {
-                        res.pending_native_detach = true;
+                    let already_linked = self.links[child_slot + 1].next != (child_slot + 1) as u32;
+                    let confirmed_child =
+                        self.in_confirmed_subtree(child_slot, free_target, &|c, h| {
+                            objects.class_parent(c, h)
+                        });
+                    if !already_linked || !confirmed_child {
+                        if let Some(res) = self.resources[child_slot].as_mut() {
+                            res.pending_native_detach = true;
+                        }
                     }
                 }
                 let related = WalkTarget::Resource(child_slot as u32);
@@ -4083,7 +4098,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             if after.is_none() {
                 pass = match pass {
-                    WalkPass::Confirmed if has_diverged && native_scope => WalkPass::NativeFallback,
+                    WalkPass::Confirmed
+                        if has_diverged
+                            && (native_scope || (collect_dependants && !confirmed_edge)) =>
+                    {
+                        WalkPass::NativeFallback
+                    }
                     WalkPass::Confirmed => WalkPass::Dependants,
                     WalkPass::NativeFallback if collect_dependants => WalkPass::Dependants,
                     WalkPass::NativeFallback | WalkPass::Dependants => return,
@@ -4267,9 +4287,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let mut cur = res.handle;
         for _ in 0..=MAX_RESOURCE_DEPTH {
             let Ok(parent) = self.effective_policy_parent(client, cur, parent_of) else {
-                // No confirmed parent exists outside `target`; follow native teardown membership
-                // so a diverged resource missing its class row is destroyed instead of orphaned.
-                return self.is_freed(slot, target);
+                // No confirmed parent exists beyond `cur`; follow `cur`'s native teardown
+                // membership so confirmed descendants of a destroyed fallback are destroyed
+                // rather than orphaned, while descendants of an outside handle stay retained.
+                return self
+                    .resource_slot(client, cur)
+                    .is_some_and(|cur_slot| self.is_freed(cur_slot, target));
             };
             if parent == target_handle {
                 return true;

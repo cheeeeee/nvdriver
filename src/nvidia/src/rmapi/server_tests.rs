@@ -6116,6 +6116,162 @@ fn unresolved_native_fallback_collects_dependants_before_destruction() {
 }
 
 #[test]
+fn self_referential_parent_fails_closed_in_share_chain_suspended() {
+    let (mut server, _, owner, root, _, _, _) = share_fixture();
+    let (mut d, unmirrored, a, b, ok) = (0x5d1u32, 0x5d2u32, 0x5d3u32, 0x5d4u32, 0x5d5u32);
+    server
+        .import_resource(&owner, root, root, &mut d, 0x80, 0xe0ac20, false)
+        .unwrap();
+    let parents = [
+        (root, d, d),
+        (root, unmirrored, unmirrored),
+        (root, a, b),
+        (root, b, a),
+        (root, ok, root),
+    ];
+    let lookup = |cl: u32, obj: u32| {
+        parents
+            .iter()
+            .find(|(c, h, _)| *c == cl && *h == obj)
+            .map(|&(_, _, p)| p)
+    };
+    // Make `d` diverged so `is_share_chain_suspended_with` follows `lookup` and sees `d -> d`.
+    server.reset_confirmed_share_policy_with(root, d, d, lookup);
+    assert!(server.is_share_chain_suspended_with(root, d, lookup));
+    assert!(server.is_share_chain_suspended_with(root, unmirrored, lookup));
+    assert!(server.is_share_chain_suspended_with(root, a, lookup));
+    assert!(!server.is_share_chain_suspended_with(root, ok, lookup));
+}
+
+#[test]
+fn destroyed_native_fallback_collects_confirmed_descendants_and_retains_outside() {
+    #[derive(Default)]
+    struct Tree {
+        parents: std::vec::Vec<(u32, u32, u32)>,
+        destroyed: std::vec::Vec<u32>,
+        dep_child: u32,
+        dep_on: u32,
+    }
+    impl Tree {
+        fn set_parent(&mut self, c: u32, h: u32, p: u32) {
+            self.parents.retain(|&(cl, obj, _)| !(cl == c && obj == h));
+            self.parents.push((c, h, p));
+        }
+    }
+    impl Objects for Tree {
+        fn construct(
+            &mut self,
+            _: &ObjectRef,
+            _: &'static ResourceDescriptor,
+            _: &mut [u8],
+            _: &Scope,
+        ) -> NvStatus {
+            status::OK
+        }
+        fn destruct(&mut self, object: &ObjectRef) {
+            self.destroyed.push(object.handle);
+        }
+        fn control(
+            &mut self,
+            _: &Caller,
+            _: &ObjectRef,
+            _: &ControlMethod,
+            _: &mut [u8],
+        ) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn class_parent(&self, c: u32, h: u32) -> Option<u32> {
+            self.parents
+                .iter()
+                .find(|(cl, obj, _)| *cl == c && *obj == h)
+                .map(|&(_, _, p)| p)
+        }
+        fn depends_on(&self, object: &ObjectRef, target: &ObjectRef) -> bool {
+            object.handle == self.dep_child && target.handle == self.dep_on
+        }
+    }
+
+    let (mut server, _, owner, root, _, _, _) = share_fixture();
+    let mut tree = Tree::default();
+    let (a, x, y, w) = (0x5e1u32, 0x5e2u32, 0x5e3u32, 0x5e4u32);
+    let (z_out, outside, b) = (0x5e5u32, 0x5e6u32, 0x5e7u32);
+    let (q_out, u_missing, u_orig) = (0x5e8u32, 0x5e9u32, 0x5eau32);
+    // Native links:
+    //   root -> A -> X -> Z_out
+    //   root -> A -> Q_out
+    //   root -> Y, root -> W (confirmed chain X -> Y -> W)
+    //   root -> outside, root -> u_orig -> U_missing, root -> B (B depends_on X)
+    for (parent, handle) in [
+        (root, a),
+        (a, x),
+        (x, z_out),
+        (a, q_out),
+        (root, y),
+        (root, w),
+        (root, outside),
+        (root, u_orig),
+        (u_orig, u_missing),
+        (root, b),
+    ] {
+        server
+            .import_resource(&owner, root, parent, &mut { handle }, 0x80, 0xe0ac20, false)
+            .unwrap();
+    }
+    tree.dep_child = b;
+    tree.dep_on = x;
+    tree.set_parent(root, outside, root);
+    tree.set_parent(root, b, root);
+    // Diverge X to root first, then drop X's class row so X is destroyed as an unresolved fallback.
+    tree.set_parent(root, x, root);
+    server.reset_confirmed_share_policy_with(root, root, x, |cl, obj| tree.class_parent(cl, obj));
+    tree.parents
+        .retain(|&(cl, obj, _)| !(cl == root && obj == x));
+    // Confirmed descendants under destroyed fallback X: Y -> W (neither is natively under A or X).
+    tree.set_parent(root, y, x);
+    server.reset_confirmed_share_policy_with(root, x, y, |cl, obj| tree.class_parent(cl, obj));
+    tree.set_parent(root, w, y);
+    server.reset_confirmed_share_policy_with(root, y, w, |cl, obj| tree.class_parent(cl, obj));
+    // Native-only child under X whose confirmed parent is `outside`.
+    tree.set_parent(root, z_out, outside);
+    server.reset_confirmed_share_policy_with(root, outside, z_out, |cl, obj| {
+        tree.class_parent(cl, obj)
+    });
+    // Native-only child under A whose confirmed parent is `u_missing` (outside A, missing class row).
+    tree.set_parent(root, u_missing, root);
+    server.reset_confirmed_share_policy_with(root, root, u_missing, |cl, obj| {
+        tree.class_parent(cl, obj)
+    });
+    tree.parents
+        .retain(|&(cl, obj, _)| !(cl == root && obj == u_missing));
+    tree.set_parent(root, q_out, u_missing);
+    server.reset_confirmed_share_policy_with(root, u_missing, q_out, |cl, obj| {
+        tree.class_parent(cl, obj)
+    });
+
+    assert!(server.free_object(root, a, &mut tree));
+    let pos_w = tree.destroyed.iter().position(|&h| h == w).unwrap();
+    let pos_y = tree.destroyed.iter().position(|&h| h == y).unwrap();
+    let pos_b = tree.destroyed.iter().position(|&h| h == b).unwrap();
+    let pos_x = tree.destroyed.iter().position(|&h| h == x).unwrap();
+    assert!(
+        pos_w < pos_y && pos_y < pos_x && pos_b < pos_x,
+        "expected W before Y before X and B before X, got {:?}",
+        tree.destroyed
+    );
+    assert!(server.resource_meta(root, x).is_none());
+    assert!(server.resource_meta(root, y).is_none());
+    assert!(server.resource_meta(root, w).is_none());
+    assert!(server.resource_meta(root, b).is_some());
+    assert!(server.resource_instance_id(root, b).is_none());
+    assert!(!tree.destroyed.contains(&z_out));
+    assert!(server.resource_instance_id(root, z_out).is_some());
+    assert!(!tree.destroyed.contains(&q_out));
+    assert!(server.resource_instance_id(root, q_out).is_some());
+    assert_eq!(server.object(root, z_out).unwrap().parent, outside);
+    assert_eq!(server.object(root, q_out).unwrap().parent, u_missing);
+}
+
+#[test]
 fn native_fallback_is_gated_to_freed_native_subtree_and_true_dependants_invalidate() {
     #[derive(Default)]
     struct Tree {

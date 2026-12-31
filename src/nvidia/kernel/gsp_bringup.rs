@@ -298,6 +298,16 @@ impl<const N: usize> LegacyObjectTable<N> {
         false
     }
 
+    fn class_of(&self, client: u32, object: u32) -> Option<u32> {
+        if client == 0 || object == 0 {
+            return None;
+        }
+        self.entries
+            .iter()
+            .find(|e| e.state == LEGACY_OBJECT_LIVE && e.client == client && e.object == object)
+            .and_then(|e| (e.class != 0).then_some(e.class))
+    }
+
     fn record(&mut self, client: u32, parent: u32, object: u32, class: u32) -> bool {
         if client == 0 || object == 0 || object == client {
             return true;
@@ -4595,19 +4605,43 @@ pub fn forward_escape(
                 .unwrap_or_else(|e| e);
             #[cfg(not(nv_rs_edu_guest))]
             if st == NvStatus::OK {
+                let same_handle =
+                    payload.client_src == payload.client && payload.object_src == payload.object;
+                let legacy_class = if same_handle {
+                    None
+                } else {
+                    ws.legacy_objects
+                        .class_of(payload.client_src, payload.object_src)
+                };
+                // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                // `&Node`/`&mut Node` borrow inside this path.
+                let dup_class = if same_handle {
+                    None
+                } else {
+                    unsafe {
+                        crate::rmapi_node::resolve_gsp_object_class(
+                            payload.client_src,
+                            payload.object_src,
+                            legacy_class,
+                        )
+                    }
+                };
                 // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
                 // `&Node`/`&mut Node` borrow inside this path.
                 unsafe {
-                    crate::rmapi_node::on_gsp_object_alloc_confirmed(
+                    crate::rmapi_node::on_gsp_object_dup_confirmed(
                         payload.client,
                         payload.parent,
                         payload.object,
-                        None,
+                        dup_class,
                     )
                 };
-                let _ = ws
-                    .legacy_objects
-                    .record(payload.client, payload.parent, payload.object, 0);
+                let _ = ws.legacy_objects.record(
+                    payload.client,
+                    payload.parent,
+                    payload.object,
+                    dup_class.unwrap_or(0),
+                );
                 // A late `Err` leaves the suspended parent chain intact and has already
                 // suspended `(client, object)` using the slot reserved above, so the
                 // confirmed firmware status may still be returned to the caller.
@@ -6050,6 +6084,148 @@ mod tests {
         };
         assert!(!alive_server);
         assert!(!alive_classes);
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn dup_object_reuse_validates_class_and_invalidates_mismatch_or_unknown() {
+        use crate::rmapi_node as rm;
+        use nv_rs_core::rmapi::{escape, server::Caller};
+
+        let _lock = rm::lock_test_engine_pool();
+        let _task = crate::gsp_route::CurrentTaskGuard::enter(4243, 0);
+        let (fixture, client, dev) = legacy_device_with_physicality();
+        let (h_diff, h_unknown, h_same, h_noclass, h_self) = (
+            0x90f1_0301u32,
+            0x90f1_0302u32,
+            0x90f1_0303u32,
+            0x90f1_0304u32,
+            0x90f1_0305u32,
+        );
+        let (src_other, src_same, src_sub, src_unknown) =
+            (0xa06c_0311u32, 0x90f1_0312u32, 0x2080_0313u32, 0x90f1_0314u32);
+        let (class_old, class_other, class_sub) = (0x90f1u32, 0xa06cu32, 0x2080u32);
+
+        let mut table = LegacyObjectTable::<4>::new();
+        assert_eq!(table.class_of(client, src_other), None);
+        assert!(table.record(client, client, src_other, class_other));
+        assert_eq!(table.class_of(client, src_other), Some(class_other));
+        assert!(table.record(client, client, src_unknown, 0));
+        assert_eq!(table.class_of(client, src_unknown), None);
+
+        // SAFETY: Test holds `lock_test_engine_pool()` and owns `fixture.node` exclusively;
+        // the `node` borrow ends before calling `rm::on_gsp_*` helpers below.
+        unsafe {
+            let node = &mut *fixture.node;
+            let owner = node.server.client_owner(client).unwrap();
+            let caller = Caller {
+                owner,
+                pid: 0,
+                admin: false,
+                gpu_access: 0,
+                pinned: false,
+            };
+            for handle in [h_diff, h_unknown, h_same, h_noclass, h_self] {
+                node.server
+                    .import_resource(
+                        &caller,
+                        client,
+                        client,
+                        &mut { handle },
+                        class_old,
+                        class_old,
+                        false,
+                    )
+                    .unwrap();
+            }
+        }
+        // SAFETY: Test holds `lock_test_engine_pool()` with no active `Node` or `Server` borrow.
+        unsafe {
+            for (parent, handle, class) in [
+                (client, h_diff, class_old),
+                (client, h_unknown, class_old),
+                (client, h_same, class_old),
+                (client, h_self, class_old),
+                (client, src_other, class_other),
+                (client, src_same, class_old),
+                (dev, src_sub, class_sub),
+            ] {
+                assert_eq!(
+                    rm::on_gsp_legacy_object_alloc(FORWARD_GPU, client, parent, handle, class, 0),
+                    Ok(true)
+                );
+            }
+            for handle in [h_diff, h_unknown, h_same, h_noclass, h_self] {
+                rm::on_gsp_object_free_pending(client, handle);
+            }
+            assert_eq!(rm::resolve_gsp_object_class(client, dev, None), Some(0x0080));
+            assert_eq!(
+                rm::resolve_gsp_object_class(client, src_sub, None),
+                Some(0x2080)
+            );
+        }
+        // SAFETY: Callbacks returned and the fixture owns `fixture.node` exclusively.
+        let same_id_before = unsafe { (*fixture.node).server.resource_instance_id(client, h_same) };
+        assert!(same_id_before.is_some());
+
+        let run_dup = |dst: u32, src: u32| {
+            let mut dup = [0u8; DUP_OBJECT_PAYLOAD_BYTES];
+            for (off, v) in [(0, client), (4, client), (8, dst), (12, client), (16, src)] {
+                idx::put_u32(&mut dup, off, v);
+            }
+            let reply = dup;
+            forward_with_reply((func::DUP_OBJECT, 0, &reply), escape::RM_DUP_OBJECT, &mut dup, &mut [])
+        };
+
+        // 1. Different-class reuse with an existing `GpuClasses` row invalidates the mirror.
+        let (st, mut ws) = run_dup(h_diff, src_other);
+        assert_eq!(st, Some(NvStatus::OK));
+        assert_eq!(ws.as_mut().legacy_objects.class_of(client, h_diff), Some(class_other));
+
+        // 2. Unknown-class reuse invalidates the mirror.
+        let (st, mut ws) = run_dup(h_unknown, src_unknown);
+        assert_eq!(st, Some(NvStatus::OK));
+        assert_eq!(ws.as_mut().legacy_objects.class_of(client, h_unknown), None);
+
+        // 3. Same-class reuse keeps the mirror valid and advances its instance ID.
+        let (st, mut ws) = run_dup(h_same, src_same);
+        assert_eq!(st, Some(NvStatus::OK));
+        assert_eq!(ws.as_mut().legacy_objects.class_of(client, h_same), Some(class_old));
+
+        // 4. Different-class reuse without a `GpuClasses` row still invalidates under `strict_dup`.
+        let (st, mut ws) = run_dup(h_noclass, src_sub);
+        assert_eq!(st, Some(NvStatus::OK));
+        assert_eq!(ws.as_mut().legacy_objects.class_of(client, h_noclass), Some(class_sub));
+
+        // 5. Self-dup treats source class as unknown and invalidates the mirror.
+        let (st, mut ws) = run_dup(h_self, h_self);
+        assert_eq!(st, Some(NvStatus::OK));
+        assert_eq!(ws.as_mut().legacy_objects.class_of(client, h_self), None);
+
+        // SAFETY: `forward_with_reply` calls returned and the fixture owns `fixture.node` exclusively.
+        unsafe {
+            let server = &(*fixture.node).server;
+            for (label, handle) in [
+                ("diff", h_diff),
+                ("unknown", h_unknown),
+                ("noclass", h_noclass),
+                ("self", h_self),
+            ] {
+                assert!(!server.is_share_suspended(client, handle), "{label}");
+                assert!(server.resource_instance_id(client, handle).is_none(), "{label}");
+                assert_eq!(server.live_resource_class(client, handle), None, "{label}");
+            }
+            assert!(!server.is_share_suspended(client, h_same));
+            let same_id_after = server.resource_instance_id(client, h_same);
+            assert!(same_id_after.is_some() && same_id_after != same_id_before);
+            assert_eq!(server.live_resource_class(client, h_same), Some(class_old));
+        }
+        // Invalidated `Server` mirror must hide stale `GpuClasses` / `legacy_class` metadata.
+        // SAFETY: Test holds `lock_test_engine_pool()` with no active `&mut Node` borrow.
+        assert_eq!(
+            unsafe { rm::resolve_gsp_object_class(client, h_diff, Some(class_old)) },
+            None
+        );
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
