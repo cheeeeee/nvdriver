@@ -2256,7 +2256,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
         }
         struct drm_crtc *c, *ct;
         list_for_each_entry_safe(c, ct, &dev->mode_config.crtc_list, head) {
-            kfree(c->state);
+            if (c->state && c->funcs && c->funcs->atomic_destroy_state)
+                c->funcs->atomic_destroy_state(c, c->state);
+            else
+                kfree(c->state);
             c->state = NULL;
             list_del_init(&c->head);
         }
@@ -2274,7 +2277,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
         }
         struct drm_crtc *c;
         drm_for_each_crtc(c, dev) {
-            if (!c->state) c->state = kzalloc(sizeof(*c->state), GFP_KERNEL);
+            if (!c->state && c->funcs && c->funcs->reset)
+                c->funcs->reset(c);
+            else if (!c->state)
+                c->state = kzalloc(sizeof(*c->state), GFP_KERNEL);
         }
         struct drm_connector *cn;
         list_for_each_entry(cn, &dev->mode_config.connector_list, head) {
