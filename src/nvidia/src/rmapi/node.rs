@@ -659,7 +659,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     .is_ok();
             }
             let Some(entry) = self.classes.find(client, cur) else {
-                return true;
+                return false;
             };
             cur = entry.parent;
         }
@@ -785,7 +785,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let src_class = src_resolved.map(|(cls, _)| cls);
         let server_meta = self.server.resource_meta(src_client, src_handle);
         let has_server = server_meta.is_some();
-        let is_mirror = has_server && self.server.is_firmware_only_mirror(src_client, src_handle);
+        let is_mirror = has_server && self.server.is_mirror_or_placeholder(src_client, src_handle);
         // `Kind::ContextDma` and `Kind::SemaphoreSurface` store non-class identifiers in
         // `Entry::instance`, so only check `src_class` for firmware-only/unmirrored sources
         // of other kinds; native resources always use their `Server` class.
@@ -2438,7 +2438,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let class_entry = self.classes.find(client, handle);
             if has_server || class_entry.is_some() {
                 if matches!(share_type, 5 | 6)
-                    && (!has_server || self.server.is_firmware_only_mirror(client, handle))
+                    && (!has_server || self.server.is_mirror_or_placeholder(client, handle))
                     && class_entry.is_some_and(|e| {
                         let (cls, _) = Self::resolve_class_entry(&e);
                         Self::is_unknown_gsp_mirror_class(cls)
@@ -16084,7 +16084,7 @@ mod version_negotiation_tests {
         dup_top[16..20].copy_from_slice(&dup_src.to_le_bytes());
         assert_eq!(
             node.dup_object(&mut os, &mut engine, &src_caller, &mut dup_top),
-            status::OBJECT_NOT_FOUND
+            status::INVALID_OBJECT_PARENT
         );
 
         // SHARE on a new class-only child under the retired device mirror must be rejected.
@@ -16183,6 +16183,25 @@ mod version_negotiation_tests {
             ),
             Err(status::INVALID_OBJECT_PARENT)
         );
+        assert_eq!(
+            node.server
+                .insert_gsp_mirror(&src_caller, src_client, dev, 0x6c09_0697, 0xa06c),
+            status::INVALID_OBJECT_PARENT
+        );
+        assert_eq!(
+            node.server
+                .validate_dup(
+                    &src_caller,
+                    src_client,
+                    dev,
+                    true,
+                    false,
+                    dst_client,
+                    dup_src,
+                )
+                .err(),
+            Some(status::INVALID_OBJECT_PARENT)
+        );
         let mut deep_parent = dev;
         for hop in 0..9u32 {
             let h = 0x0002_06a0u32 + hop;
@@ -16198,6 +16217,22 @@ mod version_negotiation_tests {
             deep_parent = h;
         }
         fwd_dup[4..8].copy_from_slice(&deep_parent.to_le_bytes());
+        assert!(!node.gsp_forward_allowed(&src_caller, 0x34, &fwd_dup));
+        // Orphaned class-only destination chains (ancestor missing from both tables) fail closed.
+        let orphan_child = 0x0002_06b0u32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            orphan_child,
+            0xdead_06b0,
+            Kind::BinaryApi,
+            gpu_id,
+            0x2,
+        );
+        fwd_dup[4..8].copy_from_slice(&orphan_child.to_le_bytes());
+        assert!(!node.gsp_forward_allowed(&src_caller, 0x34, &fwd_dup));
+        // Untracked direct destination parent also fails closed so execute_full validates it.
+        fwd_dup[4..8].copy_from_slice(&0xdead_06b0u32.to_le_bytes());
         assert!(!node.gsp_forward_allowed(&src_caller, 0x34, &fwd_dup));
 
         // GT200_DEBUGGER (0x83de) must reject firmware-only mirrors and retired GSP placeholders

@@ -467,6 +467,10 @@ impl Resource {
     const fn key(&self) -> (u32, u32) {
         (self.internal_class, self.handle)
     }
+    /// Whether this resource is a firmware-only mirror or GSP placeholder.
+    const fn is_mirror_or_placeholder(&self) -> bool {
+        self.firmware_only_mirror || self.gsp_placeholder
+    }
     /// Whether this resource is a firmware-only mirror or retired GSP placeholder that
     /// cannot be shared, exported, duplicated, or targeted by a debugger session.
     const fn is_non_shareable_mirror(&self) -> bool {
@@ -475,7 +479,7 @@ impl Resource {
     /// Whether this resource is a firmware-only mirror or GSP placeholder bound to
     /// `(gpu_id, entry_id)`.
     const fn is_firmware_only_mirror_for(&self, gpu_id: u32, entry_id: u64) -> bool {
-        (self.firmware_only_mirror || self.gsp_placeholder)
+        self.is_mirror_or_placeholder()
             && self.mirror_gpu_id == gpu_id
             && entry_id != 0
             && self.class_entry_id == entry_id
@@ -1835,10 +1839,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if is_non_copyable_class(src.class) {
             return Err(status::INVALID_ARGUMENT);
         }
-        if !parent_in_server || self.childless_parent(dst_client, dst_parent) {
-            return Err(status::INVALID_OBJECT_PARENT);
-        }
-        if !self.parent_depth_ok(dst_client, dst_parent) {
+        if !parent_in_server
+            || self.childless_parent(dst_client, dst_parent)
+            || !self.parent_depth_ok(dst_client, dst_parent)
+            || self
+                .validate_mirror_ancestry(dst_client, dst_parent, true, None)
+                .is_err()
+        {
             return Err(status::INVALID_OBJECT_PARENT);
         }
         if !self.may_share_from(
@@ -1983,15 +1990,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(dst_client_slot) = self.client_slot(dst_client) else {
             return Err(status::INVALID_CLIENT);
         };
-        if !self.object_exists(dst_client, dst_parent)
-            || self.childless_parent(dst_client, dst_parent)
-            || !self.parent_depth_ok(dst_client, dst_parent)
-            || self
-                .validate_mirror_ancestry(dst_client, dst_parent, true, None)
-                .is_err()
-        {
-            return Err(status::INVALID_OBJECT_PARENT);
-        }
+        self.validate_insert_parent(dst_client, dst_parent)?;
         let Some(descriptor) = resources::lookup(class) else {
             return Err(status::INVALID_CLASS);
         };
@@ -2385,15 +2384,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !self.slot_owned_by(dst_client_slot, caller.owner) {
             return Err(status::INVALID_CLIENT);
         }
-        if !self.object_exists(dst_client, dst_parent)
-            || self.childless_parent(dst_client, dst_parent)
-            || !self.parent_depth_ok(dst_client, dst_parent)
-            || self
-                .validate_mirror_ancestry(dst_client, dst_parent, true, None)
-                .is_err()
-        {
-            return Err(status::INVALID_OBJECT_PARENT);
-        }
+        self.validate_insert_parent(dst_client, dst_parent)?;
         let handle = if *dst_handle == 0 {
             self.generate_resource_handle(dst_client_slot)?
         } else {
@@ -2467,6 +2458,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             .is_some_and(|res| res.firmware_only_mirror)
     }
 
+    /// Returns `true` when `(client, handle)` is a firmware-only mirror or GSP placeholder.
+    pub(crate) fn is_mirror_or_placeholder(&self, client: u32, handle: u32) -> bool {
+        self.resource_slot(client, handle)
+            .and_then(|slot| self.resources[slot])
+            .is_some_and(|res| res.is_mirror_or_placeholder())
+    }
+
+    fn validate_insert_parent(&self, dst_client: u32, dst_parent: u32) -> Result<(), NvStatus> {
+        if !self.object_exists(dst_client, dst_parent)
+            || self.childless_parent(dst_client, dst_parent)
+            || !self.parent_depth_ok(dst_client, dst_parent)
+            || self
+                .validate_mirror_ancestry(dst_client, dst_parent, true, None)
+                .is_err()
+        {
+            return Err(status::INVALID_OBJECT_PARENT);
+        }
+        Ok(())
+    }
+
     /// Validates a resource's ancestor chain in `Server` up to [`MAX_RESOURCE_DEPTH`].
     /// When `reject_retired` is true, any retired mirror/placeholder fails with
     /// `OBJECT_NOT_FOUND` (at depth 0) or `INVALID_OBJECT_PARENT` (for ancestors).
@@ -2504,9 +2515,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 return Err(mismatch);
             }
             if let Some(check) = check_entry {
-                if (res.firmware_only_mirror || res.gsp_placeholder)
-                    && !check(&res.object(), res.class_entry_id)
-                {
+                if res.is_mirror_or_placeholder() && !check(&res.object(), res.class_entry_id) {
                     return Err(mismatch);
                 }
             }
@@ -2524,7 +2533,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     pub(crate) fn is_live_native_resource(&self, client: u32, handle: u32) -> bool {
         self.live_resource_slot(client, handle)
             .and_then(|slot| self.resources[slot])
-            .is_some_and(|res| !res.firmware_only_mirror && !res.gsp_placeholder)
+            .is_some_and(|res| !res.is_mirror_or_placeholder())
     }
 
     /// Returns `true` when `(client, handle)` is a retained non-leaf firmware-only mirror
@@ -2618,7 +2627,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             let Some((client, _)) = self.resources[slot]
                 .as_ref()
                 .filter(|res| {
-                    (res.firmware_only_mirror || res.gsp_placeholder)
+                    res.is_mirror_or_placeholder()
                         && res.mirror_gpu_id == gpu_id
                         && res.child_count == 0
                 })
@@ -3071,7 +3080,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             if !descriptor.any_parent && !descriptor.parents.contains(&parent.internal_class) {
                 return status::INVALID_OBJECT_PARENT;
             }
-            if !self.parent_depth_ok(request.root, parent.handle) {
+            if !self.parent_depth_ok(request.root, parent.handle)
+                || self
+                    .validate_mirror_ancestry(request.root, parent.handle, true, None)
+                    .is_err()
+            {
                 return status::INVALID_OBJECT_PARENT;
             }
         }
@@ -3350,7 +3363,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         {
             return status::INVALID_OBJECT_PARENT;
         }
-        if !self.parent_depth_ok(root, parent_obj.handle) {
+        if !self.parent_depth_ok(root, parent_obj.handle)
+            || self
+                .validate_mirror_ancestry(root, parent_obj.handle, true, None)
+                .is_err()
+        {
             return status::INVALID_OBJECT_PARENT;
         }
         if handle == 0 || handle == root || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(&handle) {
@@ -3688,7 +3705,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let object = resource.object();
         if resource.policy_only {
             objects.drop_policy_mirror_class(&object, resource.class_entry_id);
-        } else if !(resource.firmware_only_mirror || resource.gsp_placeholder)
+        } else if !resource.is_mirror_or_placeholder()
             || objects.matches_firmware_only_mirror(&object, resource.class_entry_id)
         {
             objects.destruct(&object);
@@ -3705,9 +3722,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             };
             let object = resource.object();
             let real_free = self.is_freed(slot, target);
-            let nested_allowed = !(resource.policy_only
-                || resource.firmware_only_mirror
-                || resource.gsp_placeholder)
+            let nested_allowed = !(resource.policy_only || resource.is_mirror_or_placeholder())
                 || ((!resource.policy_only || real_free)
                     && objects.matches_firmware_only_mirror(&object, resource.class_entry_id));
             let nested = if nested_allowed {
