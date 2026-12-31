@@ -95,6 +95,14 @@ enum nv_rs_kms_connector_type {
 	NV_RS_KMS_CONN_VIRTUAL = 6,
 };
 
+/* OR type/protocol constants shared between nvidia_rs_modeset and nvidia_rs_drm. */
+#define NV_RS_KMS_OR_TYPE_SOR          2U
+#define NV_RS_KMS_SOR_PROTO_SINGLE_TMDS_A 1U
+#define NV_RS_KMS_SOR_PROTO_SINGLE_TMDS_B 2U
+#define NV_RS_KMS_SOR_PROTO_DUAL_TMDS  5U
+#define NV_RS_KMS_SOR_PROTO_DP_A       8U
+#define NV_RS_KMS_SOR_PROTO_DP_B       9U
+
 struct nv_rs_kms_connector_info {
 	u32 dpy_id;           /* NV0073 display ID bitmask */
 	u32 physical_index;   /* RM connector index or U32_MAX if unavailable */
@@ -109,6 +117,7 @@ struct nv_rs_kms_connector_info {
 	u32 or_type;          /* OR_GET_INFO type (NV0073_CTRL_SPECIFIC_OR_TYPE_*), 0 if unknown */
 	u32 or_protocol;      /* OR_GET_INFO protocol, U32_MAX if unknown */
 	u32 or_location;      /* OR_GET_INFO location (0 = chip) */
+	u32 ddc_partners;     /* GET_CONNECTOR_DATA ddc_partners bitmask (DP++ siblings) */
 };
 
 struct nv_rs_kms_mode_timings {

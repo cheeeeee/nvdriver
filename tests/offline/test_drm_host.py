@@ -1038,6 +1038,11 @@ MOCK_HEADERS: dict[str, str] = {
             u32 conn_dpy_ids[4];
             u32 conn_types[4];
             u8 conn_connected[4];
+            u32 conn_phys_idx[4];
+            u32 conn_phys_loc[4];
+            u32 conn_or_type[4];
+            u32 conn_or_proto[4];
+            u32 conn_ddc_partners[4];
 
             /* KMS call counters & injections */
             int open_dev_calls;
@@ -1059,6 +1064,7 @@ MOCK_HEADERS: dict[str, str] = {
             int get_crc32_rc;
             u32 crc_comp, crc_rg, crc_out;
             int get_edid_rc;
+            u32 last_get_edid_dpy_id;
             u32 get_edid_len;
             u8 edid_data[256];
             int validate_mode_rc;
@@ -2575,12 +2581,18 @@ MOCK_SUPPORT_C = textwrap.dedent(
             out[i].type = M.conn_types[i];
             out[i].connected = M.conn_connected[i];
             out[i].possible_heads = 0x3u;
+            out[i].physical_index = M.conn_phys_idx[i];
+            out[i].physical_location = M.conn_phys_loc[i];
+            out[i].or_type = M.conn_or_type[i];
+            out[i].or_protocol = M.conn_or_proto[i];
+            out[i].ddc_partners = M.conn_ddc_partners[i];
         }
         *out_count = n;
         return 0;
     }
     static int kms_get_edid(struct nv_rs_kms_device *dev, u32 dpy_id, u8 *buf, u32 buf_len, u32 *out_len) {
-        (void)dev; (void)dpy_id;
+        (void)dev;
+        M.last_get_edid_dpy_id = dpy_id;
         if (M.get_edid_rc) return M.get_edid_rc;
         u32 n = min(M.get_edid_len, buf_len);
         memcpy(buf, M.edid_data, n);
@@ -3564,6 +3576,136 @@ TEST_HARNESS_C = textwrap.dedent(
         mock_drm_assert_clean();
     }
 
+    static u32 count_drm_connectors(struct drm_device *dev)
+    {
+        struct drm_connector *c;
+        u32 n = 0;
+
+        list_for_each_entry(c, &dev->mode_config.connector_list, head)
+            n++;
+        return n;
+    }
+
+    static void test_dpp_partner_connectors(void)
+    {
+        struct drm_device *dev;
+        struct drm_connector *c0, *c1;
+
+        /* 1. Two DP++ partner pairs matching GA104M 10de:249d (TMDS listed before DP
+         *    on pair 0 to verify DP sibling wins as primary regardless of order). */
+        mock_drm_reset();
+        M.enum_gpu_count = 1;
+        M.enum_gpu_ids[0] = 0x100u;
+        M.conn_count = 4;
+        M.conn_dpy_ids[0] = 0x200u;
+        M.conn_dpy_ids[1] = 0x100u;
+        M.conn_dpy_ids[2] = 0x400u;
+        M.conn_dpy_ids[3] = 0x800u;
+        for (int i = 0; i < 4; i++) {
+            M.conn_types[i] = NV_RS_KMS_CONN_DP;
+            M.conn_connected[i] = 0;
+            M.conn_or_type[i] = NV_RS_KMS_OR_TYPE_SOR;
+        }
+        M.conn_phys_idx[0] = 1u; M.conn_phys_loc[0] = 1u; M.conn_ddc_partners[0] = 0x100u;
+        M.conn_or_proto[0] = NV_RS_KMS_SOR_PROTO_SINGLE_TMDS_A;
+        M.conn_phys_idx[1] = 1u; M.conn_phys_loc[1] = 1u; M.conn_ddc_partners[1] = 0x200u;
+        M.conn_or_proto[1] = NV_RS_KMS_SOR_PROTO_DP_A;
+        M.conn_phys_idx[2] = 0u; M.conn_phys_loc[2] = 0u; M.conn_ddc_partners[2] = 0x800u;
+        M.conn_or_proto[2] = NV_RS_KMS_SOR_PROTO_DP_B;
+        M.conn_phys_idx[3] = 0u; M.conn_phys_loc[3] = 0u; M.conn_ddc_partners[3] = 0x400u;
+        M.conn_or_proto[3] = NV_RS_KMS_SOR_PROTO_SINGLE_TMDS_B;
+
+        assert(mock_drm_module_init() == 0);
+        dev = M.registered_devs[0];
+        assert(count_drm_connectors(dev) == 2u);
+        c0 = list_first_entry(&dev->mode_config.connector_list, struct drm_connector, head);
+        c1 = list_next_entry(c0, head);
+
+        /* Verify initial active dpy_id on each connector is its DP sibling (0x100, 0x400) */
+        M.get_edid_rc = 0;
+        M.get_edid_len = 128;
+        M.last_get_edid_dpy_id = 0u;
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x100u);
+        M.last_get_edid_dpy_id = 0u;
+        assert(c1->helper_private->get_modes(c1) >= 1 && M.last_get_edid_dpy_id == 0x400u);
+
+        /* Hotplug passive DP++ adapter on TMDS sibling 0x200 -> switches active dpy_id */
+        M.conn_connected[0] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        M.last_get_edid_dpy_id = 0u;
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x200u);
+
+        /* Switch to native DP on primary sibling 0x100 */
+        M.conn_connected[0] = 0u;
+        M.conn_connected[1] = 1u;
+        assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        M.last_get_edid_dpy_id = 0u;
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x100u);
+
+        /* Unplug both -> disconnected, back on primary DP dpy_id */
+        M.conn_connected[1] = 0u;
+        assert(c0->funcs->detect(c0, true) == connector_status_disconnected);
+        M.last_get_edid_dpy_id = 0u;
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x100u);
+        mock_drm_module_exit();
+        mock_drm_assert_clean();
+
+        /* 2. Without OR info (or_type=0), mutual ddc_partners with valid matching
+         *    (physical_index, physical_location) still collapses into 1 connector. */
+        mock_drm_reset();
+        M.enum_gpu_count = 1;
+        M.enum_gpu_ids[0] = 0x100u;
+        M.conn_count = 2;
+        M.conn_dpy_ids[0] = 0x100u; M.conn_ddc_partners[0] = 0x200u;
+        M.conn_dpy_ids[1] = 0x200u; M.conn_ddc_partners[1] = 0x100u;
+        for (int i = 0; i < 2; i++) {
+            M.conn_types[i] = NV_RS_KMS_CONN_DP;
+            M.conn_phys_idx[i] = 1u;
+            M.conn_phys_loc[i] = 1u;
+            M.conn_or_type[i] = 0u;
+        }
+        assert(mock_drm_module_init() == 0);
+        assert(count_drm_connectors(M.registered_devs[0]) == 1u);
+        mock_drm_module_exit();
+        mock_drm_assert_clean();
+
+        /* 3. Negative guards: two DP_A entries stay separate; unknown physical_index stays separate. */
+        mock_drm_reset();
+        M.enum_gpu_count = 1;
+        M.enum_gpu_ids[0] = 0x100u;
+        M.conn_count = 2;
+        M.conn_dpy_ids[0] = 0x100u; M.conn_ddc_partners[0] = 0x200u;
+        M.conn_dpy_ids[1] = 0x200u; M.conn_ddc_partners[1] = 0x100u;
+        for (int i = 0; i < 2; i++) {
+            M.conn_types[i] = NV_RS_KMS_CONN_DP;
+            M.conn_phys_idx[i] = 1u;
+            M.conn_phys_loc[i] = 1u;
+            M.conn_or_type[i] = NV_RS_KMS_OR_TYPE_SOR;
+            M.conn_or_proto[i] = NV_RS_KMS_SOR_PROTO_DP_A;
+        }
+        assert(mock_drm_module_init() == 0);
+        assert(count_drm_connectors(M.registered_devs[0]) == 2u);
+        mock_drm_module_exit();
+        mock_drm_assert_clean();
+
+        mock_drm_reset();
+        M.enum_gpu_count = 1;
+        M.enum_gpu_ids[0] = 0x100u;
+        M.conn_count = 2;
+        M.conn_dpy_ids[0] = 0x100u; M.conn_ddc_partners[0] = 0x200u;
+        M.conn_dpy_ids[1] = 0x200u; M.conn_ddc_partners[1] = 0x100u;
+        for (int i = 0; i < 2; i++) {
+            M.conn_types[i] = NV_RS_KMS_CONN_DP;
+            M.conn_phys_idx[i] = U32_MAX;
+            M.conn_phys_loc[i] = 1u;
+            M.conn_or_type[i] = 0u;
+        }
+        assert(mock_drm_module_init() == 0);
+        assert(count_drm_connectors(M.registered_devs[0]) == 2u);
+        mock_drm_module_exit();
+        mock_drm_assert_clean();
+    }
+
     int main(int argc, char **argv)
     {
         char buf[64] = { 0 };
@@ -3586,6 +3728,8 @@ TEST_HARNESS_C = textwrap.dedent(
             test_semsurf_and_syncobj_fences();
         else if (strcmp(name, "fb_atomic_conn") == 0)
             test_fb_dumb_atomic_and_connectors();
+        else if (strcmp(name, "dpp_partners") == 0)
+            test_dpp_partner_connectors();
         else {
             fprintf(stderr, "unknown test case: %s\n", name);
             return 2;
@@ -3676,6 +3820,9 @@ class DrmHostTests(unittest.TestCase):
 
     def test_fb_dumb_atomic_and_connectors(self) -> None:
         self._run_case("fb_atomic_conn")
+
+    def test_dpp_partner_connectors(self) -> None:
+        self._run_case("dpp_partners")
 
 
 if __name__ == "__main__":

@@ -451,6 +451,12 @@ struct nv_rs_drm_connector {
 	struct drm_connector base;
 	struct drm_encoder encoder;
 	struct nv_rs_kms_connector_info info;
+	/* DP++ physical ports advertise two logical display IDs (DP and TMDS)
+	 * sharing one physical connector. Keep primary_dpy_id (DP preferred) and
+	 * partner_dpy_id (0 if standalone) so detect() switches when a passive
+	 * DP++ adapter connects on the sibling display ID. */
+	u32 primary_dpy_id;
+	u32 partner_dpy_id;
 #ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
 	bool edid_has_audio;
 #endif
@@ -6418,6 +6424,56 @@ static int nv_rs_conn_get_modes(struct drm_connector *connector)
 	return ret;
 }
 
+static bool nv_rs_kms_or_is_dp(const struct nv_rs_kms_connector_info *c)
+{
+	return c->or_type == NV_RS_KMS_OR_TYPE_SOR &&
+	       (c->or_protocol == NV_RS_KMS_SOR_PROTO_DP_A ||
+		c->or_protocol == NV_RS_KMS_SOR_PROTO_DP_B);
+}
+
+static bool nv_rs_kms_or_is_tmds(const struct nv_rs_kms_connector_info *c)
+{
+	return c->or_type == NV_RS_KMS_OR_TYPE_SOR &&
+	       (c->or_protocol == NV_RS_KMS_SOR_PROTO_SINGLE_TMDS_A ||
+		c->or_protocol == NV_RS_KMS_SOR_PROTO_SINGLE_TMDS_B ||
+		c->or_protocol == NV_RS_KMS_SOR_PROTO_DUAL_TMDS);
+}
+
+static bool nv_rs_dpp_partner_pair(const struct nv_rs_kms_connector_info *a,
+				   const struct nv_rs_kms_connector_info *b)
+{
+	if (a->type != NV_RS_KMS_CONN_DP || b->type != NV_RS_KMS_CONN_DP)
+		return false;
+	if (!a->dpy_id || !b->dpy_id || a->dpy_id == b->dpy_id)
+		return false;
+	if (!(a->ddc_partners & b->dpy_id) || !(b->ddc_partners & a->dpy_id))
+		return false;
+	if (a->physical_index == U32_MAX || a->physical_index != b->physical_index)
+		return false;
+	if (a->physical_location != b->physical_location)
+		return false;
+	if (a->or_type != 0U || b->or_type != 0U)
+		return (nv_rs_kms_or_is_dp(a) && nv_rs_kms_or_is_tmds(b)) ||
+		       (nv_rs_kms_or_is_tmds(a) && nv_rs_kms_or_is_dp(b));
+	return true;
+}
+
+static int nv_rs_find_dpp_partner(const struct nv_rs_kms_connector_info *conns,
+				  u32 count, u32 idx)
+{
+	u32 j;
+	int found = -1;
+
+	for (j = 0; j < count; j++) {
+		if (j == idx || !nv_rs_dpp_partner_pair(&conns[idx], &conns[j]))
+			continue;
+		if (found >= 0)
+			return -1; /* Ambiguous partner set; leave ungrouped. */
+		found = (int)j;
+	}
+	return found;
+}
+
 static enum drm_connector_status nv_rs_conn_detect_kms(struct drm_connector *connector,
 						       bool force,
 						       struct nv_rs_kms_device *kms)
@@ -6427,21 +6483,36 @@ static enum drm_connector_status nv_rs_conn_detect_kms(struct drm_connector *con
 	if (force && kms) {
 		struct nv_rs_kms_connector_info *conns;
 		u32 count = 0, i;
+		u32 primary_dpy = nv_conn->primary_dpy_id
+					  ? nv_conn->primary_dpy_id
+					  : nv_conn->info.dpy_id;
 
 		conns = kcalloc(NV_RS_KMS_MAX_CONNECTORS, sizeof(*conns), GFP_KERNEL);
 		if (conns) {
 			if (nv_kms.query_connectors(kms, conns,
 						    NV_RS_KMS_MAX_CONNECTORS, &count) == 0) {
+				const struct nv_rs_kms_connector_info *prim = NULL;
+				const struct nv_rs_kms_connector_info *alt = NULL;
+				const struct nv_rs_kms_connector_info *chosen;
+
 				for (i = 0; i < count; i++) {
-					if (conns[i].dpy_id == nv_conn->info.dpy_id) {
-						nv_conn->info.connected = conns[i].connected;
-						nv_conn->info.sor_index = conns[i].sor_index;
-						nv_conn->info.type = conns[i].type;
-						break;
-					}
+					if (conns[i].dpy_id == primary_dpy)
+						prim = &conns[i];
+					else if (nv_conn->partner_dpy_id &&
+						 conns[i].dpy_id == nv_conn->partner_dpy_id)
+						alt = &conns[i];
 				}
+				if (prim && !prim->connected && alt && alt->connected)
+					chosen = alt;
+				else if (prim)
+					chosen = prim;
+				else
+					chosen = alt;
+
+				if (chosen)
+					nv_conn->info = *chosen;
 				/* A full snapshot may have more displays than fit in conns. */
-				if (i == count && count < NV_RS_KMS_MAX_CONNECTORS)
+				else if (count < NV_RS_KMS_MAX_CONNECTORS)
 					nv_conn->info.connected = 0;
 			}
 			kfree(conns);
@@ -6673,39 +6744,74 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	if (conn_count > NV_RS_KMS_MAX_CONNECTORS)
 		conn_count = NV_RS_KMS_MAX_CONNECTORS;
 
-	for (i = 0; i < conn_count; i++) {
-		struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[i];
-		int enc_type = (conns[i].type == NV_RS_KMS_CONN_VGA)
-				       ? DRM_MODE_ENCODER_DAC
-				       : DRM_MODE_ENCODER_TMDS;
+	{
+		bool consumed[NV_RS_KMS_MAX_CONNECTORS] = {};
+		u32 out_idx = 0;
 
-		nv_conn->info = conns[i];
-		nv_conn->encoder.possible_crtcs = 0;
-		for (order = 0; order < nv_dev->num_heads; order++)
-			if (!conns[i].possible_heads || (conns[i].possible_heads & BIT(order)))
-				nv_conn->encoder.possible_crtcs |=
-					drm_crtc_mask(&nv_dev->crtcs[order].base);
-		ret = drm_encoder_init(dev, &nv_conn->encoder,
-				       &nv_rs_encoder_funcs, enc_type, NULL);
-		if (ret) {
-			kfree(conns);
-			goto err_cleanup;
-		}
+		for (i = 0; i < conn_count; i++) {
+			struct nv_rs_drm_connector *nv_conn;
+			const struct nv_rs_kms_connector_info *prim = &conns[i];
+			const struct nv_rs_kms_connector_info *alt = NULL;
+			const struct nv_rs_kms_connector_info *active;
+			int partner, enc_type;
 
-		ret = drm_connector_init(dev, &nv_conn->base, &nv_rs_conn_funcs,
-					 nv_rs_drm_connector_type(conns[i].type));
-		if (ret) {
-			kfree(conns);
-			goto err_cleanup;
+			if (consumed[i])
+				continue;
+			partner = nv_rs_find_dpp_partner(conns, conn_count, i);
+			if (partner >= 0 && !consumed[partner]) {
+				u32 p_idx = (u32)partner;
+
+				/* Ensure the reverse lookup is also unique. */
+				if (nv_rs_find_dpp_partner(conns, conn_count, p_idx) == (int)i) {
+					consumed[p_idx] = true;
+					if (nv_rs_kms_or_is_dp(&conns[p_idx]) &&
+					    !nv_rs_kms_or_is_dp(&conns[i])) {
+						prim = &conns[p_idx];
+						alt = &conns[i];
+					} else {
+						prim = &conns[i];
+						alt = &conns[p_idx];
+					}
+				}
+			}
+			active = (!prim->connected && alt && alt->connected) ? alt : prim;
+			nv_conn = &nv_dev->connectors[out_idx];
+			enc_type = (active->type == NV_RS_KMS_CONN_VGA)
+					   ? DRM_MODE_ENCODER_DAC
+					   : DRM_MODE_ENCODER_TMDS;
+
+			nv_conn->primary_dpy_id = prim->dpy_id;
+			nv_conn->partner_dpy_id = alt ? alt->dpy_id : 0U;
+			nv_conn->info = *active;
+			nv_conn->encoder.possible_crtcs = 0;
+			for (order = 0; order < nv_dev->num_heads; order++)
+				if (!active->possible_heads ||
+				    (active->possible_heads & BIT(order)))
+					nv_conn->encoder.possible_crtcs |=
+						drm_crtc_mask(&nv_dev->crtcs[order].base);
+			ret = drm_encoder_init(dev, &nv_conn->encoder,
+					       &nv_rs_encoder_funcs, enc_type, NULL);
+			if (ret) {
+				kfree(conns);
+				goto err_cleanup;
+			}
+
+			ret = drm_connector_init(dev, &nv_conn->base, &nv_rs_conn_funcs,
+						 nv_rs_drm_connector_type(active->type));
+			if (ret) {
+				kfree(conns);
+				goto err_cleanup;
+			}
+			drm_connector_helper_add(&nv_conn->base, &nv_rs_conn_helper_funcs);
+			nv_conn->base.polled = DRM_CONNECTOR_POLL_HPD;
+			nv_conn->base.status = active->connected
+						       ? connector_status_connected
+						       : connector_status_disconnected;
+			drm_connector_attach_encoder(&nv_conn->base, &nv_conn->encoder);
+			out_idx++;
 		}
-		drm_connector_helper_add(&nv_conn->base, &nv_rs_conn_helper_funcs);
-		nv_conn->base.polled = DRM_CONNECTOR_POLL_HPD;
-		nv_conn->base.status = conns[i].connected
-					       ? connector_status_connected
-					       : connector_status_disconnected;
-		drm_connector_attach_encoder(&nv_conn->base, &nv_conn->encoder);
+		nv_dev->num_connectors = out_idx;
 	}
-	nv_dev->num_connectors = conn_count;
 	kfree(conns);
 
 	drm_mode_config_reset(dev);

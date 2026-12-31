@@ -632,15 +632,15 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_HEAD_SET_HBLANK_DELAY   0x0364U
 #define NVDISP_SCALE_FACTOR_1X_XY      0x04000400U
 
-#define NVDISP_SOR_PROTO_SINGLE_TMDS_A 0x1U
-#define NVDISP_SOR_PROTO_SINGLE_TMDS_B 0x2U
-#define NVDISP_SOR_PROTO_DUAL_TMDS     0x5U
-#define NVDISP_SOR_PROTO_DP_A          0x8U
-#define NVDISP_SOR_PROTO_DP_B          0x9U
+#define NVDISP_SOR_PROTO_SINGLE_TMDS_A NV_RS_KMS_SOR_PROTO_SINGLE_TMDS_A
+#define NVDISP_SOR_PROTO_SINGLE_TMDS_B NV_RS_KMS_SOR_PROTO_SINGLE_TMDS_B
+#define NVDISP_SOR_PROTO_DUAL_TMDS     NV_RS_KMS_SOR_PROTO_DUAL_TMDS
+#define NVDISP_SOR_PROTO_DP_A          NV_RS_KMS_SOR_PROTO_DP_A
+#define NVDISP_SOR_PROTO_DP_B          NV_RS_KMS_SOR_PROTO_DP_B
 #define NVDISP_SOR_PROTO_HDMI_FRL      0xcU
 
 #define NV_RS_OR_TYPE_DAC              1U
-#define NV_RS_OR_TYPE_SOR              2U
+#define NV_RS_OR_TYPE_SOR              NV_RS_KMS_OR_TYPE_SOR
 #define NV_RS_OR_TYPE_PIOR             3U
 #define NV_RS_OR_TYPE_DSI              5U
 #define NV_RS_OR_PROTO_SOR_LVDS_CUSTOM 0U
@@ -4732,10 +4732,13 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		cd.display_id = dpy_id;
 		if (kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 				   NV0073_CMD_SPECIFIC_GET_CONNECTOR,
-				   &cd, sizeof(cd)) == 0 && cd.count > 0) {
-			nv_conn_type = cd.data[0].type;
-			c->physical_index = cd.data[0].index;
-			c->physical_location = cd.data[0].location;
+				   &cd, sizeof(cd)) == 0) {
+			c->ddc_partners = cd.ddc_partners;
+			if (cd.count > 0) {
+				nv_conn_type = cd.data[0].type;
+				c->physical_index = cd.data[0].index;
+				c->physical_location = cd.data[0].location;
+			}
 		}
 		c->type = kms_map_nv0073_connector_type(nv_conn_type,
 							tp.display_type,
