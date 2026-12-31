@@ -2816,7 +2816,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 base,
                 Some(ActiveShareList::Resource(src_slot))
                     if self.resources[src_slot].is_some_and(|r| {
-                        r.strip_grants_on_unsuspend || (suspended && r.pending_policy_reset)
+                        r.strip_grants_on_unsuspend
+                            || (suspended && r.pending_policy_reset)
+                            || self.is_share_suspended(r.client, r.handle)
                     })
             );
         if !modified {

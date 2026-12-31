@@ -1717,7 +1717,7 @@ impl GspRpcEngine {
         let n = payload
             .encode(tx_buf)
             .map_err(|_| (NvStatus::INVALID_ARGUMENT, false))?;
-        let (st, _) = self.rpc_call_with_abi_staged(
+        let (st, rx_len) = self.rpc_call_with_abi_staged(
             host,
             cmdq,
             msgq,
@@ -1728,7 +1728,13 @@ impl GspRpcEngine {
             FREE_PAYLOAD_BYTES,
             gsp_abi(),
         )?;
-        Ok(st)
+        if st != NvStatus::OK {
+            return Ok(st);
+        }
+        if rx_len < FREE_PAYLOAD_BYTES {
+            return Err((NvStatus(0x40), true));
+        }
+        Ok(NvStatus(idx::u32(rx_buf, 12)))
     }
 
     /// `_nv054889rm`: `rpcRmApiFree` (`FREE` `0x0a`).
@@ -5929,6 +5935,102 @@ mod tests {
             .entries
             .iter()
             .any(|e| e.state == LEGACY_OBJECT_LIVE && e.client == client && e.object == object));
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn rm_free_embedded_refusal_and_short_reply_keep_suspension() {
+        use crate::rmapi_node as rm;
+        use nv_rs_core::rmapi::{escape, server::Caller};
+
+        let _lock = rm::lock_test_engine_pool();
+        let _task = crate::gsp_route::CurrentTaskGuard::enter(4243, 0);
+        let (fixture, client, _dev) = legacy_device_with_physicality();
+        let object = 0x90f1_0043u32;
+        let class = 0x90f1u32;
+        unsafe {
+            let server = &mut (*fixture.node).server;
+            let owner = server.client_owner(client).unwrap();
+            let caller = Caller {
+                owner,
+                pid: 0,
+                admin: false,
+                gpu_access: 0,
+                pinned: false,
+            };
+            server
+                .import_resource(&caller, client, client, &mut { object }, class, class, false)
+                .unwrap();
+            assert_eq!(
+                rm::on_gsp_legacy_object_alloc(FORWARD_GPU, client, client, object, class, 0),
+                Ok(true)
+            );
+            rm::on_gsp_object_free_pending(client, object);
+            assert!(server.is_share_suspended(client, object));
+        }
+
+        let mut refused = [0u8; FREE_PAYLOAD_BYTES];
+        FreePayload {
+            client,
+            parent: 0,
+            object,
+            status: NvStatus::INVALID_ARGUMENT.0,
+        }
+        .encode(&mut refused)
+        .unwrap();
+
+        for (label, reply, expected_st) in [
+            ("embedded refusal", &refused[..], NvStatus::INVALID_ARGUMENT),
+            // `ContinuationAssembler` waits for `FREE_PAYLOAD_BYTES` (16) bytes and times out with `0x65`.
+            ("short reply", &[0u8; 4][..], NvStatus(0x65)),
+        ] {
+            let mut top = [0u8; 16];
+            for (off, v) in [(0, client), (4, client), (8, object)] {
+                idx::put_u32(&mut top, off, v);
+            }
+            let (result, _) =
+                forward_with_reply((func::FREE, 0, reply), escape::RM_FREE, &mut top, &mut []);
+            assert_eq!(result, Some(expected_st), "{label}");
+            assert_eq!(idx::u32(&top, 12), expected_st.0, "{label}");
+            let (alive_server, alive_classes, suspended) = unsafe {
+                let node = &*fixture.node;
+                (
+                    node.server.object(client, object).is_some(),
+                    node.classes.find(client, object).is_some(),
+                    node.server.is_share_suspended(client, object),
+                )
+            };
+            assert!(alive_server, "{label}");
+            assert!(alive_classes, "{label}");
+            assert!(suspended, "{label}");
+        }
+
+        let mut ok_reply = [0u8; FREE_PAYLOAD_BYTES];
+        FreePayload {
+            client,
+            parent: 0,
+            object,
+            status: 0,
+        }
+        .encode(&mut ok_reply)
+        .unwrap();
+        let mut top = [0u8; 16];
+        for (off, v) in [(0, client), (4, client), (8, object)] {
+            idx::put_u32(&mut top, off, v);
+        }
+        let (result, _) =
+            forward_with_reply((func::FREE, 0, &ok_reply), escape::RM_FREE, &mut top, &mut []);
+        assert_eq!(result, Some(NvStatus::OK));
+        assert_eq!(idx::u32(&top, 12), 0);
+        let (alive_server, alive_classes) = unsafe {
+            let node = &*fixture.node;
+            (
+                node.server.object(client, object).is_some(),
+                node.classes.find(client, object).is_some(),
+            )
+        };
+        assert!(!alive_server);
+        assert!(!alive_classes);
     }
 
     /// `NVOS46_PARAMETERS` and the RPC's `NVOS46_PARAMETERS_v03_00` differ after `flags`: 0x28 is `kindOverride` in

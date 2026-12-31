@@ -6898,6 +6898,92 @@ fn compose_require_on_child_copies_strip_grants_from_pending_reset_parent() {
     );
 }
 
+#[test]
+fn compose_require_on_child_copies_strip_grants_from_directly_suspended_parent() {
+    let (mut server, _, owner, root, _b, _c, stranger) = share_fixture();
+    let stranger = Caller {
+        admin: false,
+        ..stranger
+    };
+    let mut parents: std::vec::Vec<(u32, u32, u32)> = std::vec::Vec::new();
+    let lookup = |ps: &[(u32, u32, u32)], c: u32, h: u32| {
+        ps.iter()
+            .rev()
+            .find(|(cl, obj, _)| *cl == c && *obj == h)
+            .map(|&(_, _, p)| p)
+    };
+    let (mut h, mut c) = (0x661u32, 0x662u32);
+    server
+        .import_resource(&owner, root, root, &mut h, 0x80, 0xe0ac20, false)
+        .unwrap();
+    parents.push((root, h, root));
+
+    // Suspend `h` directly (without any prior `pending_policy_reset`), then add an ALL grant on `h`.
+    assert!(server.reserve_share_suspended(1));
+    server.suspend_share_policy_subtree_with(root, h, |cl, obj| lookup(&parents, cl, obj));
+    assert_eq!(
+        server.share_resource_with(&owner, root, h, 0, 1, 0, ACCESS_DUP_OBJECT, |cl, obj| {
+            lookup(&parents, cl, obj)
+        }),
+        status::OK
+    );
+    assert!(!server.strip_grants_on_unsuspend_for_test(root, h));
+
+    // Child `c` applies COMPOSE REQUIRE ALL, copying the grant from directly suspended `h`.
+    server
+        .import_resource(&owner, root, h, &mut c, 0x2, 0x2, false)
+        .unwrap();
+    parents.push((root, c, h));
+    assert_eq!(
+        server.share_resource_with(
+            &owner,
+            root,
+            c,
+            0,
+            crate::rmapi::client::SHARE_TYPE_ALL,
+            u16::from(crate::rmapi::client::SHARE_ACTION_COMPOSE)
+                | u16::from(crate::rmapi::client::SHARE_ACTION_REQUIRE),
+            ACCESS_DUP_OBJECT,
+            |cl, obj| lookup(&parents, cl, obj),
+        ),
+        status::OK
+    );
+    assert!(server.strip_grants_on_unsuspend_for_test(root, c));
+
+    // Recovery mirrors `on_gsp_object_alloc_confirmed`: unsuspend strips the copied grant
+    // from `c`, and confirmed reset strips the grant from `h`, while keeping `c`'s REQUIRE entry.
+    server.clear_share_suspended_with(root, h, |cl, obj| lookup(&parents, cl, obj));
+    server.reset_confirmed_share_policy_with(root, root, h, |cl, obj| lookup(&parents, cl, obj));
+    assert!(!server.strip_grants_on_unsuspend_for_test(root, c));
+    assert!(
+        !server.may_dup_from_device_with_parent(&stranger, 0, root, h, false, |cl, obj| {
+            lookup(&parents, cl, obj)
+        })
+    );
+    assert!(
+        !server.may_dup_from_device_with_parent(&stranger, 0, root, c, false, |cl, obj| {
+            lookup(&parents, cl, obj)
+        })
+    );
+    // Re-granting ALL on `h` must still be withheld on `c` by its preserved REQUIRE restriction.
+    assert_eq!(
+        server.share_resource_with(&owner, root, h, 0, 1, 0, ACCESS_DUP_OBJECT, |cl, obj| {
+            lookup(&parents, cl, obj)
+        }),
+        status::OK
+    );
+    assert!(
+        server.may_dup_from_device_with_parent(&stranger, 0, root, h, false, |cl, obj| {
+            lookup(&parents, cl, obj)
+        })
+    );
+    assert!(
+        !server.may_dup_from_device_with_parent(&stranger, 0, root, c, false, |cl, obj| {
+            lookup(&parents, cl, obj)
+        })
+    );
+}
+
 /// 0x100 is `RMCTRL_FLAGS_API_LOCK_READONLY`, 0x40 `ROUTE_TO_PHYSICAL`, 0x40_0000 `NO_API_LOCK`.
 #[test]
 fn parked_controls_are_under_stocks_read_lock() {
