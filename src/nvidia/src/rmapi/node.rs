@@ -2116,7 +2116,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         // A policy-only mirror exists only to authorize GSP-forwarded SHARE/DUP on a
         // class-table-only firmware object; never let native dup_object alias it onto a
         // non-GSP destination GPU without firmware creating the duplicate.
-        if self.server.is_firmware_only_mirror(src_client, src_handle) {
+        // Reject a retired source object directly while keeping ancestry validation
+        // non-active so surviving native descendants remain duplicable.
+        if self.server.is_firmware_only_mirror(src_client, src_handle)
+            || self
+                .server
+                .is_mirror_session_retired(src_client, src_handle)
+        {
             return status::OBJECT_NOT_FOUND;
         }
         // Reject native sources whose firmware-only ancestor mirror no longer matches `self.classes`.
@@ -15726,6 +15732,18 @@ mod version_negotiation_tests {
             tsg_nl,
             false
         ));
+        let mut os = NoOs;
+        let mut engine = NoEngine;
+        let mut retired_dup_top = [0u8; 20];
+        retired_dup_top[0..4].copy_from_slice(&src_client.to_le_bytes());
+        retired_dup_top[4..8].copy_from_slice(&src_client.to_le_bytes());
+        retired_dup_top[8..12].copy_from_slice(&0x6c06_0690u32.to_le_bytes());
+        retired_dup_top[12..16].copy_from_slice(&src_client.to_le_bytes());
+        retired_dup_top[16..20].copy_from_slice(&tsg_nl.to_le_bytes());
+        assert_eq!(
+            node.dup_object(&mut os, &mut engine, &src_caller, &mut retired_dup_top),
+            status::OBJECT_NOT_FOUND
+        );
         assert_eq!(
             node.validate_export_object(src_client, tsg_nl),
             Err(status::OBJECT_NOT_FOUND)
@@ -15781,8 +15799,6 @@ mod version_negotiation_tests {
             node.mirror_gsp_placeholder(&src_caller, src_client, dev, 0x6c02_0690, 0xa06c),
             status::OBJECT_NOT_FOUND
         );
-        let mut os = NoOs;
-        let mut engine = NoEngine;
         let mut dup_top = [0u8; 20];
         dup_top[0..4].copy_from_slice(&src_client.to_le_bytes());
         dup_top[4..8].copy_from_slice(&dev.to_le_bytes());
