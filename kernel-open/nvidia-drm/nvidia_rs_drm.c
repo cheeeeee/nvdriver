@@ -6074,7 +6074,10 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 		bool will_promote = drm_atomic_crtc_needs_modeset(crtc_state);
 		u32 ci;
 
-		/* Plane-only commits with an inherited snapshot keep it. */
+		/* Plane-only commits with an inherited snapshot keep it. Without
+		 * one, take the pending route and promote it in this flush, so the
+		 * programmed route matches the stored one even when a modeset that
+		 * is still in flight would promote the same pending route. */
 		for (ci = 0; (will_promote || !nv_cs->has_route_snapshot) &&
 			     ci < nv_dev->num_connectors; ci++) {
 			struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[ci];
@@ -6086,7 +6089,7 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 			if (cs && cs->crtc == crtc) {
 				bool promoted = false;
 
-				nv_rs_conn_snapshot_route(nv_conn, will_promote,
+				nv_rs_conn_snapshot_route(nv_conn, true,
 							  &nv_cs->route_info, &promoted);
 				nv_cs->has_route_snapshot = true;
 				nv_cs->promote_pending_route = promoted;
