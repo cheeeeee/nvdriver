@@ -43,12 +43,13 @@
 //! than one GPU in the broadcast loop (GPU+cac other than 0x20), and the
 //! Falcon reset branch for an engine without a configuration record
 //! (Falcon+544 clear) or without OBJMC.
+#[cfg(test)]
+use super::registers::RegisterIo;
 use super::{
-    clock_gating, falcon_imem,
+    clock_gating, falcon_dmem, falcon_imem,
     firmware_pack::{Pack, Record},
     firmware_signature,
     firmware_unpack::{self, Limits, Role, Workspace},
-    registers::RegisterIo,
 };
 use nv_rs_abi::NvStatus;
 
@@ -77,8 +78,6 @@ pub const TIMEOUT: NvStatus = NvStatus(0x65);
 pub const NO_ENGINE: NvStatus = NvStatus(0x40);
 /// Status _nv046026rm returns when the VPR is still enabled after the run.
 pub const VPR_STILL_ENABLED: NvStatus = NvStatus(0x40);
-/// Status of the DMEM writer for an empty or unaligned transfer.
-pub const DMEM_ARGUMENT: NvStatus = NvStatus(0x1f);
 /// Bit of the Load flags that makes _nv046026rm skip the VPR check.
 pub const LOAD_FLAG_SKIP_VPR_CHECK: u32 = 0x20;
 /// Length of the OBJMC engine list.
@@ -107,8 +106,6 @@ pub const BOOTVEC: u32 = 0x104;
 pub const DMACTL: u32 = 0x10c;
 pub const HWCFG1: u32 = 0x12c;
 pub const CPUCTL_ALIAS: u32 = 0x130;
-pub const DMEMC: u32 = 0x1c0;
-pub const DMEMD: u32 = 0x1c4;
 /// Register relative to `Falcon::base2` that _nv028445rm ors 0x80 into.
 pub const BASE2_24: u32 = 0x24;
 
@@ -621,20 +618,6 @@ pub fn falcon_slot_220<S: Io>(
     Ok(NvStatus::OK)
 }
 
-struct Relative<'a, S> {
-    io: &'a mut S,
-    base: u32,
-}
-
-impl<S: Io> RegisterIo for Relative<'_, S> {
-    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        self.io.read32(self.base.wrapping_add(offset))
-    }
-    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        self.io.write32(self.base.wrapping_add(offset), value)
-    }
-}
-
 /// _nv028523rm. An empty or unaligned transfer only logs in the original.
 pub(super) fn imem<S: Io>(
     io: &mut S,
@@ -643,7 +626,7 @@ pub(super) fn imem<S: Io>(
     transfer: falcon_imem::Transfer,
     max_words: u32,
 ) -> Result<(), Error> {
-    let mut relative = Relative {
+    let mut relative = falcon_imem::Relative {
         io,
         base: falcon.base,
     };
@@ -662,22 +645,14 @@ fn dmem<S: Io>(
     source: &[u8],
     bytes: u32,
 ) -> Result<NvStatus, Error> {
-    if bytes == 0 || destination & 3 != 0 {
-        return Ok(DMEM_ARGUMENT);
-    }
     let source = source.get(..bytes as usize).ok_or(Error::Layout)?;
-    wr(io, falcon, DMEMC, destination & 0xfffc | 0x0100_0000)?;
-    let (words, rest) = source.as_chunks::<4>();
-    for word in words {
-        wr(io, falcon, DMEMD, crate::le::idx::u32(word, 0))?;
-    }
-    if !rest.is_empty() {
-        let mut last = [0u8; 4];
-        crate::le::idx::put_u32(&mut last, 0, rd(io, falcon, DMEMD)?);
-        crate::le::idx::copy(&mut last[..rest.len()], rest);
-        wr(io, falcon, DMEMD, crate::le::idx::u32(&last, 0))?;
-    }
-    Ok(NvStatus::OK)
+    falcon_dmem::write(
+        io,
+        falcon_dmem::Port::plain(falcon.base),
+        destination,
+        source,
+    )
+    .map_err(Error::Provider)
 }
 
 /// The tag 0x18, 0x19 or 0x1a record: nine dwords.
@@ -745,11 +720,7 @@ pub fn direct_load<S: Io>(
     let status = dmem(io, falcon, 0, data_source, data_bytes)?;
     wr(io, falcon, BOOTVEC, 0)?;
     // Falcon+1c8, _nv028764rm.
-    if rd(io, falcon, CPUCTL)? & CPUCTL_ALIAS_EN != 0 {
-        wr(io, falcon, CPUCTL_ALIAS, CPUCTL_STARTCPU)?;
-    } else {
-        wr(io, falcon, CPUCTL, CPUCTL_STARTCPU)?;
-    }
+    super::falcon_cpu::start(io, falcon.base)?;
     falcon_slot_220(io, falcon, inputs, true)?;
     Ok(status)
 }

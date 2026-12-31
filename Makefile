@@ -146,6 +146,7 @@ check:
 	cd $(ROOT) && python3 tests/vm/test_connector_edid.py
 	cd $(ROOT) && python3 tests/vm/test_cuda12_workload_matrix.py
 	cd $(ROOT) && python3 tests/vm/test_desktop_crc.py
+	cd $(ROOT) && python3 tests/vm/test_desktop_dependencies.py
 	cd $(ROOT) && python3 tests/vm/test_desktop_guest_shutdown.py
 	cd $(ROOT) && python3 tests/vm/test_desktop_initramfs.py
 	cd $(ROOT) && python3 tests/vm/test_desktop_output_route.py
@@ -173,6 +174,7 @@ check:
 	cd $(ROOT) && python3 tests/vm/test_nvkms_boot_displays.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_connector_names.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_idle_base_channel.py
+	cd $(ROOT) && python3 tests/vm/test_nvkms_mode_description.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_mode_frequency.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_mode_image_size.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_static_routing.py
@@ -326,6 +328,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_supplied_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_cached_source_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_prom_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_gsp_vbios_extract_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_vbios_voltage_map_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_inforom_locate_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_pf_rom_linux_leaves_binary.py

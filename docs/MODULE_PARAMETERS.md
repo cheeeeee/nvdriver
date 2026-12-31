@@ -20,7 +20,7 @@ Key module parameters:
 - `v100_hbm_ndiv_map=""` *(optional, runtime-writable `0644`)*: Per-BDF GV100 HBM2 NDIV overrides (e.g. `v100_hbm_ndiv_map="0000:81:00.0=67,82:00.0=82"`), falling back to `v100_hbm_ndiv`.
 - `p100_hbm_ndiv=0` / `ga100_hbm_ndiv=0` *(opt-in, runtime-writable `0644`; plus `p100_hbm_ndiv_map` / `ga100_hbm_ndiv_map`)*: Multi-gen HBM2/HBM2e clock dividers for GP100 and GA100 (see `tools/hbm_gate.py`).
 - `gddr5x_timing_profile=0` *(opt-in, writable `0644`; plus per-BDF `gddr5x_timing_map`)*: GDDR5X memory timing profile for Pascal GP102/GP104. The driver reads both values during adapter bring-up; a sysfs write does not retune a running GPU.
-- `v100_p0_gpc_ndiv=511` *(default, runtime-writable `0644`, auto from VBIOS VPSTATE, capped at `172` / `1290 MHz` while NAFLL runs rigid open-loop `SW_OVERRIDE_NDIV`)*: GV100 dynamic P0 GPC NAFLL divider; writable live via `/sys/module/nvidia_rs/parameters/v100_p0_gpc_ndiv` (plus `v100_p0_gpc_ndiv_map` for per-BDF overrides, or automatic per-card calibration via [`nvdriver-tune`](AUTO_TUNE.md)). Explicit overrides such as `190` (`1425 MHz`) or `204` (`1530 MHz`) use PMU VOLT V/F scaling when `v100_pmu_volt=1`. The parameter always reads back the requested value; when the boot-voltage cap lowers a request, `dmesg` shows a `GV100 P0 GPC NDIV request capped` line with the requested and applied NDIV/MHz once per distinct capped request on each GPU (an uncapped request in between re-arms it) ([Issue #367](https://github.com/QuixiAI/nvdriver/issues/367)).
+- `v100_p0_gpc_ndiv=511` *(default, runtime-writable `0644`, auto from VBIOS VPSTATE, capped at `172` / `1290 MHz` while NAFLL runs rigid open-loop `SW_OVERRIDE_NDIV`)*: GV100 dynamic P0 GPC NAFLL divider; writable live via `/sys/module/nvidia_rs/parameters/v100_p0_gpc_ndiv` (plus `v100_p0_gpc_ndiv_map` for per-BDF overrides, or automatic per-card calibration via [`nvdriver-tune`](AUTO_TUNE.md)). Explicit overrides such as `190` (`1425 MHz`) or `204` (`1530 MHz`) use PMU VOLT V/F scaling when `v100_pmu_volt=1`. Above `172` the rail is also not below the V/F curve of the card plus 43.75 mV, if the PMU gave the speed fuse of the die, and the clock is lower where the rail does not carry that (SD-5031 in [STOCK_DIVERGENCES.md](STOCK_DIVERGENCES.md)). The parameter always reads back the requested value; when the rail limits a request, `dmesg` shows a `GV100 P0 GPC NDIV request capped` line with the requested and applied NDIV/MHz once per distinct capped request on each GPU (an uncapped request in between re-arms it) ([Issue #367](https://github.com/QuixiAI/nvdriver/issues/367)).
   Values above `172` are not stable on every board: on three V100-SXM2 cards (16 and 32 GB), dense LLM prefill faulted
   at `1425 MHz` and was clean at `1290 MHz`, and on one of them raising `v100_p0_volt_uv` to 900 mV did not help
   ([#1740](https://github.com/nvdriver/nvdriver/issues/1740)). A passing `nvdriver-tune` GPC probe does not show that a higher clock is stable.
@@ -44,8 +44,9 @@ Key module parameters:
 - `gp100_cold_post=0` *(opt-in, read-only `0400`, module-wide, needs `runtime_engines=1`)*: Start a Tesla P100 PCIe 16 GB (`10de:15f8`) that the system firmware did not initialize, from its own VBIOS, at its first open. A card that is already initialized is only read. A cold card must be in its exact power-on state; any other state, board or VBIOS layout is refused with `-ENODEV`, and the kernel log says so. One attempt per card and module load, and one more after a system sleep if the last one succeeded. See [Starting a Tesla P100 that no firmware initialized](INSTALL.md#starting-a-tesla-p100-that-no-firmware-initialized) for the log notes and for what to do after a failure.
 - `gp100_cold_fb=7` *(default, read-only `0400`, module-wide)*: Only on a P100 that `gp100_cold_post=1` started in this module load: set the memory-controller words that NVIDIA's driver sets at every start. Bit mask of three groups (`1`, `2`, `4`); `0` writes nothing, `128` only logs the words. A word with an unexpected value stops it before the first write, and the start goes on without it. On two cards, memory bandwidth was 477 GB/s without group `2` and 537 GB/s with it.
 - `gp100_signed_gr=0` *(opt-in, read-only `0400`, module-wide, needs `runtime_engines=1`)*: Look for the signed graphics firmware of driver 580.178.04 when a Tesla P100 PCIe 16 GB (`10de:15f8`) opens, and check it: `gp100.fw`, and `bl.bin` and `ucode_unload.bin` of linux-firmware's `nvidia/gp100/acr` ([INSTALL.md](INSTALL.md)). A file that is missing or not usable, or a record of `gp100.fw` that does not match its SHA-256, fails the open before the card is set up, and the kernel log names the file. This version does not start FECS and GPCCS yet. Other boards start as with `0`.
-- `ri_inforom=1` *(default; set `0` to disable, read-only `0444`, requires module reload)*: On Pascal boards other than the P100 PCIe 16 GB (`10de:15f8`), mounts the InfoROM that the VBIOS `RI` record locates for the OEM board info, image version and object version controls. Static stock disassembly [D]: `_nv005958rm` assigns OBJDCB slot `+0x100` to `_nv021800rm` before chip-tag branches; `_nv021800rm` reads the legacy DCB pointer at image `+0x36`; `_nv000063rm` reads the byte at that DCB header offset, `_nv000055rm` stores it, and `_nv000059rm` compares it with `0x3f` before the InfoROM SPI setup path. The mount applies that version threshold. The Pascal image corpus has 347/354 DCB versions at 0x41 and 7/354 at 0x40 [I/corpus], based on vbios-lab's DCB decoder at image `+0x36`; this is corpus context, not stock execution evidence. The low-offset floor and bounded-read refusals are nvdriver fail-closed choices; stock behavior for absent, malformed, or truncated DCB data is not established. When `NV_PMC_BOOT_0` differs from the value read at PCI probe, the mount also refuses (stock's lost-GPU signal); it refuses a `NV_PMC_BOOT_1` PRI fault (stricter than stock), and it refuses when bits 17:16 of `NV_PMC_BOOT_1` are 1, where stock reads a VF register that this driver does not model (stock may mount there). The area must also be 128-byte aligned, 256 bytes to 64 KiB long and inside the 1 MiB PROM window, the existing reader's bounds. A successfully mounted filesystem is reused across runtime reactivation, matching stock's retained `OBJINFOROM` mount across ordinary unload/load; failed first mounts remain unpublished and can be retried on a later activation. GPU removal unpublishes the facts of the GPU ID. After the runtime worker has stopped, it releases the slot that the removed PCI function owns. The GPU ID does not contain the PCI function: if two functions with one ID are bound, the removal of one also removes the facts of the other, and the slot of the other stays claimed until that function is removed. P100 uses the same slot lifetime while retaining its existing magic scan. SPI flag/device construction failures remain unmodelled.
+- `ri_inforom=1` *(default; set `0` to disable, read-only `0444`, requires module reload)*: On Maxwell and Pascal boards other than the P100 PCIe 16 GB (`10de:15f8`), mounts the InfoROM that the VBIOS `RI` record locates for the OEM board info, image version and object version controls. Static stock disassembly [D]: `_nv005958rm` assigns OBJDCB slot `+0x100` to `_nv021800rm` before chip-tag branches; `_nv021800rm` reads the legacy DCB pointer at image `+0x36`; `_nv000063rm` reads the byte at that DCB header offset, `_nv000055rm` stores it, and `_nv000059rm` compares it with `0x3f` before the InfoROM SPI setup path. The mount applies that version threshold. The Pascal image corpus has 347/354 DCB versions at 0x41 and 7/354 at 0x40 [I/corpus], based on vbios-lab's DCB decoder at image `+0x36`; this is corpus context, not stock execution evidence. The low-offset floor and bounded-read refusals are nvdriver fail-closed choices; stock behavior for absent, malformed, or truncated DCB data is not established. When `NV_PMC_BOOT_0` differs from the value read at PCI probe, the mount also refuses (stock's lost-GPU signal); it refuses a `NV_PMC_BOOT_1` PRI fault (stricter than stock), and it refuses when bits 17:16 of `NV_PMC_BOOT_1` are 1, where stock reads a VF register that this driver does not model (stock may mount there). The area must also be 128-byte aligned, 256 bytes to 64 KiB long and inside the 1 MiB PROM window, the existing reader's bounds. A successfully mounted filesystem is reused across runtime reactivation, matching stock's retained `OBJINFOROM` mount across ordinary unload/load; failed first mounts remain unpublished and can be retried on a later activation. GPU removal unpublishes the facts of the GPU ID. After the runtime worker has stopped, it releases the slot that the removed PCI function owns. The GPU ID does not contain the PCI function: if two functions with one ID are bound, the removal of one also removes the facts of the other, and the slot of the other stays claimed until that function is removed. P100 uses the same slot lifetime while retaining its existing magic scan. SPI flag/device construction failures remain unmodelled.
 - `unlock_ada_tensor=0` *(alias `unlock_tensor_fp32_acc=0`, opt-in)*: Multi-gen SM Speed-Select FP32-accumulate Tensor Core unlock (PLM-guarded).
+- `unlock_ada_tpc=0` *(opt-in, read-only `0444`, experimental, requires `ga10x_gsp=1`; plus `ada_tpc_drop_ms=335`, where `0` selects the default `335` ms, `1..49` clamp to `50` ms, and values above `1000` clamp to `1000` ms)*: Ada Lovelace (`AD102`–`AD107`) pre-GSP `RECONF`-cut TPC reactivation via a 3-phase `GPC_OVR` (`0x820a40+4g`) handoff across GSP-RM boot on the `ga10x_gsp=1` path (Phase 1 arm before booter load, Phase 2 drop to stock `ada_tpc_drop_ms` ms after the `WPR_ALLOW_READ`/`WPR_ALLOW_WRITE` `T_gsp` anchor so signed SEC2 `AHESASC` sees stock fuses, Phase 3 restore 1 ms after WPR1 lock bit `0x80`; `ga10x_gsp=0` does not run the probe or handoff). Clean-room PLM-guarded: never ships or runs HS-Falcon/UEFI exploits and performs zero writes unless `RECONFIG_PLM` (`0x8200d8`) already allows CPU Level-0 writes (e.g., via an external pre-boot UEFI tool). Strictly excludes `OPT_TPC_GPCn_DEFECTIVE`, `OPT_TPC_GPCn_DISABLE_CP`, `OPT_TPC_GPCn_DISABLE`, `CTRL_OPT_TPC_GPC`, whole-GPC disables, and out-of-width/unreadable slots; never touches L2 cache or fused-off GPCs. On any boot-time readback mismatch, timeout, or bus error, the driver performs a readback-verified attempt to restore stock `GPC_OVR` and retains any unverified targets for one retry after GSP and SEC2 falcons halt on unload; unload performs a single readback-verified restoration attempt before teardown drops the handoff state, so if that unload attempt fails, `GPC_OVR` can remain unverified or modified until a cold power cycle. Volatile across cold power cycles and D3cold/RTD3; absence of defect flags does not guarantee stability. With `unlock_ada_tpc=0` (and `ga10x_gsp=1`), only a zero-write read-only diagnostic probe runs on Ada GPUs.
 - `dyn_bar1_p2p=1` *(default)*: Enables Dynamic BAR1 P2P (`RMDynBar1P2PEnable=1` + `RMDisableFeatureDisablement=1` + `RMForceP2PType=2`) in the GSP-RM registry alongside `EnableResizableBar=1`. `RMForceP2PType=2` is NVIDIA's `NVLINK` P2P type (`nvrm_registry.h`: 1 PCIe, 2 NVLink, 3 C2C), not a BAR1 setting; stock reads that key in its CPU-side RM only, so what GSP-RM does with it is not known.
 - `unpriv_profiling=1` *(default)*: Allows non-root CUPTI / `ncu` / `nsys` hardware performance counters (`RMRestrictProfilingToAdminUsers=0`).
 - `disable_ecc=0` *(opt-in)*: Zero-reboot ECC disable toggle across RMAPI, UVM, and GSP-RM without flashing InfoROM. On a GV100 it changes only what NVML, other RM clients and UVM are told: the card keeps its ECC mode. After a system or runtime resume, or a PCIe error, only UVM is still told that ECC is off (SD-113).
@@ -58,7 +59,14 @@ Key module parameters:
 - `vram_limit_mb=0` *(opt-in)*: Caps exposed VRAM size in MiB (useful for testing or isolating bad memory regions).
 - `v100_internal_vram_mb=0` *(default, read-only `0444`, requires module reload)*: GV100/V100 top-of-VRAM region kept for the driver's own page tables, instance blocks, runlists, and GR contexts, in MiB (`0` = automatic stock-aligned FB-scaled reserve `212 MiB + ceil(FB / 512)` rounded up to an even MiB: `276 MiB` on 32 GiB and `244 MiB` on 16 GiB; explicit non-zero values are clamped to `192..1024` and rounded up to an even MiB, e.g. `512` restores the historical 512 MiB layout while `192` trims the reserve to the floor, returning +84 MiB on 32 GiB vs automatic `276 MiB`; ignored when `vram_limit_mb` clamps below 1 GiB). Bring-up notes `0x4957_0001` / `0x4957_0002` log the allocator window size excluding the 48 MiB top guard (`effective_reserve - 48 MiB`, e.g. `228 MiB` at default `276 MiB` on 32 GiB, `196 MiB` at default `244 MiB` on 16 GiB, `464 MiB` at explicit `512`) and bump-cursor usage in KiB at activate/deactivate.
 - `idle_pstate=1` *(default, runtime-writable `0644`; plus `idle_pstate_delay_s=5`, `idle_pstate_gpc_khz=0`)*: Built-in headless idle P-state governor (steps GPC & LOGIC rail to P8 `300 MHz / 650 mV` after `idle_pstate_delay_s` and wakes immediately on activity).
-- `hwmon_poll_ms` *(runtime-writable `0644`)*: Cache TTL in ms for on-demand GSP-RM `hwmon` telemetry polling.
+- `hwmon_poll_ms` *(default `500`, runtime-writable `0644`)* sets the minimum interval in ms between on-demand
+  `hwmon` polls. `0` disables active polls and the RUSD observer. While the RUSD provider is live, the observer polls
+  at intervals of at most 500 ms and stops at the first tick five seconds or more after the last refresh-capable
+  sysfs read. A read resumes observation when the provider is available. If a sample's age cannot be established
+  after a gap, the read can return `ENODATA` until a fresh measurement arrives. GSP-RM collection into the buffer
+  continues independently of host polling. On Quadro GV100 and Tesla V100 PCIe 16 GiB, `temp1_input` (die),
+  `temp3_input` (HBM2) and `power1_input` through `power3_input` read only the runtime worker cache.
+  Samples expire 2,000 ms after acquisition regardless of this setting. A read never starts the worker or requests a sample.
 - `gsp_abi=620` *(default)*: Selects R620 MCTP+NVDM framing (`580` for `580.178.04` compat). In auto mode the separate GSP path reports `620.85.02` to userspace and probes compatible `620.70.06`, `620.73.04`, or `620.85.02` firmware in that order; the default GA10x path uses R580 firmware. See [GSP firmware](GSP_FIRMWARE.md).
 - With `driver_version=auto` and `strict_version_check=0` *(defaults)*, each open file keeps the version it negotiates. Files that skip negotiation use a shared fallback that tracks the most recently negotiated version.
   On hosts with mixed userspace versions, running a 620-series `nvidia-smi` can therefore change the version seen by a later 580-series CUDA process and cause `cuInit` to fail with error 803 ([#1581](https://github.com/nvdriver/nvdriver/issues/1581)).
@@ -75,13 +83,82 @@ Key module parameters:
 Every GPU exposes a Linux `hwmon` sensor node (`name = nvdriver`) readable by `lm-sensors`, `btop`, `nvtop`, and Prometheus `node_exporter`. GV100 clocks can be adjusted live without reloading `nvidia_rs.ko`:
 
 ```sh
-# Read live per-GPU sensors directly from sysfs (no libnvidia-ml.so required)
+# Report board power in microwatts from each nvdriver hwmon node.
 for h in /sys/class/hwmon/hwmon*; do
-  [ "$(cat "$h/name" 2>/dev/null)" = "nvdriver" ] && \
-    echo "$h: $(( $(cat $h/temp1_input)/1000 ))C $(( $(cat $h/power1_average)/1000000 ))W gpc=$(cat $h/gpc_clock_mhz)MHz mem=$(cat $h/mem_clock_mhz)MHz util=$(cat $h/gpu_util_pct)%"
+  [ "$(cat "$h/name" 2>/dev/null)" = nvdriver ] || continue
+  if [ -e "$h/power1_input" ]; then
+    field=power1_input
+    source=instantaneous
+  else
+    field=power1_average
+    source=legacy_unqualified
+  fi
+  value=$(cat "$h/$field" 2>/dev/null) || value=
+  case "$value" in
+    ''|*[!0-9]*) value=unavailable ;;
+  esac
+  printf '%s power_uw=%s power_source=%s\n' "$h" "$value" "$source"
 done
+```
 
+The tuner, GDDR5X VRAM gate and GA10x guest check prefer instantaneous `power1_input` in µW. They select
+`power1_average` only when reading `power1_input` returns `ENOENT`. A missing sample (`ENODATA`), a permission
+error or a malformed reading leaves a gap. Older drivers can serve a single sample under `power1_average`,
+so the tools label that statistic `legacy_unqualified`. A windowed average requires a verified averaging window.
+
+The GDDR5X VRAM gate records the available raw filenames in `hwmon_before` and `hwmon_after` with a
+`power_source` label. These observations are diagnostic. The guest GA10x hwmon check requires a positive board
+power observation at or below 2 kW, a positive reported cap, and the existing thermal comparison. An expired,
+unreadable, or malformed `power1_input` fails that check when the attribute exists.
+
+On Quadro GV100 and Tesla V100 PCIe 16 GiB, `temp1_max` and `temp1_crit` report the board's
+slowdown and shutdown thresholds in millidegrees Celsius on the average die temperature scale.
+The worker publishes both from the validated VBIOS policy and event registers read during activation.
+Reads use the saved limits for that runtime at either polling setting. The files return `ENODATA`
+until a valid pair is published and after the worker retires or the device is lost.
+
+On those boards, `temp2_input` reports the calibrated maximum GPU temperature in millidegrees
+Celsius and `temp2_label` reads `hotspot`. The runtime worker reads TSENSE provider 6 once per tick.
+`temp1_max_alarm` reads the enabled THERMAL_1 comparator level when that event supplies the unique
+minimum behind `temp1_max`. It returns 0 for a clear or disabled comparator. Both channels
+read from the worker cache and return `ENODATA` when their samples are unavailable. The board
+profiles have no verified status for the dedicated shutdown or HBM2 critical threshold, so
+`temp1_crit_alarm` and `temp3_crit` are absent.
+
+```sh
 # Tune GV100 GPC NAFLL clock live (takes effect within 1 s, no reload)
 echo 160 | sudo tee /sys/module/nvidia_rs/parameters/v100_p0_gpc_ndiv   # 1200 MHz
 echo 172 | sudo tee /sys/module/nvidia_rs/parameters/v100_p0_gpc_ndiv   # 1290 MHz
 ```
+
+### PCIe GV100 board and rail power
+
+On Quadro GV100 (`10de:1dba`) and Tesla V100 PCIe 16 GiB (`10de:1db4`), the runtime worker
+publishes three read-only inputs in µW from the same PMU COPY_OUT at startup and on subsequent ticks.
+
+| Attribute | Label | COPY_OUT source |
+| --- | --- | --- |
+| `power1_input` | — | Board total, channel 0 |
+| `power2_input` | `pcie_slot_12v` | PCIe slot, channel 3 |
+| `power3_input` | `external_12v` | Auxiliary 12 V subtotal, channel 6 |
+
+Reads return `ENODATA` until the worker is ready, on a failed or expired sample, after a confirmed
+PMU halt or when the runtime retires. A measured zero is valid. The CPU INA3221 fallback does
+not populate these files. The two rail inputs also require a matching VBIOS sensor layout,
+polling mask, three 5 mΩ shunts and verified sum relationships. Each rail can be unavailable
+independently. The external subtotal includes both auxiliary shunts. Both reference boards have
+one board-side auxiliary socket, and the port-to-pin wiring remains unverified. The slot and
+external readings sum to board power within one complete acquisition. Separate reads can cross
+acquisitions. The opt-in current and voltage pin channels are independent.
+
+On these two boards, `power1_average` remains present and returns `ENODATA` because the
+averaging window is unknown. Other providers retain their legacy behavior.
+
+`energy1_input` is absent. For NVML compatibility, RM control `0x2080a613` reports a
+worker-lifetime estimate in millijoules. The estimate skips gaps longer than one second.
+See [SD-3278](STOCK_DIVERGENCES.md#sd-3278-gv100-and-legacy-maxwellpascal-energy-counter-0x2080a613-integrates-runtime-worker-power-readings-instead-of-reading-pmu-energy-channels).
+
+`power1_cap` reports the configured override or VBIOS/default target in µW. The GV100 governor
+can use a lower per-tick target derived from input and memory power limits. Both the read-only
+hwmon cap and the replacement RM limit reply stay at the configured target during those reductions.
+See the [GV100 PCIe power qualification](../tests/offline/fixtures/power_provenance.md#live-pcie-gv100-power-qualification).

@@ -10,6 +10,13 @@ struct pci_dev;
 struct nv_rs_gpu_owner;
 struct nv_rs_pci;
 
+/* A PCIe port above a GPU, all zero when there is none. `id` has the format of a GPU id.
+ * Mirrors `PciePort` in src/nvidia/src/rmapi/gpu.rs. */
+struct nv_rs_pcie_port {
+    u16 vendor, device;
+    u32 id;
+};
+
 /* Bus-agnostic GPU identity and BAR/IRQ descriptor for PCIe or SoC platform GPUs. */
 struct nv_rs_rmapi_gpu_desc {
     struct device *dev;
@@ -35,6 +42,8 @@ struct nv_rs_rmapi_gpu_desc {
     /* PDB_PROP_GPU_PRIMARY_DEVICE: the boot VGA device or the GPU of a firmware framebuffer console
      * (bit 0 of nv_rs_rmapi_gpu.reserved, the BOOT_MASTER bit of the GPU id info). */
     u8 primary;
+    /* The port above the GPU and the port above that one. */
+    struct nv_rs_pcie_port ports[2];
     int (*read32)(void *cookie, u64 offset, u32 *value);
     void (*release)(void *cookie);
     void *cookie;
@@ -53,8 +62,12 @@ u64 nv_rs_rmapi_console_size(struct pci_dev *pdev);
 int nv_rs_rmapi_node_init(void);
 void nv_rs_rmapi_node_exit(void);
 void nv_rs_rmapi_stop_backing_reclaim(void);
-/* Query after RM node initialization, before publishing UVM compatibility names. */
+/* Load state, valid from RM node initialization through PCI driver unregister. */
 bool nv_rs_rmapi_owns_standard_nodes(void);
+const char *nv_rs_rmapi_selected_profile(void);
+bool nv_rs_rmapi_owns_nvidia_procfs(void);
+/* The same configured version check used by the RM open paths. */
+bool nv_rs_rmapi_driver_version_supported(void);
 /* Initial devtmpfs mode derived from NVreg_DeviceFile{Mode,UID,GID} (#1955). */
 u16 nv_rs_device_file_initial_mode(void);
 /* The class of the nodes that are not misc devices ("nvidia-rs-compat"), with that initial mode. */
@@ -83,6 +96,21 @@ int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner);
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot);
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
+struct nv_rs_client_vram_snapshot {
+    u64 revision;
+    u64 effective_total;
+    u64 heap_total;
+    u64 heap_free;
+    u64 largest_free;
+};
+/* Reads saved counts only. Call with a pinned PCI owner and validate the same
+ * ready runtime around the read. No wake, RM mutex, or cleanup on this path. */
+int nv_rs_rmapi_read_client_vram(u32 minor, u64 pci_generation,
+                                struct nv_rs_client_vram_snapshot *out);
+u64 nv_rs_rmapi_bar1_sample_begin(const struct nv_rs_gpu_owner *owner);
+/* A NULL value retires the ticket. A value of zero is a verified empty prefix. */
+void nv_rs_rmapi_bar1_sample_update(u64 ticket, const u64 *verified_bytes);
+int nv_rs_rmapi_read_bar1_static_bytes(const struct nv_rs_gpu_owner *owner, u64 *bytes);
 void nv_rs_rmapi_node_release_power_slot(u32 gpu_id);
 void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci);
 #ifndef NV_RS_PCI_TEST_EDU
@@ -162,6 +190,7 @@ void nv_rs_rmapi_set_laptop_tgp_status(u32 gpu_id, u8 state, u32 applied_mw, u32
 void nv_rs_rmapi_set_tensor_fp32_rate(u32 gpu_id, u8 rate);
 void nv_rs_rmapi_set_gcx_support(u32 gpu_id, bool gc6, bool gcoff);
 void nv_rs_rmapi_set_rtd3_enabled(u32 gpu_id, bool enabled);
+void nv_rs_rmapi_hwmon_registered(u32 gpu_id);
 u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code);
 void nv_rs_gv100_irq_diag_log(u32 gpu_id, u32 kind, u32 a, u32 b, u32 c, u32 d);
 u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor);

@@ -172,7 +172,9 @@ VRAM allocation fails. It defaults to off. `NVreg_GTTsize` limits these pages
 across GPUs and clients in MiB (0 adds no limit beyond the system-memory budget).
 Aliases and live mappings retain the charge until the backing is destroyed.
 This requires 4 KiB host pages. Fixed, display, explicitly contiguous and
-compression-required requests keep their original failure status.
+compression-required requests keep their original failure status. A grant
+that spilled is refused as a display channel's image (`docs/STOCK_DIVERGENCES.md`
+SD-4791).
 
 The host regression `gtt_spills_only_relocatable_local_memory_after_exhaustion`
 exercises RM allocation, CPU and GPU mapping dispatch and release with mock backends.
@@ -189,7 +191,7 @@ RM tries one unmapped, unaliased victim across clients and retries the grant
 once after a completed copy to coherent host memory. Before the first RM map
 (`NVOS46`), each tracked displaced grant can return to its original extent if still
 free. While CUDA maps a grant, which goes through UVM, it returns only with
-`gtt_evict_mapped=1`, and not on GV100 or on Ampere and later. Once CUDA has
+`gtt_evict_mapped=1`, and not on GV100, GA100, Ada and later. Once CUDA has
 unmapped it, the next RM map can return it again, with `gtt_evict=1` alone too.
 CPU mappings, exports and aliases cancel only that grant's opportunity. Active mappings
 are not migrated. A grant that is in system memory, spilled or displaced, cannot become the USERD of a new channel: the
@@ -199,8 +201,9 @@ with identical bytes ([#618](https://github.com/nvdriver/nvdriver/issues/618), b
 `gtt_evict_mapped=1` on top of both (GPUs with GSP firmware) also moves CUDA
 memory that programs other than the requesting one have mapped: their channels
 are stopped, the memory is copied, the page table entries are written again and
-the channels continue. On Ampere and later nothing moves yet: whether a program is
-idle cannot be read there. Moved memory, also what `gtt_evict=1` moved before it was
+the channels continue. On GA100, Ada and later nothing moves yet: which status bit shows
+that a program works is not measured there. On GA10x it is, and moves ran on one
+RTX 3080 Ti Laptop (GA103, 580.178.04 firmware). Moved memory, also what `gtt_evict=1` moved before it was
 mapped, returns once its program works again and its old place in video memory is
 free; after a failed try it stays in system
 memory. Both ran on one RTX 2080 with 580.178.04
