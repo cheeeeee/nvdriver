@@ -2025,6 +2025,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if st != status::OK {
             return st;
         }
+        let gpu_id = self.classes.find(client, parent).map_or(0, |p| p.gpu_id);
         let entry_st = self
             .classes
             .insert_gsp_placeholder(client, handle, parent, class);
@@ -2042,6 +2043,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let _ = self.server.free(caller, client, handle, &mut bound);
             return entry_st;
         }
+        self.server.set_gsp_placeholder_gpu(client, handle, gpu_id);
         self.server.clear_policy_only(client, parent);
         self.record_client_object_gpus(client, handle);
         status::OK
@@ -15509,6 +15511,32 @@ mod version_negotiation_tests {
             node.mirror_gsp_placeholder(&src_caller, src_client, tsg, ch, 0xc76f),
             status::OK
         );
+        // Second device mirror holding only placeholder children must be removed completely
+        // on teardown so a same-handle recreate starts fresh without staying retired.
+        let dev_ph = 0x0080_0691u32;
+        let tsg_ph = 0x6c03_0690u32;
+        let ch_ph = 0x6f03_0690u32;
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            dev_ph,
+            src_client,
+            Kind::Device,
+            gpu_id,
+            0,
+        );
+        assert_eq!(
+            node.ensure_server_device_mode(&src_caller, src_client, dev_ph, false),
+            Ok(true)
+        );
+        assert_eq!(
+            node.mirror_gsp_placeholder(&src_caller, src_client, dev_ph, tsg_ph, 0xa06c),
+            status::OK
+        );
+        assert_eq!(
+            node.mirror_gsp_placeholder(&src_caller, src_client, tsg_ph, ch_ph, 0xc76f),
+            status::OK
+        );
         let mut native_child = 0x0002_0690u32;
         node.server
             .import_resource(
@@ -15564,12 +15592,49 @@ mod version_negotiation_tests {
 
         node.retire_gsp_gpu_except(gpu_id, |_, _| false);
 
-        // GSP placeholders must be retired from `GpuClasses`; the retained device mirror
-        // stays only as a retired structural parent for the live native child.
+        // GSP placeholders must be retired from both `GpuClasses` and `Server`; the device
+        // with only placeholder children is removed completely so recreate works, while the
+        // device with a genuine native child stays retired as its structural parent.
         assert!(node.classes.find(src_client, tsg).is_none());
         assert!(node.classes.find(src_client, ch).is_none());
+        assert!(node.server.object(src_client, tsg).is_none());
+        assert!(node.server.object(src_client, ch).is_none());
+        assert!(node.classes.find(src_client, dev_ph).is_none());
+        assert!(node.classes.find(src_client, tsg_ph).is_none());
+        assert!(node.classes.find(src_client, ch_ph).is_none());
+        assert!(node.server.object(src_client, dev_ph).is_none());
+        assert!(node.server.object(src_client, tsg_ph).is_none());
+        assert!(node.server.object(src_client, ch_ph).is_none());
         assert!(node.classes.find(src_client, native_child).is_some());
         assert!(node.server.is_mirror_session_retired(src_client, dev));
+
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            dev_ph,
+            src_client,
+            Kind::Device,
+            gpu_id,
+            0,
+        );
+        assert_eq!(
+            node.ensure_server_device_mode(&src_caller, src_client, dev_ph, false),
+            Ok(true)
+        );
+        assert!(!node.server.is_mirror_session_retired(src_client, dev_ph));
+        assert_eq!(
+            node.mirror_gsp_placeholder(&src_caller, src_client, dev_ph, tsg_ph, 0xa06c),
+            status::OK
+        );
+        let ph_share = share_req(
+            src_client,
+            dev_ph,
+            dst_client,
+            client::ACCESS_DUP_OBJECT,
+            client::SHARE_TYPE_CLIENT,
+            0,
+        );
+        assert_eq!(node.share_object(&src_caller, &ph_share), status::OK);
 
         // Retired device mirrors cannot host new mirrors, placeholders, or duplicates.
         assert_eq!(

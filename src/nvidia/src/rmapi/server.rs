@@ -2511,8 +2511,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.remove_mirror_leaf_if(client, handle, |res| res.policy_only)
     }
 
-    /// Removes all leaf firmware-only mirrors tagged with `gpu_id` for non-skipped clients,
-    /// including orphaned mirrors whose `GpuClasses` entry has already been removed.
+    /// Removes all leaf firmware-only and GSP placeholder mirrors tagged with `gpu_id` for
+    /// non-skipped clients, including orphaned mirrors whose `GpuClasses` entry was removed.
     pub(crate) fn remove_firmware_only_mirror_leaves_on_gpu(
         &mut self,
         gpu_id: u32,
@@ -2523,7 +2523,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             let Some((client, _)) = self.resources[slot]
                 .as_ref()
                 .filter(|res| {
-                    res.firmware_only_mirror && res.mirror_gpu_id == gpu_id && res.child_count == 0
+                    (res.firmware_only_mirror || res.gsp_placeholder)
+                        && res.mirror_gpu_id == gpu_id
+                        && res.child_count == 0
                 })
                 .map(|res| (res.client, res.handle))
             else {
@@ -3276,6 +3278,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         res.gsp_placeholder = true;
         self.insert_resource_at(slot, res, false);
         status::OK
+    }
+
+    pub(crate) fn set_gsp_placeholder_gpu(&mut self, client: u32, handle: u32, gpu_id: u32) {
+        if let Some(slot) = self.live_resource_slot(client, handle) {
+            if let Some(res) = self.resources[slot]
+                .as_mut()
+                .filter(|res| res.gsp_placeholder)
+            {
+                res.mirror_gpu_id = gpu_id;
+            }
+        }
     }
 
     /// A free slot for a new resource, with room in the pending-free list for as many entries as the resource table
