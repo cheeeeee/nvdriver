@@ -10003,6 +10003,25 @@ impl<'a> From<&'a VideoRegion> for (&'a VideoRegion, bool) {
     }
 }
 
+pub fn release_subdevice_state(gpu: &mut GpuFacts, entry: &Entry) {
+    if gpu.props.compute_reservation == entry.client {
+        gpu.props.compute_reservation = 0;
+    }
+    // subdeviceDestruct: reclaim any resource locks (`0x20808163`) held by this
+    // subdevice so crashed/killed encoders cannot permanently leak NVENC slots.
+    for kind in 0..entry.resource_locks.len() {
+        gpu.props.resource_locks[kind] =
+            gpu.props.resource_locks[kind].saturating_sub(entry.resource_locks[kind]);
+    }
+    // subdeviceDestruct: its watchdog requests are released.
+    let mut requests = entry.watchdog;
+    kernel_rc::change_state(
+        &mut gpu.props.watchdog,
+        &mut requests,
+        kernel_rc::OP_CLIENT_DESTRUCTION,
+    );
+}
+
 impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// Allocates video memory and zeroes every extent before anyone can map it: class 0x40
     /// and the modeset scanout fallback (which user space maps through a DRM GEM object).
@@ -14680,7 +14699,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// Releases a removed semaphore surface handle: drops its alias and export pins, removes
     /// handle-scoped waiters, cancels its kernel event, and decrements the shared surface refcount.
     #[inline(never)]
-    fn release_semsurf_object(
+    pub fn release_semsurf_object(
         &mut self,
         entry: &Entry,
         owner: u32,
@@ -19602,22 +19621,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         // subdevices on that GPU.
         if entry.kind == Kind::Subdevice {
             if let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) {
-                if gpu.props.compute_reservation == object.client {
-                    gpu.props.compute_reservation = 0;
-                }
-                // subdeviceDestruct: reclaim any resource locks (`0x20808163`) held by this
-                // subdevice so crashed/killed encoders cannot permanently leak NVENC slots.
-                for kind in 0..entry.resource_locks.len() {
-                    gpu.props.resource_locks[kind] =
-                        gpu.props.resource_locks[kind].saturating_sub(entry.resource_locks[kind]);
-                }
-                // subdeviceDestruct: its watchdog requests are released.
-                let mut requests = entry.watchdog;
-                kernel_rc::change_state(
-                    &mut gpu.props.watchdog,
-                    &mut requests,
-                    kernel_rc::OP_CLIENT_DESTRUCTION,
-                );
+                release_subdevice_state(gpu, &entry);
             }
         }
     }

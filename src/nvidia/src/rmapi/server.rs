@@ -1453,9 +1453,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.client_owned_by(src_client, caller)
             || (dup && (caller.admin || same_process))
             || (!suspended
-                && self.active_shared_rights(src_client, src_slot, |p| {
-                    self.share_callback(source, src_client, dst, caller, same_device, p)
-                }) & right
+                && self.active_shared_rights_opt(
+                    src_client,
+                    src_slot,
+                    src_handle,
+                    parent_of,
+                    |p| self.share_callback(source, src_client, dst, caller, same_device, p),
+                ) & right
                     != 0)
     }
     /// The share callback the source object's class takes (`resShareCallback` of an RsResource): the
@@ -1573,15 +1577,55 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             .filter(move |e| e.slot == slot)
             .map(|e| e.policy)
     }
-    /// The rights the active list of the resource in `slot` of `src_client` shares with a caller that `matches`
-    /// selects ([`client::shared_rights`]).
-    fn active_shared_rights(
+    /// Resolves the active share list for `(client, handle)` following `parent_of` when
+    /// provided (covering unmirrored class-only handles and diverged `Server` mirrors), else
+    /// walking `Server::parent` links via [`Self::active_share_list`].
+    fn resolve_active_share_list_opt(
+        &self,
+        client: u32,
+        slot: Option<usize>,
+        handle: u32,
+        parent_of: Option<&impl Fn(u32, u32) -> Option<u32>>,
+    ) -> ActiveShareList {
+        if let Some(s) = slot {
+            if self.resources[s].as_ref().is_some_and(|r| r.share_modified) {
+                return ActiveShareList::Resource(s);
+            }
+        }
+        let Some(resolver) = parent_of else {
+            return self.active_share_list(slot);
+        };
+        let mut cur = handle;
+        for _ in 0..=MAX_RESOURCE_DEPTH {
+            if cur == 0 || cur == client {
+                return ActiveShareList::Client;
+            }
+            if let Some(s) = self.resource_slot(client, cur) {
+                if self.resources[s].as_ref().is_some_and(|r| r.share_modified) {
+                    return ActiveShareList::Resource(s);
+                }
+            }
+            let Ok(parent) = self.effective_policy_parent(client, cur, resolver) else {
+                return ActiveShareList::Client;
+            };
+            if parent == cur {
+                return ActiveShareList::Client;
+            }
+            cur = parent;
+        }
+        ActiveShareList::Client
+    }
+    /// The rights the active list of `(src_client, src_handle)` shares with a caller that
+    /// `matches` selects ([`client::shared_rights`]), resolving ancestor policies via `parent_of`.
+    fn active_shared_rights_opt(
         &self,
         src_client: u32,
         slot: Option<usize>,
+        src_handle: u32,
+        parent_of: Option<&impl Fn(u32, u32) -> Option<u32>>,
         matches: impl Fn(&SharePolicy) -> bool,
     ) -> u32 {
-        match self.active_share_list(slot) {
+        match self.resolve_active_share_list_opt(src_client, slot, src_handle, parent_of) {
             ActiveShareList::Resource(s) => {
                 client::shared_rights(self.resource_share_policies(s), matches)
             }
@@ -2110,6 +2154,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             if self.is_share_suspended(client, cur) {
                 return true;
             }
+            if self
+                .resource_slot(client, cur)
+                .and_then(|s| self.resources[s].as_ref())
+                .is_some_and(|r| r.invalidated)
+            {
+                return true;
+            }
             let Ok(parent) = self.effective_policy_parent_opt(client, cur, parent_of) else {
                 // Only when no ancestry resolver was supplied (e.g. `may_dup_from`) may an
                 // unmirrored handle terminate at step 0; a supplied resolver returning `None`
@@ -2216,8 +2267,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// When the resource was still inheriting (`!share_modified`), copies `REQUIRE` entries
     /// from its active list first; falls back to client-wide overflow suspension on OOM.
     #[inline(never)]
-    fn suspend_resource_policies(&mut self, client: u32, slot: usize) {
-        let Some(was_modified) = self.resources[slot].as_ref().map(|r| r.share_modified) else {
+    fn suspend_resource_policies(
+        &mut self,
+        client: u32,
+        slot: usize,
+        parent_of: Option<&impl Fn(u32, u32) -> Option<u32>>,
+    ) {
+        let Some((handle, was_modified)) = self.resources[slot]
+            .as_ref()
+            .map(|r| (r.handle, r.share_modified))
+        else {
             return;
         };
         if was_modified {
@@ -2231,7 +2290,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 }
             }
         } else {
-            let active = self.active_share_list(Some(slot));
+            let active = self.resolve_active_share_list_opt(client, Some(slot), handle, parent_of);
             let mut req_len = 0usize;
             self.for_each_share_policy(client, active, |p| {
                 if p.action & client::SHARE_ACTION_REQUIRE != 0 {
@@ -2325,7 +2384,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         parent_of: Option<&impl Fn(u32, u32) -> Option<u32>>,
     ) {
         if let Some(slot) = self.resource_slot(client, handle) {
-            self.suspend_resource_policies(client, slot);
+            self.suspend_resource_policies(client, slot, parent_of);
         }
         for idx in 0..self.resources.len() {
             let Some((r_client, r_handle)) =
@@ -2355,7 +2414,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 cur = parent;
             }
             if is_descendant {
-                self.suspend_resource_policies(client, idx);
+                self.suspend_resource_policies(client, idx, parent_of);
             }
         }
         self.record_share_suspended(client, handle);
@@ -2375,7 +2434,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 .as_ref()
                 .is_some_and(|r| r.client == client)
             {
-                self.suspend_resource_policies(client, idx);
+                self.suspend_resource_policies(client, idx, None::<&fn(u32, u32) -> Option<u32>>);
             }
         }
         if let Some(slot) = self.client_slot(client) {
@@ -2623,6 +2682,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             if self.is_share_suspended(client, cur) {
                 return true;
             }
+            if self
+                .resource_slot(client, cur)
+                .and_then(|s| self.resources[s].as_ref())
+                .is_some_and(|r| r.invalidated)
+            {
+                return true;
+            }
             let Ok(parent) = self.effective_policy_parent(client, cur, parent_of) else {
                 return true;
             };
@@ -2751,7 +2817,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         };
         let suspended = self.is_share_chain_suspended_with(client, handle, &parent_of);
         let explicit_suspended = self.has_explicit_suspended_ancestor(client, handle, &parent_of);
-        self.share_on_resource(client, slot, &policy, suspended, explicit_suspended)
+        self.share_on_resource(
+            client,
+            slot,
+            handle,
+            &policy,
+            suspended,
+            explicit_suspended,
+            &parent_of,
+        )
     }
 
     /// `clientShareResource_IMPL` (rs_client.c:200-244) on the resource in `slot` of `client`. The first change of
@@ -2759,13 +2833,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// the list, and the policy is removed from it (`rsShareListRemove`: a policy left with no right goes) or inserted
     /// (`rsShareListInsert`: added to the policy with its key, else appended). Everything that can fail is decided
     /// before anything changes.
+    #[allow(clippy::too_many_arguments)]
     fn share_on_resource(
         &mut self,
         client: u32,
         slot: usize,
+        handle: u32,
         policy: &SharePolicy,
         suspended: bool,
         explicit_suspended: bool,
+        parent_of: &impl Fn(u32, u32) -> Option<u32>,
     ) -> NvStatus {
         let revoke = policy.action & client::SHARE_ACTION_REVOKE != 0;
         let compose = policy.action & client::SHARE_ACTION_COMPOSE != 0;
@@ -2778,7 +2855,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             if modified {
                 ActiveShareList::Resource(slot)
             } else {
-                self.active_share_list(Some(slot))
+                self.resolve_active_share_list_opt(client, Some(slot), handle, Some(parent_of))
             }
         });
         if compose
@@ -4439,6 +4516,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     // (e.g. a group's 0x90 child freed by 0x93 while invalidating a TSG),
                     // destroy and remove it right here so it is gone on later frees.
                     let in_list = self.order.as_slice()[position + 1..].contains(&nested_slot);
+                    let already_processed =
+                        self.order.as_slice()[..position].contains(&nested_slot);
                     if in_list {
                         let (nested_real_free, nested_confirmed, nested_dependant) =
                             self.resources[nested_slot].map_or((false, false, false), |r| {
@@ -4452,17 +4531,30 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                             self.retain_outside_resource(nested_slot, &|c, h| {
                                 objects.class_parent(c, h)
                             });
-                        } else if let Some(nested_res) =
-                            self.remove_resource_at(nested_slot, nested_confirmed, &|c, h| {
-                                objects.class_parent(c, h)
-                            })
-                        {
-                            // Match the main loop: still destruct invalidated-dependant nested
-                            // handles (`!nested_real_free`), and skip only retained handles
-                            // outside `target`'s confirmed firmware subtree.
-                            objects.destruct(&nested_res.object());
+                        } else if nested_real_free && nested_confirmed {
+                            if let Some(nested_res) =
+                                self.remove_resource_at(nested_slot, true, &|c, h| {
+                                    objects.class_parent(c, h)
+                                })
+                            {
+                                objects.destruct(&nested_res.object());
+                            }
+                        } else {
+                            // Match the main loop: detach (if leaving a removed native parent)
+                            // and invalidate the retained mirror now, leaving its single
+                            // `objects.destruct` (and any nested free of its own) to its turn
+                            // later in `self.order`.
+                            if nested_real_free {
+                                self.retain_outside_resource(nested_slot, &|c, h| {
+                                    objects.class_parent(c, h)
+                                });
+                            }
+                            if let Some(entry) = self.resources[nested_slot].as_mut() {
+                                entry.invalidated = true;
+                            }
                         }
-                    } else if target.is_some()
+                    } else if !already_processed
+                        && target.is_some()
                         // Against the whole list: an outer frame may have queued it already.
                         && !self
                             .deferred_nested

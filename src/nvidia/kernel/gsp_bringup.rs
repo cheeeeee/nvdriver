@@ -6271,6 +6271,74 @@ mod tests {
             unsafe { rm::resolve_gsp_object_class(client, h_diff, Some(class_old)) },
             None
         );
+        // `on_gsp_object_dup_confirmed` mismatch must remove the stale `GpuClasses` row (and
+        // release subdevice accounting) rather than reparenting it under the new parent.
+        let h_sub_mismatch = 0x90f1_0306u32;
+        // SAFETY: Test holds `lock_test_engine_pool()` and owns `fixture.node` exclusively;
+        // the `node` borrow ends before calling `rm::on_gsp_*` helpers below.
+        unsafe {
+            let node = &mut *fixture.node;
+            let owner = node.server.client_owner(client).unwrap();
+            let caller = Caller {
+                owner,
+                pid: 0,
+                admin: false,
+                gpu_access: 0,
+                pinned: false,
+            };
+            node.server
+                .import_resource(
+                    &caller,
+                    client,
+                    client,
+                    &mut { h_sub_mismatch },
+                    class_sub,
+                    class_sub,
+                    false,
+                )
+                .unwrap();
+            let facts = node.gpus.facts_mut(FORWARD_GPU).unwrap();
+            facts.props.resource_locks = [2, 0, 0];
+            facts.props.compute_reservation = client;
+        }
+        // SAFETY: Test holds `lock_test_engine_pool()` with no active `Node` or `Server` borrow.
+        unsafe {
+            assert_eq!(
+                rm::on_gsp_legacy_object_alloc(
+                    FORWARD_GPU,
+                    client,
+                    dev,
+                    h_sub_mismatch,
+                    class_sub,
+                    0,
+                ),
+                Ok(true)
+            );
+        }
+        // SAFETY: Callback returned and the fixture owns `fixture.node` exclusively.
+        unsafe {
+            let classes = &mut (*fixture.node).classes;
+            let mut entry = classes.remove_entry(client, h_sub_mismatch).unwrap();
+            entry.resource_locks = [2, 0, 0];
+            classes.insert_entry(entry).unwrap();
+        }
+        // SAFETY: Test holds `lock_test_engine_pool()` with no active `Node` or `Server` borrow.
+        unsafe {
+            rm::on_gsp_object_dup_confirmed(client, client, h_sub_mismatch, Some(class_other));
+        }
+        // SAFETY: Callback returned and the fixture owns `fixture.node` exclusively.
+        unsafe {
+            let node = &mut *fixture.node;
+            assert!(node.classes.find(client, h_sub_mismatch).is_none());
+            assert!(node.server.resource_instance_id(client, h_sub_mismatch).is_none());
+            let facts = node.gpus.facts(FORWARD_GPU).unwrap();
+            assert_eq!(facts.props.resource_locks, [0, 0, 0]);
+            assert_eq!(facts.props.compute_reservation, 0);
+            // `h_diff` was replaced by `on_gsp_legacy_object_alloc(..., 0, 0)` with `instance = 0`,
+            // never keeping the stale `0x90f1` class entry.
+            let h_diff_entry = node.classes.find(client, h_diff).unwrap();
+            assert_eq!(h_diff_entry.instance, 0);
+        }
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]

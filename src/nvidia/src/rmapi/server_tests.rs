@@ -6299,6 +6299,333 @@ fn grant_issued_while_ancestry_unresolved_is_stripped_on_recovery() {
 }
 
 #[test]
+fn class_only_child_inherits_parent_restriction_over_client_grant() {
+    let (mut server, _, owner, root, dst_client, _c, stranger) = share_fixture();
+    let dst_caller = Caller {
+        admin: false,
+        ..CALLER
+    };
+    let stranger = Caller {
+        admin: false,
+        ..stranger
+    };
+    let (p, c_cls, c_div) = (0x601u32, 0x602u32, 0x603u32);
+    server
+        .import_resource(&owner, root, root, &mut { p }, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, root, &mut { c_div }, 0x2, 0x2, false)
+        .unwrap();
+    let parents = [(root, p, root), (root, c_cls, p), (root, c_div, p)];
+    let lookup = |cl: u32, obj: u32| {
+        parents
+            .iter()
+            .find(|(c, handle, _)| *c == cl && *handle == obj)
+            .map(|&(_, _, parent)| parent)
+    };
+    server.reset_confirmed_share_policy_with(root, p, c_div, lookup);
+    // Client grants ALL duplication rights, while mirrored parent `p` restricts access to `dst_client`.
+    assert_eq!(
+        server.share_resource_with(
+            &owner,
+            root,
+            root,
+            0,
+            crate::rmapi::client::SHARE_TYPE_ALL,
+            0,
+            ACCESS_DUP_OBJECT,
+            lookup,
+        ),
+        status::OK
+    );
+    assert_eq!(
+        server.share_resource_with(
+            &owner,
+            root,
+            p,
+            dst_client,
+            crate::rmapi::client::SHARE_TYPE_CLIENT,
+            0,
+            ACCESS_DUP_OBJECT,
+            lookup,
+        ),
+        status::OK
+    );
+    assert!(server.may_dup_from_device_with_parent(
+        &dst_caller,
+        dst_client,
+        root,
+        c_cls,
+        false,
+        lookup
+    ));
+    assert!(!server.may_dup_from_device_with_parent(&stranger, 0, root, c_cls, false, lookup));
+    assert!(!server.may_dup_from_device_with_parent(&stranger, 0, root, c_div, false, lookup));
+    assert_eq!(
+        server.may_share_with_parent(&stranger, root, c_div, lookup),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    // `c_div` is intentionally marked `policy_list_incomplete` on reparenting so `COMPOSE` rejects.
+    assert_eq!(
+        server.share_resource_with(
+            &owner,
+            root,
+            c_div,
+            0,
+            crate::rmapi::client::SHARE_TYPE_ALL,
+            u16::from(crate::rmapi::client::SHARE_ACTION_COMPOSE)
+                | u16::from(crate::rmapi::client::SHARE_ACTION_REQUIRE),
+            ACCESS_DUP_OBJECT,
+            lookup,
+        ),
+        status::INSUFFICIENT_RESOURCES
+    );
+    assert!(!server.may_dup_from_device_with_parent(&stranger, 0, root, c_div, false, lookup));
+    // An unmodified child under `p` copies `p`'s restricted list on `COMPOSE`, not client's ALL grant.
+    let c_unmod = 0x604u32;
+    server
+        .import_resource(&owner, root, p, &mut { c_unmod }, 0x2, 0x2, false)
+        .unwrap();
+    let parents2 = [
+        (root, p, root),
+        (root, c_cls, p),
+        (root, c_div, p),
+        (root, c_unmod, p),
+    ];
+    let lookup2 = |cl: u32, obj: u32| {
+        parents2
+            .iter()
+            .find(|(c, handle, _)| *c == cl && *handle == obj)
+            .map(|&(_, _, parent)| parent)
+    };
+    assert_eq!(
+        server.share_resource_with(
+            &owner,
+            root,
+            c_unmod,
+            0,
+            crate::rmapi::client::SHARE_TYPE_ALL,
+            u16::from(crate::rmapi::client::SHARE_ACTION_COMPOSE)
+                | u16::from(crate::rmapi::client::SHARE_ACTION_REQUIRE),
+            crate::rmapi::client::ACCESS_DEBUG,
+            lookup2,
+        ),
+        status::OK
+    );
+    assert!(server.may_dup_from_device_with_parent(
+        &dst_caller,
+        dst_client,
+        root,
+        c_unmod,
+        false,
+        lookup2
+    ));
+    assert!(!server.may_dup_from_device_with_parent(&stranger, 0, root, c_unmod, false, lookup2));
+}
+
+#[test]
+fn invalidated_mirrored_ancestor_blocks_live_child_with_explicit_grant() {
+    let (mut server, _, owner, root, _, _, stranger) = share_fixture();
+    let stranger = Caller {
+        admin: false,
+        ..stranger
+    };
+    let (p, c) = (0x611u32, 0x612u32);
+    server
+        .import_resource(&owner, root, root, &mut { p }, 0x80, 0xe0ac20, false)
+        .unwrap();
+    server
+        .import_resource(&owner, root, p, &mut { c }, 0x2, 0x2, false)
+        .unwrap();
+    let parents = [(root, p, root), (root, c, p)];
+    let lookup = |cl: u32, obj: u32| {
+        parents
+            .iter()
+            .find(|(cl2, handle, _)| *cl2 == cl && *handle == obj)
+            .map(|&(_, _, parent)| parent)
+    };
+    assert_eq!(
+        server.share_resource_with(
+            &owner,
+            root,
+            c,
+            0,
+            crate::rmapi::client::SHARE_TYPE_ALL,
+            0,
+            ACCESS_DUP_OBJECT,
+            lookup,
+        ),
+        status::OK
+    );
+    assert_eq!(
+        server.may_share_with_parent(&stranger, root, c, lookup),
+        Ok(())
+    );
+    assert!(server.may_dup_from_device_with_parent(&stranger, 0, root, c, false, lookup));
+
+    // Invalidate `p` via confirmed class mismatch while clearing suspension.
+    assert!(
+        !server.reset_confirmed_share_policy_with_class_checked(root, root, p, None, true, lookup)
+    );
+    assert!(server.is_share_chain_suspended_with(root, c, lookup));
+    assert_eq!(
+        server.may_share_with_parent(&stranger, root, c, lookup),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    assert!(!server.may_dup_from_device_with_parent(&stranger, 0, root, c, false, lookup));
+
+    // A grant issued on `c` while `p` is invalidated is marked and stripped once `p` recovers.
+    assert_eq!(
+        server.share_resource_with(
+            &owner,
+            root,
+            c,
+            0,
+            crate::rmapi::client::SHARE_TYPE_ALL,
+            0,
+            ACCESS_DUP_OBJECT,
+            lookup,
+        ),
+        status::OK
+    );
+    assert!(server.strip_grants_on_unsuspend_for_test(root, c));
+    assert!(server.reset_confirmed_share_policy_with_class_checked(
+        root,
+        root,
+        p,
+        Some(0x80),
+        false,
+        lookup,
+    ));
+    server.retry_pending_policy_resets_with(root, &lookup);
+    assert!(!server.strip_grants_on_unsuspend_for_test(root, c));
+    assert!(!server.may_dup_from_device_with_parent(&stranger, 0, root, c, false, lookup));
+}
+
+#[test]
+fn outside_nested_dependant_retains_invalidated_mirror_and_destructs_once() {
+    #[derive(Default)]
+    struct NestedTree {
+        parents: std::vec::Vec<(u32, u32, u32)>,
+        destroyed: std::vec::Vec<u32>,
+        nested_pairs: std::vec::Vec<(u32, u32)>,
+        dep_pairs: std::vec::Vec<(u32, u32)>,
+    }
+    impl Objects for NestedTree {
+        fn construct(
+            &mut self,
+            _: &ObjectRef,
+            _: &'static ResourceDescriptor,
+            _: &mut [u8],
+            _: &Scope,
+        ) -> NvStatus {
+            status::OK
+        }
+        fn destruct(&mut self, object: &ObjectRef) {
+            self.destroyed.push(object.handle);
+        }
+        fn control(
+            &mut self,
+            _: &Caller,
+            _: &ObjectRef,
+            _: &ControlMethod,
+            _: &mut [u8],
+        ) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn class_parent(&self, c: u32, h: u32) -> Option<u32> {
+            self.parents
+                .iter()
+                .find(|(cl, obj, _)| *cl == c && *obj == h)
+                .map(|&(_, _, p)| p)
+        }
+        fn nested_free(&self, object: &ObjectRef) -> Option<u32> {
+            self.nested_pairs
+                .iter()
+                .find(|(owner, _)| *owner == object.handle)
+                .map(|&(_, nested)| nested)
+        }
+        fn depends_on(&self, object: &ObjectRef, target: &ObjectRef) -> bool {
+            self.dep_pairs
+                .iter()
+                .any(|&(dep, on)| dep == object.handle && on == target.handle)
+        }
+    }
+
+    let (mut server, _, owner, root, _, _, _) = share_fixture();
+    let (dev_a, dev_b, grp_a, nested_out, grp_a2, nested_detach, grp_a3, nested_after) = (
+        0x621u32, 0x622u32, 0x623u32, 0x624u32, 0x625u32, 0x626u32, 0x627u32, 0x628u32,
+    );
+    for (parent, handle, high_priority) in [
+        (root, dev_a, false),
+        (root, dev_b, false),
+        (dev_a, grp_a, false),
+        (dev_b, nested_out, false),
+        (dev_a, grp_a2, false),
+        (dev_a, nested_detach, false),
+        (dev_a, grp_a3, true),
+        (dev_b, nested_after, false),
+    ] {
+        server
+            .import_resource(
+                &owner,
+                root,
+                parent,
+                &mut { handle },
+                0x80,
+                0xe0ac20,
+                high_priority,
+            )
+            .unwrap();
+    }
+    // `grp_a3` is `high_priority`, so `build_free_order` promotes it ahead of `nested_after`
+    // (a direct dependant of `dev_a`), exercising `in_list == true` when `grp_a3` runs.
+    let mut tree = NestedTree {
+        parents: std::vec![
+            (root, dev_a, root),
+            (root, dev_b, root),
+            (root, grp_a, dev_a),
+            (root, nested_out, dev_b),
+            (root, grp_a2, dev_a),
+            (root, nested_detach, dev_b),
+            (root, grp_a3, dev_a),
+            (root, nested_after, dev_b),
+        ],
+        destroyed: Vec::new(),
+        nested_pairs: std::vec![
+            (grp_a, nested_out),
+            (grp_a2, nested_detach),
+            (grp_a3, nested_after),
+        ],
+        dep_pairs: std::vec![
+            (nested_out, grp_a),
+            (nested_detach, grp_a2),
+            (nested_after, dev_a),
+        ],
+    };
+    server.reset_confirmed_share_policy_with(root, dev_b, nested_detach, |c, o| {
+        tree.class_parent(c, o)
+    });
+
+    assert!(server.free_object(root, dev_a, &mut tree));
+    for h in [nested_out, nested_detach, nested_after] {
+        assert_eq!(
+            tree.destroyed.iter().filter(|&&d| d == h).count(),
+            1,
+            "expected handle {h:#x} to be destructed once, got {:?}",
+            tree.destroyed
+        );
+        assert!(server.resource_meta(root, h).is_some());
+        assert!(server.resource_instance_id(root, h).is_none());
+    }
+    assert_eq!(server.object(root, nested_detach).unwrap().parent, dev_b);
+    assert!(server.free_object(root, dev_b, &mut tree));
+    assert!(server.resource_meta(root, nested_out).is_none());
+    assert!(server.resource_meta(root, nested_detach).is_none());
+    assert!(server.resource_meta(root, nested_after).is_none());
+}
+
+#[test]
 fn destroyed_native_fallback_collects_confirmed_descendants_and_retains_outside() {
     #[derive(Default)]
     struct Tree {

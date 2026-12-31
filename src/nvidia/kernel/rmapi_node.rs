@@ -4262,7 +4262,35 @@ unsafe fn on_gsp_object_confirmed_inner(
                 (None, Some(_), _) if strict_dup => (None, true),
                 (cls, _, _) => (cls, false),
             };
-            node.classes.set_entry_parent(client, object, parent);
+            if class_mismatch {
+                // Remove any stale `GpuClasses` row rather than reparenting its old `Kind`
+                // under the replacement's parent (where a later free could run the old
+                // `Kind`'s destructor against the new firmware object).
+                if let Some(removed) = node.classes.remove_with_engine(
+                    client,
+                    object,
+                    &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                ) {
+                    if removed.kind == nv_rs_core::rmapi::gpu::Kind::SemaphoreSurface {
+                        node.classes.release_semsurf_object(
+                            &removed,
+                            removed.gpu_id,
+                            &mut KernelOs,
+                            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                        );
+                    }
+                    if removed.kind == nv_rs_core::rmapi::gpu::Kind::VaSpace {
+                        node.classes.memory.drop_orphans(client, object);
+                    }
+                    if removed.kind == nv_rs_core::rmapi::gpu::Kind::Subdevice {
+                        if let Some(gpu) = node.gpus.facts_mut(removed.gpu_id) {
+                            nv_rs_core::rmapi::gpu::release_subdevice_state(gpu, &removed);
+                        }
+                    }
+                }
+            } else {
+                node.classes.set_entry_parent(client, object, parent);
+            }
             node.gpu_nice.remove_object(client, object);
             // Commit updated/diverged parent state before clearing suspension and retrying
             // pending resets so descendants resolve through the newly confirmed parent.
