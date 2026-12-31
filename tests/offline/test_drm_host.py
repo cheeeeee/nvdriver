@@ -3915,6 +3915,9 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(M.commit_head_calls == 12 && M.last_commit_dpy_id == 0x100u);
         crtc->helper_private->atomic_flush(crtc, &ms2_st);
         assert(M.commit_head_calls == 13 && M.last_commit_dpy_id == 0x200u);
+        /* The committed route (not the pending-preferred EDID route) is 0x200. */
+        struct uapi_dpy_for_conn committed = { .connectorId = c0->base.id };
+        assert(find_ioctl(drv, 0x10)(dev, &committed, &fp) == 0 && committed.dpyId == 0x200u);
         M.last_get_edid_dpy_id = 0u;
         assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x200u);
         crtc->funcs->atomic_destroy_state(crtc, ms2_cs);
