@@ -1727,7 +1727,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(res) = self.resources[slot] else {
             return Err(status::OBJECT_NOT_FOUND);
         };
-        if res.firmware_only_mirror {
+        if res.firmware_only_mirror || (res.gsp_placeholder && res.mirror_session_retired) {
             return Err(status::OBJECT_NOT_FOUND);
         }
         if !self.may_share_from(
@@ -2415,6 +2415,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.resource_slot(client, handle)
             .and_then(|slot| self.resources[slot])
             .is_some_and(|res| res.firmware_only_mirror)
+    }
+
+    pub(crate) fn is_gsp_placeholder(&self, client: u32, handle: u32) -> bool {
+        self.resource_slot(client, handle)
+            .and_then(|slot| self.resources[slot])
+            .is_some_and(|res| res.gsp_placeholder)
     }
 
     /// Returns `true` when `(client, handle)` is a live non-mirror (host-native) resource.

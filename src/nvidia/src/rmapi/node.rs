@@ -721,7 +721,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             if reject_retired && self.server.is_mirror_session_retired(client, cur) {
                 return Err(mismatch_status);
             }
-            if self.server.is_firmware_only_mirror(client, cur) {
+            if self.server.is_firmware_only_mirror(client, cur)
+                || self.server.is_gsp_placeholder(client, cur)
+            {
                 let Some((entry, entry_id)) = self.classes.find_with_id(client, cur) else {
                     return Err(mismatch_status);
                 };
@@ -7390,7 +7392,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         else {
             return Err(status::OBJECT_NOT_FOUND);
         };
-        if self.server.is_firmware_only_mirror(client, h_object) {
+        if self.server.is_firmware_only_mirror(client, h_object)
+            || self.server.is_mirror_session_retired(client, h_object)
+        {
             return Err(status::OBJECT_NOT_FOUND);
         }
         self.validate_firmware_only_mirror_chain(client, h_object)?;
@@ -15723,6 +15727,17 @@ mod version_negotiation_tests {
             false
         ));
         assert_eq!(
+            node.validate_export_object(src_client, tsg_nl),
+            Err(status::OBJECT_NOT_FOUND)
+        );
+        assert!(node
+            .validate_export_object(src_client, native_under_tsg)
+            .is_ok());
+        assert_eq!(
+            node.uvm_may_use_object(&src_caller, src_client, tsg_nl),
+            status::OBJECT_NOT_FOUND
+        );
+        assert_eq!(
             node.mirror_gsp_placeholder(&src_caller, src_client, tsg_nl, 0x6f04_0690, 0xc76f),
             status::OBJECT_NOT_FOUND
         );
@@ -15803,6 +15818,49 @@ mod version_negotiation_tests {
             status::INVALID_OBJECT_PARENT
         );
         assert!(node.server.resource_meta(src_client, cls_child).is_none());
+
+        // Replacing an active GSP placeholder's GpuClasses entry at the same handle must
+        // invalidate its old grant via validate_firmware_only_mirror_chain_mode.
+        let tsg_reused = 0x6c05_0690u32;
+        assert_eq!(
+            node.mirror_gsp_placeholder(&src_caller, src_client, dev_ph, tsg_reused, 0xa06c),
+            status::OK
+        );
+        let reused_grant = share_req(
+            src_client,
+            tsg_reused,
+            dst_client,
+            client::ACCESS_DUP_OBJECT,
+            client::SHARE_TYPE_CLIENT,
+            0,
+        );
+        assert_eq!(node.share_object(&src_caller, &reused_grant), status::OK);
+        assert!(node.may_dup_source_device(
+            &dst_caller,
+            Some(dst_client),
+            src_client,
+            tsg_reused,
+            false
+        ));
+        let _ = node
+            .classes
+            .remove_with_engine(src_client, tsg_reused, &mut engine);
+        insert_test_class_entry(
+            &mut node,
+            src_client,
+            tsg_reused,
+            dev_ph,
+            Kind::BinaryApi,
+            gpu_id,
+            0xa06c,
+        );
+        assert!(!node.may_dup_source_device(
+            &dst_caller,
+            Some(dst_client),
+            src_client,
+            tsg_reused,
+            false
+        ));
 
         // Cleanup/free of existing descendants under retired mirrors still succeeds.
         let mut bound = Bound {
