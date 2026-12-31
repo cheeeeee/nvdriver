@@ -6037,7 +6037,11 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 	if (!crtc_state)
 		return 0;
 	nv_cs = to_nv_crtc_state(crtc_state);
-	nv_cs->has_route_snapshot = false;
+	/* A plane-only commit keeps the route snapshot inherited from the last
+	 * checked state (see duplicate_state), so its flush programs the route
+	 * that state validated instead of a sibling staged since then. */
+	if (drm_atomic_crtc_needs_modeset(crtc_state))
+		nv_cs->has_route_snapshot = false;
 	nv_cs->promote_pending_route = false;
 	if (crtc_state->async_flip && drm_atomic_crtc_needs_modeset(crtc_state))
 		return -EINVAL;
@@ -6070,7 +6074,9 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 		bool will_promote = drm_atomic_crtc_needs_modeset(crtc_state);
 		u32 ci;
 
-		for (ci = 0; ci < nv_dev->num_connectors; ci++) {
+		/* Plane-only commits with an inherited snapshot keep it. */
+		for (ci = 0; (will_promote || !nv_cs->has_route_snapshot) &&
+			     ci < nv_dev->num_connectors; ci++) {
 			struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[ci];
 			struct drm_connector_state *cs =
 				drm_atomic_get_new_connector_state(state, &nv_conn->base);
@@ -6543,6 +6549,10 @@ nv_rs_crtc_atomic_duplicate_state(struct drm_crtc *crtc)
 	if (!nv_cs)
 		return NULL;
 	__drm_atomic_helper_crtc_duplicate_state(crtc, &nv_cs->base);
+	/* Carry the last checked route snapshot forward for plane-only commits. */
+	nv_cs->has_route_snapshot = to_nv_crtc_state(crtc->state)->has_route_snapshot;
+	nv_cs->route_conn_idx = to_nv_crtc_state(crtc->state)->route_conn_idx;
+	nv_cs->route_info = to_nv_crtc_state(crtc->state)->route_info;
 	return &nv_cs->base;
 }
 
