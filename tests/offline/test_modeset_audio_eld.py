@@ -29,7 +29,7 @@ class ModesetAudioEldTests(unittest.TestCase):
             extract_function(drm_src, sig)
             for sig in (
                 "static u8 nv_rs_eld_max_freq_code(",
-                "static void nv_rs_fill_commit_audio_eld(",
+                "static void nv_rs_fill_commit_audio_eld_from_raw(",
             )
         )
         modeset_fns = "\n\n".join(
@@ -192,7 +192,8 @@ static struct nv_rs_kms_head_commit audio_commit(u32 type, u32 dpy_id, const u8 
     struct nv_rs_kms_head_commit commit = { .dpy_id = dpy_id, .connector_type = type };
 
     memcpy(conn.base.eld, eld, sizeof(conn.base.eld));
-    nv_rs_fill_commit_audio_eld(&conn, &conn.info, &commit);
+    nv_rs_fill_commit_audio_eld_from_raw(conn.base.eld, conn.edid_has_audio,
+                                         &conn.info, &commit);
     return commit;
 }
 

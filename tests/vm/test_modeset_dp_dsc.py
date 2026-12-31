@@ -1922,12 +1922,17 @@ struct nv_rs_kms_gpu_caps {
 struct nv_rs_kms_connector_info {
     u32 dpy_id, type, sor_index;
 };
+struct nv_rs_conn_eld_state {
+    bool valid;
+    u32 dpy_id;
+};
 struct nv_rs_drm_crtc_state {
     struct drm_crtc_state base;
     bool has_route_snapshot;
     bool promote_pending_route;
     u32 route_conn_idx;
     struct nv_rs_kms_connector_info route_info;
+    struct nv_rs_conn_eld_state route_eld;
 };
 static inline struct nv_rs_drm_crtc_state *to_nv_crtc_state(struct drm_crtc_state *s) {
     return (struct nv_rs_drm_crtc_state *)((char *)s - offsetof(struct nv_rs_drm_crtc_state, base));
@@ -1939,16 +1944,19 @@ struct nv_rs_drm_connector {
 static void nv_rs_conn_snapshot_route(struct nv_rs_drm_connector *nv_conn,
                                       bool prefer_pending,
                                       struct nv_rs_kms_connector_info *out,
+                                      struct nv_rs_conn_eld_state *out_eld,
                                       bool *used_pending) {
     (void)prefer_pending;
     *out = nv_conn->info;
+    if (out_eld)
+        memset(out_eld, 0, sizeof(*out_eld));
     if (used_pending)
         *used_pending = false;
 }
 static void nv_rs_conn_get_route_info(struct nv_rs_drm_connector *nv_conn,
                                       bool prefer_pending,
                                       struct nv_rs_kms_connector_info *out) {
-    nv_rs_conn_snapshot_route(nv_conn, prefer_pending, out, NULL);
+    nv_rs_conn_snapshot_route(nv_conn, prefer_pending, out, NULL, NULL);
 }
 struct nv_rs_drm_device {
     struct nv_rs_kms_gpu_caps caps;

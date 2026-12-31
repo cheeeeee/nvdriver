@@ -1070,6 +1070,8 @@ MOCK_HEADERS: dict[str, str] = {
             u32 last_get_edid_dpy_id;
             u32 get_edid_len;
             u8 edid_data[256];
+            bool mock_edid_has_audio;
+            u8 mock_edid_eld[96];
             int validate_mode_rc;
             int validate_mode_calls;
             u32 last_validate_dpy_id;
@@ -1121,6 +1123,8 @@ MOCK_HEADERS: dict[str, str] = {
             u32 last_commit_head;
             u32 last_commit_dpy_id;
             u8 last_commit_enable;
+            u8 last_commit_audio_eld_len;
+            u8 last_commit_audio_eld[96];
             u32 last_commit_hdisplay;
             u32 last_commit_vdisplay;
             u32 last_commit_pclk;
@@ -2393,7 +2397,15 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return &g_mock_edid;
     }
     int drm_edid_connector_update(struct drm_connector *connector, const struct drm_edid *drm_edid) {
-        (void)connector; (void)drm_edid; return 0;
+        if (drm_edid) {
+            connector->display_info.has_audio = M.mock_edid_has_audio;
+            memset(connector->eld, 0, sizeof(connector->eld));
+            memcpy(connector->eld, M.mock_edid_eld, sizeof(M.mock_edid_eld));
+        } else {
+            connector->display_info.has_audio = false;
+            memset(connector->eld, 0, sizeof(connector->eld));
+        }
+        return 0;
     }
     int drm_edid_connector_add_modes(struct drm_connector *connector) { (void)connector; return 2; }
     void drm_edid_free(const struct drm_edid *drm_edid) { (void)drm_edid; }
@@ -2693,6 +2705,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
         M.last_commit_head = c->head;
         M.last_commit_dpy_id = c->dpy_id;
         M.last_commit_enable = c->enable;
+        M.last_commit_audio_eld_len = c->audio_eld_len;
+        memcpy(M.last_commit_audio_eld, c->audio_eld, sizeof(M.last_commit_audio_eld));
         M.last_commit_hdisplay = c->mode.hdisplay;
         M.last_commit_vdisplay = c->mode.vdisplay;
         M.last_commit_pclk = c->mode.pixel_clock_khz;
@@ -3737,8 +3751,31 @@ TEST_HARNESS_C = textwrap.dedent(
         st.old_plane_states[0] = &old_ps;
         st.new_plane_states[0] = &new_ps;
 
+        /* Probe initial active DP sibling 0x100 with Sink A audio ELD ("SNKA"). */
+        u8 eld_a[96] = { 0 };
+        eld_a[0] = (2u << 3);
+        eld_a[2] = 7u;
+        eld_a[4] = (3u << 5) | 4u;
+        eld_a[5] = (1u << 4);
+        memcpy(eld_a + 20, "SNKA", 4);
+        eld_a[24] = 0x09; eld_a[25] = 0x07; eld_a[26] = 0x07;
+        u8 eld_b[96] = { 0 };
+        memcpy(eld_b, eld_a, sizeof(eld_b));
+        memcpy(eld_b + 20, "SNKB", 4);
+
+        M.mock_edid_has_audio = true;
+        memcpy(M.mock_edid_eld, eld_a, sizeof(eld_a));
+        M.last_get_edid_dpy_id = 0u;
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x100u);
+
+        /* Hotplug passive DP++ adapter on TMDS sibling 0x200 with Sink B audio ELD ("SNKB"):
+         * - get_modes() sees 0x200 and updates connector ELD to SNKB
+         * - format-only flip (allow_modeset=false) keeps programmed route 0x100 AND SNKA ELD
+         * - legacy SETPLANE and cursor updates keep 0x100 AND SNKA ELD
+         * - identical-mode modeset (allow_modeset=true, connector in state) promotes 0x200 AND SNKB ELD */
         M.conn_connected[0] = 1u;
         assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        memcpy(M.mock_edid_eld, eld_b, sizeof(eld_b));
         M.last_get_edid_dpy_id = 0u;
         assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x200u);
 
@@ -3755,8 +3792,10 @@ TEST_HARNESS_C = textwrap.dedent(
         M.last_commit_dpy_id = 0u;
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 1 && M.last_commit_dpy_id == 0x100u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKA", 4) == 0);
+        assert(M.last_commit_audio_eld[8] == 0x00u && M.last_commit_audio_eld[9] == 0x01u);
 
-        /* Legacy SETPLANE (allow_modeset=true, no connector in state) keeps 0x100. */
+        /* Legacy SETPLANE (allow_modeset=true, no connector in state) keeps 0x100 and SNKA. */
         st.allow_modeset = true;
         st.legacy_cursor_update = false;
         st.num_conns = 0;
@@ -3768,8 +3807,9 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(M.validate_mode_calls == 1 && M.last_validate_dpy_id == 0x100u);
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 2 && M.last_commit_dpy_id == 0x100u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKA", 4) == 0);
 
-        /* Legacy cursor update (allow_modeset=true, legacy_cursor_update=true) keeps 0x100. */
+        /* Legacy cursor update (allow_modeset=true, legacy_cursor_update=true) keeps 0x100 and SNKA. */
         st.allow_modeset = true;
         st.legacy_cursor_update = true;
         st.num_conns = 1;
@@ -3783,8 +3823,9 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(M.validate_mode_calls == 1 && M.last_validate_dpy_id == 0x100u);
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 3 && M.last_commit_dpy_id == 0x100u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKA", 4) == 0);
 
-        /* Identical-mode modeset (allow_modeset=true, connector in state) promotes 0x200. */
+        /* Identical-mode modeset (allow_modeset=true, connector in state) promotes 0x200 and SNKB. */
         st.allow_modeset = true;
         st.legacy_cursor_update = false;
         st.num_conns = 1;
@@ -3798,14 +3839,17 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(M.validate_mode_calls == 1 && M.last_validate_dpy_id == 0x200u);
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 4 && M.last_commit_dpy_id == 0x200u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKB", 4) == 0);
+        assert(M.last_commit_audio_eld[8] == 0x00u && M.last_commit_audio_eld[9] == 0x02u);
         /* Both sibling IDs still resolve to c0 after promotion */
         q = (struct uapi_conn_for_dpy){ .dpyId = 0x100u };
         assert(find_ioctl(drv, 0x11)(dev, &q, &fp) == 0 && q.connectorId == c0->base.id);
 
-        /* Switch to native DP on primary sibling 0x100: ordinary flip stays on 0x200 until modeset */
+        /* Switch to native DP on primary sibling 0x100: ordinary flip stays on 0x200/SNKB until modeset */
         M.conn_connected[0] = 0u;
         M.conn_connected[1] = 1u;
         assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        memcpy(M.mock_edid_eld, eld_a, sizeof(eld_a));
         M.last_get_edid_dpy_id = 0u;
         assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x100u);
         st.allow_modeset = false;
@@ -3815,6 +3859,8 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 5 && M.last_commit_dpy_id == 0x200u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKB", 4) == 0);
+        assert(M.last_commit_audio_eld[8] == 0x00u && M.last_commit_audio_eld[9] == 0x02u);
         st.allow_modeset = true;
         st.num_conns = 1;
         st.conns[0] = c0;
@@ -3824,10 +3870,13 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 6 && M.last_commit_dpy_id == 0x100u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKA", 4) == 0);
+        assert(M.last_commit_audio_eld[8] == 0x00u && M.last_commit_audio_eld[9] == 0x01u);
 
         /* Forced detect returning to 0x100 between atomic_check (which validated 0x200)
          * and nonblocking atomic_flush: flush still programs the validated 0x200 route
-         * while keeping 0x100 pending for the next modeset. */
+         * (without leaking 0x100's SNKA ELD into unprobed 0x200) while keeping 0x100
+         * pending for the next modeset. */
         M.conn_connected[1] = 0u;
         M.conn_connected[0] = 1u;
         assert(c0->funcs->detect(c0, true) == connector_status_connected);
@@ -3847,9 +3896,11 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(c0->funcs->detect(c0, true) == connector_status_connected);
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 7 && M.last_commit_dpy_id == 0x200u);
+        assert(M.last_commit_audio_eld_len == 0u);
+        memcpy(M.mock_edid_eld, eld_a, sizeof(eld_a));
         M.last_get_edid_dpy_id = 0u;
         assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x100u);
-        /* Subsequent flip keeps programmed 0x200; next modeset promotes pending 0x100. */
+        /* Subsequent flip keeps programmed 0x200 without leaking SNKA; next modeset promotes 0x100/SNKA. */
         st.allow_modeset = false;
         st.num_conns = 0;
         cs->mode_changed = false;
@@ -3857,6 +3908,7 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 8 && M.last_commit_dpy_id == 0x200u);
+        assert(M.last_commit_audio_eld_len == 0u);
         st.allow_modeset = true;
         st.num_conns = 1;
         st.conns[0] = c0;
@@ -3866,13 +3918,17 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 9 && M.last_commit_dpy_id == 0x100u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKA", 4) == 0);
+        assert(M.last_commit_audio_eld[8] == 0x00u && M.last_commit_audio_eld[9] == 0x01u);
 
         /* Nonblocking modeset swaps state before flush: a plane-only check running
-         * in that gap inherits the modeset's validated 0x200 snapshot via
-         * duplicate_state so both flushes program 0x200. */
+         * in that gap inherits the modeset's validated 0x200/SNKB snapshot via
+         * duplicate_state so both flushes program 0x200 with SNKB. */
         M.conn_connected[1] = 0u;
         M.conn_connected[0] = 1u;
         assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        memcpy(M.mock_edid_eld, eld_b, sizeof(eld_b));
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x200u);
         st.allow_modeset = true;
         st.legacy_cursor_update = false;
         st.num_conns = 1;
@@ -3893,17 +3949,23 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(crtc->helper_private->atomic_check(crtc, &flip_st) == 0);
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 10 && M.last_commit_dpy_id == 0x200u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKB", 4) == 0);
+        assert(M.last_commit_audio_eld[8] == 0x00u && M.last_commit_audio_eld[9] == 0x02u);
         crtc->helper_private->atomic_flush(crtc, &flip_st);
         assert(M.commit_head_calls == 11 && M.last_commit_dpy_id == 0x200u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKB", 4) == 0);
+        assert(M.last_commit_audio_eld[8] == 0x00u && M.last_commit_audio_eld[9] == 0x02u);
         crtc->funcs->atomic_destroy_state(crtc, flip_cs);
 
         /* Forced detect returning to 0x200 after modeset #1 (validating 0x100) swaps state
-         * (before flush), followed by modeset #2 check (which snapshots 0x200 with
-         * promote_pending_route=true): modeset #1 flush commits 0x100 and leaves 0x200
-         * pending; modeset #2 flush commits 0x200 and syncs info back to 0x200. */
+         * (before flush), followed by modeset #2 check (which snapshots 0x200 and SNKB with
+         * promote_pending_route=true): modeset #1 flush commits 0x100 with SNKA and leaves
+         * 0x200/SNKB pending; modeset #2 flush commits 0x200 with SNKB and syncs info back. */
         M.conn_connected[0] = 0u;
         M.conn_connected[1] = 1u;
         assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        memcpy(M.mock_edid_eld, eld_a, sizeof(eld_a));
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x100u);
         st.allow_modeset = true;
         st.num_conns = 1;
         cs->mode_changed = false;
@@ -3913,6 +3975,8 @@ TEST_HARNESS_C = textwrap.dedent(
         M.conn_connected[1] = 0u;
         M.conn_connected[0] = 1u;
         assert(c0->funcs->detect(c0, true) == connector_status_connected);
+        memcpy(M.mock_edid_eld, eld_b, sizeof(eld_b));
+        assert(c0->helper_private->get_modes(c0) >= 1 && M.last_get_edid_dpy_id == 0x200u);
         struct drm_crtc_state *ms2_cs = crtc->funcs->atomic_duplicate_state(crtc);
         assert(ms2_cs != NULL);
         ms2_cs->mode_changed = false;
@@ -3922,8 +3986,12 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(crtc->helper_private->atomic_check(crtc, &ms2_st) == 0);
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 12 && M.last_commit_dpy_id == 0x100u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKA", 4) == 0);
+        assert(M.last_commit_audio_eld[8] == 0x00u && M.last_commit_audio_eld[9] == 0x01u);
         crtc->helper_private->atomic_flush(crtc, &ms2_st);
         assert(M.commit_head_calls == 13 && M.last_commit_dpy_id == 0x200u);
+        assert(M.last_commit_audio_eld_len == 96u && memcmp(M.last_commit_audio_eld + 20, "SNKB", 4) == 0);
+        assert(M.last_commit_audio_eld[8] == 0x00u && M.last_commit_audio_eld[9] == 0x02u);
         /* The committed route (not the pending-preferred EDID route) is 0x200. */
         struct uapi_dpy_for_conn committed = { .connectorId = c0->base.id };
         assert(find_ioctl(drv, 0x10)(dev, &committed, &fp) == 0 && committed.dpyId == 0x200u);
