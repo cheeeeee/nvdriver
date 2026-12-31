@@ -4613,11 +4613,11 @@ pub fn forward_escape(
                     ws.legacy_objects
                         .class_of(payload.client_src, payload.object_src)
                 };
-                // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
-                // `&Node`/`&mut Node` borrow inside this path.
                 let dup_class = if same_handle {
                     None
                 } else {
+                    // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                    // `&Node`/`&mut Node` borrow inside this path.
                     unsafe {
                         crate::rmapi_node::resolve_gsp_object_class(
                             payload.client_src,
@@ -6176,6 +6176,46 @@ mod tests {
             let reply = dup;
             forward_with_reply((func::DUP_OBJECT, 0, &reply), escape::RM_DUP_OBJECT, &mut dup, &mut [])
         };
+
+        // 0. Embedded refusal and truncated reply must leave suspension, instance ID, and table untouched.
+        // SAFETY: Test holds `lock_test_engine_pool()` and owns `fixture.node` exclusively.
+        let diff_id_before = unsafe { (*fixture.node).server.resource_instance_id(client, h_diff) };
+        let mut refused = [0u8; DUP_OBJECT_PAYLOAD_BYTES];
+        for (off, v) in [
+            (0, client),
+            (4, client),
+            (8, h_diff),
+            (12, client),
+            (16, src_other),
+            (24, NvStatus::INVALID_ARGUMENT.0),
+        ] {
+            idx::put_u32(&mut refused, off, v);
+        }
+        for (label, reply, expected_st) in [
+            ("embedded refusal", &refused[..], NvStatus::INVALID_ARGUMENT),
+            // `ContinuationAssembler` waits for `DUP_OBJECT_PAYLOAD_BYTES` (28) bytes and times out with `0x65`.
+            ("truncated reply", &[0u8; 4][..], NvStatus(0x65)),
+        ] {
+            let mut dup = [0u8; DUP_OBJECT_PAYLOAD_BYTES];
+            for (off, v) in [(0, client), (4, client), (8, h_diff), (12, client), (16, src_other)] {
+                idx::put_u32(&mut dup, off, v);
+            }
+            let (st, mut ws) = forward_with_reply(
+                (func::DUP_OBJECT, 0, reply),
+                escape::RM_DUP_OBJECT,
+                &mut dup,
+                &mut [],
+            );
+            assert_eq!(st, Some(expected_st), "{label}");
+            assert_eq!(idx::u32(&dup, 24), expected_st.0, "{label}");
+            assert_eq!(ws.as_mut().legacy_objects.class_of(client, h_diff), None, "{label}");
+            // SAFETY: `forward_with_reply` has returned and the fixture owns `fixture.node` exclusively.
+            unsafe {
+                let server = &(*fixture.node).server;
+                assert!(server.is_share_suspended(client, h_diff), "{label}");
+                assert_eq!(server.resource_instance_id(client, h_diff), diff_id_before, "{label}");
+            }
+        }
 
         // 1. Different-class reuse with an existing `GpuClasses` row invalidates the mirror.
         let (st, mut ws) = run_dup(h_diff, src_other);

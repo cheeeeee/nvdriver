@@ -4904,7 +4904,9 @@ fn destroy_listed_precomputes_confirmed_subtree_and_preserves_outside_class_link
     );
     server.reset_confirmed_share_policy_with(root, q6, p6, |c, h| tree.class_parent(c, h));
     assert_eq!(
-        server.share_resource(&owner, root, p6, 0, 1, 0, ACCESS_DUP_OBJECT),
+        server.share_resource_with(&owner, root, p6, 0, 1, 0, ACCESS_DUP_OBJECT, |c, h| {
+            tree.class_parent(c, h)
+        }),
         status::OK
     );
     assert!(server.reserve_share_suspended(1));
@@ -6141,6 +6143,159 @@ fn self_referential_parent_fails_closed_in_share_chain_suspended() {
     assert!(server.is_share_chain_suspended_with(root, unmirrored, lookup));
     assert!(server.is_share_chain_suspended_with(root, a, lookup));
     assert!(!server.is_share_chain_suspended_with(root, ok, lookup));
+}
+
+#[test]
+fn invalidated_mirror_blocks_share_and_dup_checks() {
+    let (mut server, _, owner, root, _, _, stranger) = share_fixture();
+    let stranger = Caller {
+        admin: false,
+        ..stranger
+    };
+    let mut h = 0x5f1u32;
+    server
+        .import_resource(&owner, root, root, &mut h, 0x80, 0xe0ac20, false)
+        .unwrap();
+    let parents = [(root, h, root)];
+    let lookup = |cl: u32, obj: u32| {
+        parents
+            .iter()
+            .find(|(c, handle, _)| *c == cl && *handle == obj)
+            .map(|&(_, _, p)| p)
+    };
+    // Client-wide DUP grant authorizes `stranger` before invalidation.
+    assert_eq!(
+        server.share_resource_with(
+            &owner,
+            root,
+            root,
+            0,
+            crate::rmapi::client::SHARE_TYPE_ALL,
+            0,
+            ACCESS_DUP_OBJECT,
+            lookup,
+        ),
+        status::OK
+    );
+    assert_eq!(
+        server.may_share_with_parent(&stranger, root, h, lookup),
+        Ok(())
+    );
+    assert!(server.may_dup_from_device_with_parent(&stranger, 0, root, h, false, lookup));
+
+    // Confirmed DUP with unknown/mismatched class invalidates the mirror while clearing suspension.
+    assert!(
+        !server.reset_confirmed_share_policy_with_class_checked(root, root, h, None, true, lookup)
+    );
+    assert_eq!(server.resource_instance_id(root, h), None);
+    assert_eq!(
+        server.may_share(&stranger, root, h),
+        Err(status::RESOURCE_LOST)
+    );
+    assert_eq!(
+        server.may_share(&owner, root, h),
+        Err(status::RESOURCE_LOST)
+    );
+    assert_eq!(
+        server.may_share_with_parent(&stranger, root, h, lookup),
+        Err(status::RESOURCE_LOST)
+    );
+    assert!(!server.may_dup_from_device_with_parent(&stranger, 0, root, h, false, lookup));
+    assert!(!server.may_dup_from_device_with_parent(&owner, 0, root, h, false, lookup));
+}
+
+#[test]
+fn grant_issued_while_ancestry_unresolved_is_stripped_on_recovery() {
+    let (mut server, _, owner, root, _, _, stranger) = share_fixture();
+    let stranger = Caller {
+        admin: false,
+        ..stranger
+    };
+    let (p_orig, p_ok, h, h_child, p_self) = (0x5f2u32, 0x5f3u32, 0x5f4u32, 0x5f5u32, 0x5f6u32);
+    for (parent, handle) in [
+        (root, p_orig),
+        (root, p_ok),
+        (p_orig, h),
+        (h, h_child),
+        (root, p_self),
+    ] {
+        server
+            .import_resource(&owner, root, parent, &mut { handle }, 0x80, 0xe0ac20, false)
+            .unwrap();
+    }
+    let mut parents = std::vec![
+        (root, p_orig, root),
+        (root, p_ok, root),
+        (root, h, p_ok),
+        (root, p_self, p_self),
+    ];
+    let lookup = |ps: &[(u32, u32, u32)], cl: u32, obj: u32| {
+        ps.iter()
+            .find(|(c, handle, _)| *c == cl && *handle == obj)
+            .map(|&(_, _, p)| p)
+    };
+    // Diverge `h` to unsuspended `p_ok` and `p_self` to itself, with no pending reset.
+    server.reset_confirmed_share_policy_with(root, p_ok, h, |c, o| lookup(&parents, c, o));
+    server.reset_confirmed_share_policy_with(root, p_self, p_self, |c, o| lookup(&parents, c, o));
+
+    // Drop `h`'s class row so both `h` and `h_child` have unresolved ancestry.
+    parents.retain(|&(c, o, _)| !(c == root && o == h));
+    for target in [h, h_child] {
+        assert_eq!(
+            server.share_resource_with(
+                &owner,
+                root,
+                target,
+                0,
+                crate::rmapi::client::SHARE_TYPE_ALL,
+                0,
+                ACCESS_DUP_OBJECT,
+                |c, o| lookup(&parents, c, o),
+            ),
+            status::OK
+        );
+        assert!(server.strip_grants_on_unsuspend_for_test(root, target));
+        assert!(!server.may_dup_from_device_with_parent(
+            &stranger,
+            0,
+            root,
+            target,
+            false,
+            |c, o| { lookup(&parents, c, o) }
+        ));
+    }
+    // Self-loop ancestry also marks grants for stripping on recovery.
+    assert_eq!(
+        server.share_resource_with(
+            &owner,
+            root,
+            p_self,
+            0,
+            crate::rmapi::client::SHARE_TYPE_ALL,
+            0,
+            ACCESS_DUP_OBJECT,
+            |c, o| lookup(&parents, c, o),
+        ),
+        status::OK
+    );
+    assert!(server.strip_grants_on_unsuspend_for_test(root, p_self));
+
+    // Restore `h` and `p_self` under unsuspended `p_ok` and run recovery; grants must be stripped.
+    parents.push((root, h, p_ok));
+    parents.retain(|&(c, o, _)| !(c == root && o == p_self));
+    parents.push((root, p_self, p_ok));
+    server.retry_pending_policy_resets_with(root, &|c, o| lookup(&parents, c, o));
+    for target in [h, h_child, p_self] {
+        assert!(!server.strip_grants_on_unsuspend_for_test(root, target));
+        assert!(!server.may_dup_from_device_with_parent(
+            &stranger,
+            0,
+            root,
+            target,
+            false,
+            |c, o| { lookup(&parents, c, o) }
+        ));
+    }
 }
 
 #[test]

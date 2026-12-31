@@ -1432,6 +1432,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         same_device: bool,
         parent_of: Option<&impl Fn(u32, u32) -> Option<u32>>,
     ) -> bool {
+        if src_slot.is_some_and(|s| self.resources[s].as_ref().is_some_and(|r| r.invalidated)) {
+            return false;
+        }
         let src_pid = self.client_pid(src_client).unwrap_or(0);
         let same_process = caller.pid != 0 && src_pid == caller.pid;
         // RS_SHARE_TYPE_CLIENT matches the client the object goes to (`resShareCallback_IMPL`); 0 names none
@@ -1759,8 +1762,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.resource_slot(client, handle) else {
             return Err(status::OBJECT_NOT_FOUND);
         };
-        if self.resources[slot].is_none() {
+        let Some(res) = self.resources[slot].as_ref() else {
             return Err(status::OBJECT_NOT_FOUND);
+        };
+        if res.invalidated {
+            return Err(status::RESOURCE_LOST);
         }
         if !self.may_share_from_handle(
             caller,
@@ -2608,7 +2614,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return true;
         }
         let Ok(mut cur) = self.effective_policy_parent(client, handle, parent_of) else {
-            return false;
+            return true;
         };
         for _ in 0..=MAX_RESOURCE_DEPTH {
             if cur == 0 || cur == client {
@@ -2618,14 +2624,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 return true;
             }
             let Ok(parent) = self.effective_policy_parent(client, cur, parent_of) else {
-                return false;
+                return true;
             };
             if parent == cur {
-                return false;
+                return true;
             }
             cur = parent;
         }
-        false
+        true
     }
 
     pub fn retry_pending_policy_resets_with(
