@@ -189,12 +189,17 @@ pub trait Objects {
     /// Whether `(object.client, object.handle)` still refers to the same `GpuClasses` entry
     /// captured for a firmware-only mirror (`class_entry_id`).
     fn matches_firmware_only_mirror(&self, _object: &ObjectRef, _class_entry_id: u64) -> bool {
-        true
+        false
     }
     /// Removes a freed policy-only mirror's `GpuClasses` entry without invoking host
     /// destructors, skipping entries whose class-table parent, class, or entry identity no
     /// longer matches `object` and `class_entry_id`.
     fn drop_policy_mirror_class(&mut self, _object: &ObjectRef, _class_entry_id: u64) {}
+    /// Removes a freed mirror's `GpuClasses` entry whose session-owned subdevice accounting
+    /// was already released during retirement, skipping `release_subdevice_state`.
+    fn drop_retired_mirror_class(&mut self, object: &ObjectRef, class_entry_id: u64) {
+        self.drop_policy_mirror_class(object, class_entry_id);
+    }
     /// Whether `candidate` has registered itself as a dependant of `object`
     /// (`refAddDependant`). Queried during `clientUpdatePendingFreeList` to enumerate
     /// live dependants in `(internal_class, handle)` order. This is a read-only
@@ -1839,6 +1844,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if is_non_copyable_class(src.class) {
             return Err(status::INVALID_ARGUMENT);
         }
+        if src.is_mirror_or_placeholder() || src.mirror_session_retired {
+            return Err(status::OBJECT_NOT_FOUND);
+        }
         if !parent_in_server
             || self.childless_parent(dst_client, dst_parent)
             || !self.parent_depth_ok(dst_client, dst_parent)
@@ -2451,6 +2459,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
 
     /// Returns `true` when `(client, handle)` was originally mirrored solely for policy
     /// from a class-table-only GSP-RM object.
+    #[cfg(test)]
     #[inline(never)]
     pub(crate) fn is_firmware_only_mirror(&self, client: u32, handle: u32) -> bool {
         self.resource_slot(client, handle)
@@ -3740,7 +3749,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
 
     fn finalize_removed_resource<O: Objects>(resource: &Resource, objects: &mut O) {
         let object = resource.object();
-        if resource.policy_only {
+        if resource.mirror_session_retired && resource.is_mirror_or_placeholder() {
+            objects.drop_retired_mirror_class(&object, resource.class_entry_id);
+        } else if resource.policy_only {
             objects.drop_policy_mirror_class(&object, resource.class_entry_id);
         } else if !resource.is_mirror_or_placeholder()
             || objects.matches_firmware_only_mirror(&object, resource.class_entry_id)

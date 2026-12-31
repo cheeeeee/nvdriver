@@ -19856,25 +19856,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
     }
 
     fn drop_policy_mirror_class(&mut self, object: &ObjectRef, class_entry_id: u64) {
-        if !self.matches_firmware_only_mirror(object, class_entry_id) {
-            return;
-        }
-        if let Some(entry) = self.classes.remove_entry(object.client, object.handle) {
-            if entry.kind == Kind::Subdevice {
-                if let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) {
-                    release_subdevice_state(gpu, &entry);
-                }
-            }
-        }
-        if let Some(mem) = self.classes.memory.remove(object.client, object.handle) {
-            self.classes.release_backing_if_unreferenced(
-                self.os,
-                self.engine,
-                mem.gpu,
-                mem.size,
-                mem.backing,
-            );
-        }
+        self.drop_mirror_class(object, class_entry_id, true);
+    }
+
+    fn drop_retired_mirror_class(&mut self, object: &ObjectRef, class_entry_id: u64) {
+        self.drop_mirror_class(object, class_entry_id, false);
     }
 
     fn nested_free(&self, object: &ObjectRef) -> Option<u32> {
@@ -22610,6 +22596,33 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
 }
 
 impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
+    fn drop_mirror_class(
+        &mut self,
+        object: &ObjectRef,
+        class_entry_id: u64,
+        release_subdevice: bool,
+    ) {
+        if !self.matches_firmware_only_mirror(object, class_entry_id) {
+            return;
+        }
+        if let Some(entry) = self.classes.remove_entry(object.client, object.handle) {
+            if release_subdevice && entry.kind == Kind::Subdevice {
+                if let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) {
+                    release_subdevice_state(gpu, &entry);
+                }
+            }
+        }
+        if let Some(mem) = self.classes.memory.remove(object.client, object.handle) {
+            self.classes.release_backing_if_unreferenced(
+                self.os,
+                self.engine,
+                mem.gpu,
+                mem.size,
+                mem.backing,
+            );
+        }
+    }
+
     #[inline(never)]
     fn subdevice_control_tail(
         &mut self,

@@ -852,6 +852,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     break;
                 }
             }
+        } else {
+            return false;
         }
         if !resolved {
             return false;
@@ -2140,7 +2142,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         // non-GSP destination GPU without firmware creating the duplicate.
         // Reject a retired source object directly while keeping ancestry validation
         // non-active so surviving native descendants remain duplicable.
-        if self.server.is_firmware_only_mirror(src_client, src_handle)
+        if self.server.is_mirror_or_placeholder(src_client, src_handle)
             || self
                 .server
                 .is_mirror_session_retired(src_client, src_handle)
@@ -7465,7 +7467,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         else {
             return Err(status::OBJECT_NOT_FOUND);
         };
-        if self.server.is_firmware_only_mirror(client, h_object)
+        if self.server.is_mirror_or_placeholder(client, h_object)
             || self.server.is_mirror_session_retired(client, h_object)
         {
             return Err(status::OBJECT_NOT_FOUND);
@@ -14676,8 +14678,13 @@ mod version_negotiation_tests {
         assert_eq!(facts.props.resource_locks, [0, 0, 0]);
         assert_eq!(facts.props.compute_reservation, 0);
         assert_eq!(facts.props.watchdog.enable_requests, 0);
-        // Simulate another client holding a lock; freeing the retained subdevice must not subtract again.
-        node.gpus.facts_mut(gpu_id).unwrap().props.resource_locks = [1, 0, 0];
+        // Simulate the same client acquiring a new compute reservation (and another client
+        // holding a lock); freeing the retired subdevice must not wipe either.
+        {
+            let facts = node.gpus.facts_mut(gpu_id).unwrap();
+            facts.props.resource_locks = [1, 0, 0];
+            facts.props.compute_reservation = src_client;
+        }
         let mut os_ret = NoOs;
         let mut eng_ret = NoEngine;
         let mut bound_ret = Bound {
@@ -14694,10 +14701,10 @@ mod version_negotiation_tests {
                 .status,
             status::OK
         );
-        assert_eq!(
-            node.gpus.facts(gpu_id).unwrap().props.resource_locks,
-            [1, 0, 0]
-        );
+        assert!(node.classes.find(src_client, sub_ret).is_none());
+        let facts = node.gpus.facts(gpu_id).unwrap();
+        assert_eq!(facts.props.resource_locks, [1, 0, 0]);
+        assert_eq!(facts.props.compute_reservation, src_client);
 
         // Stale destination parent mirror in `dup_object` must fail closed without promoting.
         let mut live_src = 0x0002_0548u32;
@@ -16420,6 +16427,60 @@ mod version_negotiation_tests {
             node.mirror_gsp_placeholder(&src_caller, src_client, dev_ph, tsg_ph, 0xa06c),
             status::OK
         );
+        // Active GSP placeholders cannot be natively duplicated or exported (which would turn
+        // them into host-native resources retained across GPU retirement).
+        let mut active_ph_dup = [0u8; 20];
+        active_ph_dup[0..4].copy_from_slice(&src_client.to_le_bytes());
+        active_ph_dup[4..8].copy_from_slice(&src_client.to_le_bytes());
+        active_ph_dup[8..12].copy_from_slice(&0x6c07_0690u32.to_le_bytes());
+        active_ph_dup[12..16].copy_from_slice(&src_client.to_le_bytes());
+        active_ph_dup[16..20].copy_from_slice(&tsg_ph.to_le_bytes());
+        assert_eq!(
+            node.dup_object(&mut os, &mut engine, &src_caller, &mut active_ph_dup),
+            status::OBJECT_NOT_FOUND
+        );
+        assert_eq!(
+            node.server.dup_resource(
+                &src_caller,
+                src_client,
+                src_client,
+                &mut 0x6c08_0690u32,
+                src_client,
+                tsg_ph,
+            ),
+            Err(status::OBJECT_NOT_FOUND)
+        );
+        assert_eq!(
+            node.validate_export_object(src_client, tsg_ph),
+            Err(status::OBJECT_NOT_FOUND)
+        );
+        // Nonexistent source handle must fail closed in both forwarded DUP and modeset preflight
+        // even for the owner, an admin, or a same-process caller.
+        let missing_src = 0xdead_0699u32;
+        let admin_caller = Caller {
+            owner: 0xfeed_0699,
+            pid: 99,
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let same_proc_caller = Caller {
+            owner: 0xfeed_0698,
+            pid: src_caller.pid,
+            admin: false,
+            gpu_access: 0,
+            pinned: false,
+        };
+        let mut fwd_missing = [0u8; 20];
+        fwd_missing[0..4].copy_from_slice(&src_client.to_le_bytes());
+        fwd_missing[4..8].copy_from_slice(&dev_ph.to_le_bytes());
+        fwd_missing[8..12].copy_from_slice(&0x6c09_0690u32.to_le_bytes());
+        fwd_missing[12..16].copy_from_slice(&src_client.to_le_bytes());
+        fwd_missing[16..20].copy_from_slice(&missing_src.to_le_bytes());
+        for c in [&src_caller, &admin_caller, &same_proc_caller] {
+            assert!(!node.may_dup_source_device(c, None, src_client, missing_src, false));
+            assert!(!node.gsp_forward_allowed(c, 0x34, &fwd_missing));
+        }
         let ph_share = share_req(
             src_client,
             dev_ph,

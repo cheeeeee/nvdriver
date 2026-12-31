@@ -962,6 +962,22 @@ fn gsp_dup_forwarding_follows_the_dup_share_policy() {
     };
     let mine = client_for(&mut node.server, &mut objects, &caller);
     let theirs = client_for(&mut node.server, &mut objects, &other);
+    let size = resources::parameter_size(0xcb33, true).unwrap() as usize;
+    for (owner_caller, root) in [(&caller, mine), (&other, theirs)] {
+        let mut params = std::vec![0u8; size];
+        let mut req = Alloc {
+            root,
+            parent: root,
+            new: 0x1234,
+            class: 0xcb33,
+            flags: 0,
+        };
+        assert_eq!(
+            node.server
+                .alloc(owner_caller, &mut req, true, &mut params, &mut objects),
+            status::OK
+        );
+    }
     // NV_ESC_RM_DUP_OBJECT: hClient, hParent, hObject, hClientSrc, hObjectSrc, flags, status.
     let dup = |src_client: u32, src_object: u32| {
         escape_top(&[mine, mine, 0, src_client, src_object, 0, 0])
@@ -986,11 +1002,17 @@ fn gsp_dup_forwarding_follows_the_dup_share_policy() {
         ..caller
     };
     assert!(node.gsp_forward_allowed(&admin, 0x34, &dup(theirs, 0x1234)));
+    // Missing source handles are refused even for the owner, same process, and administrator.
+    assert!(!node.gsp_forward_allowed(&caller, 0x34, &dup(mine, 0xdead)));
+    let mut top_missing = dup(theirs, 0xdead);
+    top_missing[..4].copy_from_slice(&third.to_le_bytes());
+    top_missing[4..8].copy_from_slice(&third.to_le_bytes());
+    assert!(!node.gsp_forward_allowed(&same_pid, 0x34, &top_missing));
+    assert!(!node.gsp_forward_allowed(&admin, 0x34, &dup(theirs, 0xdead)));
     let shared = 0xcb33_0001;
     let mut objects = AnyClass {
         destroyed: Vec::new(),
     };
-    let size = resources::parameter_size(0xcb33, true).unwrap() as usize;
     let mut params = std::vec![0u8; size];
     let mut request = Alloc {
         root: theirs,
